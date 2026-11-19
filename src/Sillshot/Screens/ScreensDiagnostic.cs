@@ -28,7 +28,7 @@ internal static class ScreensDiagnostic
             Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                 "Sillshot", "logs", "screens.txt"),
-            Path.Combine(Path.GetTempPath(), "Sillshot-screens.txt")
+            Path.Combine(Path.GetTempPath(), "sillshot-screens.txt")
         };
 
         foreach (var path in candidates)

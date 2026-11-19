@@ -499,8 +499,8 @@ ShotStore.Add(shot);            // 与普通截图相同的入队 API
 
 ## 16. 交给 AI 时的开场话术（可直接粘贴）
 
-> 请在 Sillshot（WPF/.NET 10/C#，路径 `Sillshot/`）项目中实现"滚动长截图"子系统。
-> 完整规格见 `Sillshot/docs/scroll-capture-spec-prompt.md`，请严格按它执行。
+> 请在 Sillshot（WPF/.NET 10/C#，路径 `sillshot/`）项目中实现"滚动长截图"子系统。
+> 完整规格见 `sillshot/docs/scroll-capture-spec-prompt.md`，请严格按它执行。
 >
 > 先做第 14 节的第 1~3 步（FrameGrabber、BandProbe/Stitcher 算法与单测、ScrollOverlay 与热键），
 > 做完停下来让我验证，不要一次性把自动滚动也写完。

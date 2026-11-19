@@ -7,6 +7,9 @@ public sealed class AppSettings
 {
     public string HotkeyCapture { get; set; } = "Ctrl+Alt+S";
     public string HotkeyToggleLine { get; set; } = "Ctrl+Alt+T";
+
+    /// <summary>长截图热键（v0.4.0）。</summary>
+    public string HotkeyScrollCapture { get; set; } = "Ctrl+Alt+L";
     public int MaxShots { get; set; } = 100;    // 上限（兼容旧名，语义=上限）
     [JsonIgnore]  // 别名；持久化走底层 MaxShots，避免序列化时 setter 反把值 clamp 回 50
     public int MaxItems { get => MaxShots; set => MaxShots = Math.Clamp(value, 50, 500); }
@@ -52,6 +55,93 @@ public sealed class AppSettings
     /// 旧 settings.json 缺这一项时读成默认 1.5 秒。
     /// </summary>
     public double LineDwellSeconds { get; set; } = DwellTime.DefaultSeconds;
+
+    // --- v1.0 首页与行为开关 ---
+
+    /// <summary>
+    /// 复制文本时是否也挂到绳子上（v1.0，默认开）。
+    ///
+    /// 关掉后复制文字只进首页的历史记录，不再自动占一格绳子位——
+    /// 有人只拿绳子放截图，文字卡片对他纯属干扰。
+    /// 默认开是为了不改变升级前的既有行为。
+    /// </summary>
+    public bool TextToLine { get; set; } = true;
+
+    /// <summary>
+    /// 编辑标注完成后，是否用编辑结果**覆盖**绳子上那张原图（v1.0，默认开）。
+    ///
+    /// 开着 = 老行为：原地换图，绳子上仍是同一格。
+    /// 关掉 = 原图留在绳子原位不动，编辑结果作为**新的一格**上绳，
+    ///        两版可以并排对比。
+    /// 无论开关如何，编辑成品都会进首页的「已编辑照片」，
+    /// 而原图始终留在「历史记录」里（v1.0 的分层约定）。
+    /// </summary>
+    public bool OverwriteOnEdit { get; set; } = true;
+
+    /// <summary>
+    /// 截图落库后是否自动把图放进剪贴板（v1.0，默认开）。
+    ///
+    /// 默认开是沿用截图工具的惯例：截完就能直接 Ctrl+V 粘贴。
+    /// 关掉后需要手动右键「复制」。
+    /// </summary>
+    public bool CopyAfterCapture { get; set; } = true;
+
+    /// <summary>
+    /// 点击首页关闭按钮时的行为（v1.0）。
+    /// 取值见 <see cref="CloseActionValue"/>；默认 <c>ask</c>（每次弹窗问）。
+    /// 用户在弹窗里勾了「下次不再提示」后，这里会被写成具体动作。
+    /// </summary>
+    public string CloseAction { get; set; } = CloseActionValue.Ask;
+
+    /// <summary>
+    /// 绳子上的图文最大张数。
+    ///
+    /// v1.0 起 UI 滑块上限从 500 收到 30（用户要求）。这里同时把默认值降到 30，
+    /// 因为「最大张数」在 v1.0 的语义是**绳子同时挂多少**，
+    /// 而历史记录另有自己的容量（不进绳子）。
+    /// 读取时仍夹到 [1,30]，旧配置里的 100 会被拉到 30。
+    /// </summary>
+    public int LineCapacity { get; set; } = 30;
+}
+
+/// <summary>关闭行为的取值与解析（字符串进 JSON，集中管避免魔法值散落）。</summary>
+public static class CloseActionValue
+{
+    /// <summary>每次关闭都弹窗询问。</summary>
+    public const string Ask = "ask";
+
+    /// <summary>收起到托盘（程序继续在后台，热键仍可用）。</summary>
+    public const string MinimizeToTray = "tray";
+
+    /// <summary>直接退出程序。</summary>
+    public const string Exit = "exit";
+
+    /// <summary>合法上限：绳子同时挂多少张。</summary>
+    public const int MaxLineCapacity = 30;
+
+    /// <summary>解析用户填的字符串；无法识别时回退到 ask（最安全：不会让用户意外退出）。</summary>
+    public static string Normalize(string? value)
+    {
+        var v = (value ?? "").Trim().ToLowerInvariant();
+        return v switch
+        {
+            Exit => Exit,
+            MinimizeToTray => MinimizeToTray,
+            _ => Ask,
+        };
+    }
+
+    /// <summary>给设置界面用的中文标签。</summary>
+    public static string Describe(string value) => Normalize(value) switch
+    {
+        Exit => "直接退出程序",
+        MinimizeToTray => "收起到托盘继续运行",
+        _ => "每次询问我",
+    };
+
+    /// <summary>把用户输入的张数夹进合法区间 [1, <see cref="MaxLineCapacity"/>]。</summary>
+    public static int ClampCapacity(int value) =>
+        Math.Clamp(value, 1, MaxLineCapacity);
 }
 
 /// <summary>配色模式的取值与解析（字符串进 JSON，这里集中管，免得各处散落魔法值）。</summary>

@@ -14,9 +14,9 @@
         SnapsToDevicePixels="False">
     <Window.Resources>
         <Style x:Key="ToolButton" TargetType="Button">
-            <Setter Property="Width" Value="34"/>
+            <Setter Property="Width" Value="32"/>
             <Setter Property="Height" Value="30"/>
-            <Setter Property="Margin" Value="1,0"/>
+            <Setter Property="Margin" Value="0,0"/>
             <Setter Property="FontSize" Value="16"/>
             <Setter Property="Foreground" Value="#FFE8E8F0"/>
             <Setter Property="Background" Value="Transparent"/>
@@ -39,6 +39,136 @@
                 </Setter.Value>
             </Setter>
         </Style>
+
+        <!-- ===== 工具条图标（v0.5.0 图标重做）=====
+             原先工具按钮用「⇱ ▭ ↗ ✏ ▨」这类字符当图标：字重不一、基线下沉、
+             跨字体渲染差异大，在不同 DPI 下粗细跳变。这里换成矢量 Path。
+
+             风格对齐 Snow Shot 的图标集：
+             - **24×24 视框**，内容留 2px 边距（有效区 20×20）
+             - **描边画法**（Stroke，不填充），线宽 1.6
+             - **圆角端点与圆角连接**，线条不尖锐
+             - 单色，颜色由 Foreground 继承，主题切换不用改图标
+
+             用 Geometry 定义 + Data 引用，而不是每处内联 Path Data：
+             同一个图标可能出现在工具按钮与菜单里，集中定义只改一处。 -->
+
+        <Style x:Key="IconPath" TargetType="Path">
+            <Setter Property="Width" Value="20"/>
+            <Setter Property="Height" Value="20"/>
+            <Setter Property="Stretch" Value="Uniform"/>
+            <Setter Property="StrokeThickness" Value="1.6"/>
+            <Setter Property="StrokeLineJoin" Value="Round"/>
+            <Setter Property="StrokeStartLineCap" Value="Round"/>
+            <Setter Property="StrokeEndLineCap" Value="Round"/>
+            <Setter Property="Stroke" Value="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"/>
+            <Setter Property="IsHitTestVisible" Value="False"/>
+            <Setter Property="SnapsToDevicePixels" Value="False"/>
+        </Style>
+
+        <!-- 选择：箭头指针。经典光标的斜箭头轮廓。 -->
+        <Geometry x:Key="IcoSelect">M 5,3 L 5,19 L 9.5,14.8 L 12.4,21 L 15,19.7 L 12.2,13.6 L 18,13.2 Z</Geometry>
+
+        <!-- 矩形：方框 -->
+        <Geometry x:Key="IcoRect">M 4,5 H 20 V 19 H 4 Z</Geometry>
+
+        <!-- 箭头：斜向带箭头的线 -->
+        <Geometry x:Key="IcoArrow">M 4,20 L 19,5 M 19,5 H 12 M 19,5 V 12</Geometry>
+
+        <!-- 画笔：笔杆 + 笔尖 -->
+        <Geometry x:Key="IcoPen">M 15.5,3.5 L 20.5,8.5 L 9,20 L 3,21 L 4,15 Z M 13,6 L 18,11</Geometry>
+
+        <!-- 马赛克：格子块 -->
+        <Geometry x:Key="IcoMosaic">M 4,4 H 10 V 10 H 4 Z M 14,4 H 20 V 10 H 14 Z M 4,14 H 10 V 20 H 4 Z M 14,14 H 20 V 20 H 14 Z</Geometry>
+
+        <!-- 文字：字母 T -->
+        <Geometry x:Key="IcoText">M 5,5 H 19 M 12,5 V 20</Geometry>
+
+        <!-- 序号：圆形里的 1 -->
+        <Geometry x:Key="IcoSerial">M 12,3 A 9,9 0 1 1 11.99,3 Z M 10,9 L 12.5,7.5 V 17</Geometry>
+
+        <!-- 对话气泡：圆角矩形 + 底部尾巴 -->
+        <Geometry x:Key="IcoChatBubble">M 4,5 H 20 V 15 H 12 L 8,19.5 V 15 H 4 Z</Geometry>
+
+        <!-- 括号包注：左右两个方括号 -->
+        <Geometry x:Key="IcoBracket">M 8,4 H 4 V 20 H 8 M 16,4 H 20 V 20 H 16</Geometry>
+
+        <!-- 形状：圆角矩形 -->
+        <Geometry x:Key="IcoShape">M 6,5 H 18 A 1.5,1.5 0 0 1 19.5,6.5 V 17.5 A 1.5,1.5 0 0 1 18,19 H 6 A 1.5,1.5 0 0 1 4.5,17.5 V 6.5 A 1.5,1.5 0 0 1 6,5 Z</Geometry>
+
+        <!-- 椭圆 -->
+        <Geometry x:Key="IcoEllipse">M 12,5 A 8,7 0 1 1 11.99,5 Z</Geometry>
+
+        <!-- 菱形 -->
+        <Geometry x:Key="IcoDiamond">M 12,3.5 L 20.5,12 L 12,20.5 L 3.5,12 Z</Geometry>
+
+        <!-- 思考气泡：云朵轮廓（三个圆叠成云 + 小圆尾巴） -->
+        <Geometry x:Key="IcoThoughtBubble">M 8,10 A 3,3 0 1 1 10.2,5.8 A 3.6,3.6 0 1 1 15.6,6.4 A 3.2,3.2 0 1 1 17.6,12 A 3,3 0 1 1 12.4,15.4 A 3.2,3.2 0 1 1 8,10 Z M 7,18 A 1.2,1.2 0 1 1 6.99,18 Z M 4,21 A 0.9,0.9 0 1 1 3.99,21 Z</Geometry>
+
+        <!-- 矩形高亮：外框 + 内部高亮块 -->
+        <Geometry x:Key="IcoHighlight">M 3.5,3.5 H 20.5 V 20.5 H 3.5 Z M 8,8 H 16 V 16 H 8 Z</Geometry>
+
+        <!-- 聚光灯：中心亮圆 + 八向放射光晕（表示"打光"）。
+             不要画成"圆圈 + 竖轴"——那看着像图钉，不像聚光灯。 -->
+        <Geometry x:Key="IcoSpotlight">M 12,12 m -3,0 a 3,3 0 1 0 6,0 a 3,3 0 1 0 -6,0 M 12,2.5 V 6 M 12,18 V 21.5 M 2.5,12 H 6 M 18,12 H 21.5 M 5.3,5.3 L 7.8,7.8 M 16.2,16.2 L 18.7,18.7 M 18.7,5.3 L 16.2,7.8 M 7.8,16.2 L 5.3,18.7</Geometry>
+
+        <!-- 水印：框内斜纹平铺（表示"重复铺满整图"）。
+             原方案是斜线+折角，渲染出来跟"箭头"图标几乎一样，认不出是水印。 -->
+        <Geometry x:Key="IcoWatermark">M 3,21 L 21,3 M 3,15 L 15,3 M 9,21 L 21,9 M 3,9 L 9,3 M 15,21 L 21,15</Geometry>
+
+        <!-- 画笔高亮：笔 + 太阳光芒 -->
+        <Geometry x:Key="IcoPenHighlight">M 13,6 L 18,11 L 8,21 L 3,22 L 4,17 Z M 17,3 V 5 M 21,7 H 19 M 20.5,3.5 L 19,5</Geometry>
+
+        <!-- 矩形擦除：方框 + 叉 -->
+        <Geometry x:Key="IcoRectEraser">M 4,4 H 20 V 20 H 4 Z M 9,9 L 15,15 M 15,9 L 9,15</Geometry>
+
+        <!-- 画笔擦除：橡皮擦形状 -->
+        <Geometry x:Key="IcoPenEraser">M 14,3 L 21,10 L 12,19 H 5 L 3,17 Z M 9,8 L 16,15 M 3,21 H 21</Geometry>
+
+        <!-- 矩形滤镜：方框 + 内部网点 -->
+        <Geometry x:Key="IcoRectFilter">M 4,4 H 20 V 20 H 4 Z M 8,8 H 10 V 10 H 8 Z M 14,8 H 16 V 10 H 14 Z M 8,14 H 10 V 16 H 8 Z M 14,14 H 16 V 16 H 14 Z</Geometry>
+
+        <!-- 画笔滤镜：笔 + 网点 -->
+        <Geometry x:Key="IcoPenFilter">M 15,4 L 20,9 L 10,19 L 4,20 L 5,14 Z M 8,5 H 9.5 V 6.5 H 8 Z M 4,9 H 5.5 V 10.5 H 4 Z</Geometry>
+
+        <!-- 测距：双向箭头 + 端线 -->
+        <Geometry x:Key="IcoDistance">M 4,12 H 20 M 7,9 L 4,12 L 7,15 M 17,9 L 20,12 L 17,15 M 4,6 V 18 M 20,6 V 18</Geometry>
+
+        <!-- 测角：角形 + 弧 -->
+        <Geometry x:Key="IcoAngle">M 4,20 H 20 M 4,20 L 15,5 M 10,20 A 6,6 0 0 1 7,14.5</Geometry>
+
+        <!-- 放大镜：透镜 + 手柄 + 加号 -->
+        <Geometry x:Key="IcoMagnifier">M 10.5,3.5 A 6.5,6.5 0 1 1 10.49,3.5 Z M 15.5,15.5 L 21,21 M 7.5,10.5 H 13.5 M 10.5,7.5 V 13.5</Geometry>
+
+        <!-- 识别文字：扫描框 + 文字线 -->
+        <Geometry x:Key="IcoOcr">M 3,7 V 3 H 7 M 17,3 H 21 V 7 M 21,17 V 21 H 17 M 7,21 H 3 V 17 M 7,9 H 17 M 7,12 H 14 M 7,15 H 16</Geometry>
+
+        <!-- 撤销：逆时针回弯箭头 -->
+        <Geometry x:Key="IcoUndo">M 9,7 L 4,11 L 9,15 M 4,11 H 14 A 5,5 0 0 1 14,21 H 11</Geometry>
+
+        <!-- 重做：顺时针回弯箭头 -->
+        <Geometry x:Key="IcoRedo">M 15,7 L 20,11 L 15,15 M 20,11 H 10 A 5,5 0 0 0 10,21 H 13</Geometry>
+
+        <!-- 取消：叉 -->
+        <Geometry x:Key="IcoCancel">M 6,6 L 18,18 M 18,6 L 6,18</Geometry>
+
+        <!-- 完成：对勾 -->
+        <Geometry x:Key="IcoOk">M 4,12.5 L 9.5,18 L 20,6.5</Geometry>
+
+        <!-- 字号减小 / 增大：A 加减号 -->
+        <Geometry x:Key="IcoFontDown">M 3,20 L 9.5,4 L 16,20 M 5.5,14.5 H 13.5 M 18,17 H 22</Geometry>
+        <Geometry x:Key="IcoFontUp">M 1,20 L 7,5 L 13,20 M 3.3,14.5 H 10.7 M 16,9 V 17 M 12,13 H 20</Geometry>
+
+        <!-- ===== v0.6.0 新增：分组主按钮的图标 =====
+             每个主按钮一个**独有**图标，不允许复用 —— 这正是旧版最大的问题：
+             同一排里 IcoArrow 出现三次、IcoRect 出现两次、IcoMosaic 两次，
+             用户分不清哪个是哪个。 -->
+
+        <!-- 标注说明：圆角对话框 + 两条文字线（区别于旧版纯气泡轮廓） -->
+        <Geometry x:Key="IcoBubble">M 4,5 H 20 A 1.5,1.5 0 0 1 21.5,6.5 V 15 A 1.5,1.5 0 0 1 20,16.5 H 11 L 7,20.5 V 16.5 H 4 A 1.5,1.5 0 0 1 2.5,15 V 6.5 A 1.5,1.5 0 0 1 4,5 Z M 6.5,9 H 17.5 M 6.5,12.5 H 14</Geometry>
+
+        <!-- 测量：斜置的直尺（带刻度），比双向箭头更能表达「量长度」 -->
+        <Geometry x:Key="IcoRuler">M 3.2,15.6 L 15.6,3.2 A 1.2,1.2 0 0 1 17.3,3.2 L 20.8,6.7 A 1.2,1.2 0 0 1 20.8,8.4 L 8.4,20.8 A 1.2,1.2 0 0 1 6.7,20.8 L 3.2,17.3 A 1.2,1.2 0 0 1 3.2,15.6 Z M 7.5,11.3 L 9.6,13.4 M 10.4,8.4 L 12.5,10.5 M 13.3,5.5 L 15.4,7.6</Geometry>
     </Window.Resources>
 
     <Grid x:Name="Root">
@@ -54,31 +184,178 @@
                 Margin="0,0,0,28" Background="#F21C1C22" CornerRadius="10"
                 Padding="10,8" BorderBrush="#33FFFFFF" BorderThickness="1">
             <StackPanel>
-                <!-- 工具按钮行 -->
-                <StackPanel Orientation="Horizontal" HorizontalAlignment="Center">
-                    <Button x:Name="ToolRect" Content="▭" ToolTip="矩形" Style="{StaticResource ToolButton}"
-                            Click="OnToolRect"/>
-                    <Button x:Name="ToolArrow" Content="➤" ToolTip="箭头" Style="{StaticResource ToolButton}"
-                            Click="OnToolArrow"/>
-                    <Button x:Name="ToolPen" Content="✎" ToolTip="画笔" Style="{StaticResource ToolButton}"
-                            Click="OnToolPen"/>
-                    <Button x:Name="ToolMosaic" Content="▦" ToolTip="马赛克（涂抹）" Style="{StaticResource ToolButton}"
-                            Click="OnToolMosaic"/>
-                    <Button x:Name="ToolText" Content="T" ToolTip="文字" Style="{StaticResource ToolButton}"
-                            Click="OnToolText"/>
-                    <Border Width="1" Background="#33FFFFFF" Margin="6,4"/>
-                    <Button x:Name="BtnUndo" Content="↶" ToolTip="撤销 (Ctrl+Z)" Style="{StaticResource ToolButton}"
-                            Click="OnUndo"/>
-                    <Button x:Name="BtnRedo" Content="↷" ToolTip="重做 (Ctrl+Y)" Style="{StaticResource ToolButton}"
-                            Click="OnRedo"/>
-                    <Button x:Name="BtnOcr" Content="⛁" ToolTip="识别图中文字" Style="{StaticResource ToolButton}"
-                            Click="OnOcr"/>
-                    <Border Width="1" Background="#33FFFFFF" Margin="6,4"/>
-                    <Button x:Name="BtnCancel" Content="✗" ToolTip="取消 (Esc)" Style="{StaticResource ToolButton}"
-                            Click="OnCancel"/>
-                    <Button x:Name="BtnOk" Content="✓" ToolTip="完成 (Enter)" Style="{StaticResource ToolButton}"
-                            Click="OnConfirm"/>
-                </StackPanel>
+                <!-- 工具按钮行（v0.4.1 Task 4/5）：WrapPanel 在宽度不够时自动折行。
+                     每个工具**组**是一个原子 StackPanel —— 这样折行时整组一起走，
+                     不会把某个按钮或分隔条孤立地甩到下一行开头。
+                     原来按钮之间的竖线分隔条改成**组间距**：竖线是固定宽度的子元素，
+                     WrapPanel 无法保证它不落在行首，而组间距在任意折行下都成立。
+                     MaxWidth 由代码按 WorkArea 宽度赋值（不写死像素，换显示器就错）。 -->
+                <!-- ═══════════════════════════════════════════════════════════════
+             工具条（v0.6.0 重做分组）
+             ═══════════════════════════════════════════════════════════════
+
+             旧版把 23 个按钮全部平铺，问题：
+             1. **图标重复**：IcoArrow 同时用在「箭头」「箭头头型」「箭头形态」，
+                IcoRect 同时用在「形状」「箭头线型」，IcoMosaic 同时用在
+                「马赛克」「滤镜种类」，IcoDistance 同时用在「测距」「单位」。
+                同一排里出现两个长得一样的图标，用户根本分不清。
+             2. **参数混进工具**：字号 A-/A+、测距单位、滤镜种类、箭头头型/线型/形态
+                本质是「当前工具的属性」，不该和「选择哪个工具」并列。
+             3. **认知负担**：23 个格子要一个个扫过去才能找到想要的。
+
+             新结构：**9 个主按钮**（选择 / 形状 / 箭头 / 画笔 / 遮罩 / 文字 /
+             标注 / 测量 / 更多），每个主按钮配二级菜单。
+             9 个主按钮里没有任何两个图标重复，且每个都直达一类操作。
+
+             参数类（头型/线型/形态/字号/单位/滤镜种类）全部进入对应的二级菜单，
+             不再单独占位。
+
+             主按钮的图标另有「当前值」提示：菜单选中项会在按钮上以角标显示，
+             所以即使收进二级菜单，也能一眼看出当前是哪种。 -->
+        <WrapPanel x:Name="ToolRow" Orientation="Horizontal" HorizontalAlignment="Center">
+            <!-- 0. 选择：不产生标注，只操作已有标注 -->
+            <StackPanel Orientation="Horizontal" Margin="0,0,4,0">
+                <Button x:Name="ToolSelect" ToolTip="选择（点击选中标注，拖动移动，Delete 删除，Shift 加选）"
+                        Style="{StaticResource ToolButton}" Click="OnToolSelect">
+                    <Path Style="{StaticResource IconPath}" Data="{StaticResource IcoSelect}" />
+                </Button>
+            </StackPanel>
+
+            <!-- 1. 形状：矩形 / 椭圆 / 菱形 / 思考气泡 -->
+            <StackPanel Orientation="Horizontal" Margin="0,0,4,0">
+                <Button x:Name="ToolShapeMenu" ToolTip="形状与气泡（点击选择：矩形 / 椭圆 / 菱形 / 思考气泡 / 对话气泡）"
+                        Style="{StaticResource ToolButton}" Click="OnOpenShapeMenu">
+                    <Button.ContextMenu>
+                        <ContextMenu x:Name="ShapeMenu" />
+                    </Button.ContextMenu>
+                    <Path Style="{StaticResource IconPath}" Data="{StaticResource IcoRect}" />
+                </Button>
+            </StackPanel>
+
+            <!-- 2. 箭头：画箭头本身；头型 / 线型 / 形态在该按钮的二级菜单里 -->
+            <StackPanel Orientation="Horizontal" Margin="0,0,4,0">
+                <Button x:Name="ToolArrow" ToolTip="箭头（右键或长按选头型 / 线型 / 形态）"
+                        Style="{StaticResource ToolButton}" Click="OnOpenArrowMenu">
+                    <Button.ContextMenu>
+                        <ContextMenu x:Name="ArrowMenu" />
+                    </Button.ContextMenu>
+                    <Path Style="{StaticResource IconPath}" Data="{StaticResource IcoArrow}" />
+                </Button>
+                <!-- 保留原控件名（代码里要改它们的 ToolTip 与菜单），但不再单独占位：
+                     它们作为箭头按钮的「隐形子项」存在，仅用于承载菜单。 -->
+                <Button x:Name="BtnArrowhead" Visibility="Collapsed" Click="OnOpenArrowheadMenu">
+                    <Button.ContextMenu><ContextMenu x:Name="ArrowheadMenu" /></Button.ContextMenu>
+                </Button>
+                <Button x:Name="BtnStrokeStyle" Visibility="Collapsed" Click="OnOpenStrokeStyleMenu">
+                    <Button.ContextMenu><ContextMenu x:Name="StrokeStyleMenu" /></Button.ContextMenu>
+                </Button>
+                <Button x:Name="BtnArrowType" Visibility="Collapsed" Click="OnOpenArrowTypeMenu">
+                    <Button.ContextMenu><ContextMenu x:Name="ArrowTypeMenu" /></Button.ContextMenu>
+                </Button>
+            </StackPanel>
+
+            <!-- 3. 画笔：普通画笔 + 画笔高亮 -->
+            <StackPanel Orientation="Horizontal" Margin="0,0,4,0">
+                <Button x:Name="ToolPen" ToolTip="画笔（右键或长按：普通画笔 / 画笔高亮）"
+                        Style="{StaticResource ToolButton}" Click="OnOpenPenMenu">
+                    <Button.ContextMenu>
+                        <ContextMenu x:Name="PenMenu" />
+                    </Button.ContextMenu>
+                    <Path Style="{StaticResource IconPath}" Data="{StaticResource IcoPen}" />
+                </Button>
+                <Button x:Name="ToolPenHighlight" Visibility="Collapsed" Click="OnToolPenHighlight" />
+            </StackPanel>
+
+            <!-- 4. 遮罩：马赛克 / 滤镜 / 擦除（都是「把某块内容变掉」） -->
+            <StackPanel Orientation="Horizontal" Margin="0,0,4,0">
+                <Button x:Name="ToolMosaic" ToolTip="遮挡与滤镜（点击选择：马赛克 / 矩形滤镜 / 画笔滤镜 / 擦除）"
+                        Style="{StaticResource ToolButton}" Click="OnOpenMaskMenu">
+                    <Button.ContextMenu>
+                        <ContextMenu x:Name="MaskMenu" />
+                    </Button.ContextMenu>
+                    <Path Style="{StaticResource IconPath}" Data="{StaticResource IcoMosaic}" />
+                </Button>
+                <Button x:Name="ToolRectFilter" Visibility="Collapsed" Click="OnToolRectFilter" />
+                <Button x:Name="ToolPenFilter" Visibility="Collapsed" Click="OnToolPenFilter" />
+                <Button x:Name="ToolRectEraser" Visibility="Collapsed" Click="OnToolRectEraser" />
+                <Button x:Name="ToolPenEraser" Visibility="Collapsed" Click="OnToolPenEraser" />
+                <Button x:Name="BtnFilterKind" Visibility="Collapsed" Click="OnCycleFilterKind" />
+            </StackPanel>
+
+            <!-- 5. 文字：文字 / 序号 / 字号 -->
+            <StackPanel Orientation="Horizontal" Margin="0,0,4,0">
+                <Button x:Name="ToolText" ToolTip="文字与序号（点击选择：文字 / 序号 / 字号增减）"
+                        Style="{StaticResource ToolButton}" Click="OnOpenTextMenu">
+                    <Button.ContextMenu>
+                        <ContextMenu x:Name="TextMenu" />
+                    </Button.ContextMenu>
+                    <Path Style="{StaticResource IconPath}" Data="{StaticResource IcoText}" />
+                </Button>
+                <Button x:Name="ToolSerial" Visibility="Collapsed" Click="OnToolSerial" />
+                <Button x:Name="BtnFontDown" Visibility="Collapsed" Click="OnFontDown" />
+                <Button x:Name="BtnFontUp" Visibility="Collapsed" Click="OnFontUp" />
+            </StackPanel>
+
+            <!-- 6. 标注说明：高亮 / 聚光灯 / 对话气泡 / 括号 / 水印 -->
+            <StackPanel Orientation="Horizontal" Margin="0,0,4,0">
+                <Button x:Name="ToolCalloutMenu" ToolTip="标注说明（点击选择：矩形高亮 / 聚光灯 / 对话气泡 / 括号包注 / 水印）"                        Style="{StaticResource ToolButton}" Click="OnOpenCalloutMenu">
+                    <Button.ContextMenu>
+                        <ContextMenu x:Name="CalloutMenu" />
+                    </Button.ContextMenu>
+                    <Path Style="{StaticResource IconPath}" Data="{StaticResource IcoBubble}" />
+                </Button>
+                <Button x:Name="ToolHighlight" Visibility="Collapsed" Click="OnToolHighlight" />
+                <Button x:Name="ToolSpotlight" Visibility="Collapsed" Click="OnToolSpotlight" />
+                <Button x:Name="ToolChatBubble" Visibility="Collapsed" Click="OnToolChatBubble" />
+                <Button x:Name="ToolBracket" Visibility="Collapsed" Click="OnToolBracket" />
+                <Button x:Name="ToolWatermark" Visibility="Collapsed" Click="OnToolWatermark" />
+                <Button x:Name="ToolBubbleMenu" Visibility="Collapsed" Click="OnOpenBubbleMenu">
+                    <Button.ContextMenu><ContextMenu x:Name="BubbleMenu" /></Button.ContextMenu>
+                </Button>
+            </StackPanel>
+
+            <!-- 7. 测量：测距 / 测角 / 单位 / 放大镜 -->
+            <StackPanel Orientation="Horizontal" Margin="0,0,4,0">
+                <Button x:Name="ToolMeasureMenu" ToolTip="测量与查看（点击选择：测距 / 测角 / 单位切换 / 放大镜）"
+                        Style="{StaticResource ToolButton}" Click="OnOpenMeasureMenu">
+                    <Button.ContextMenu>
+                        <ContextMenu x:Name="MeasureMenu" />
+                    </Button.ContextMenu>
+                    <Path Style="{StaticResource IconPath}" Data="{StaticResource IcoRuler}" />
+                </Button>
+                <Button x:Name="ToolDistance" Visibility="Collapsed" Click="OnToolDistance" />
+                <Button x:Name="ToolAngle" Visibility="Collapsed" Click="OnToolAngle" />
+                <Button x:Name="BtnUnit" Visibility="Collapsed" Click="OnCycleDistanceUnit" />
+                <Button x:Name="ToolMagnifier" Visibility="Collapsed" Click="OnToolMagnifier" />
+            </StackPanel>
+
+            <!-- 8. 撤销 / 重做 -->
+            <StackPanel Orientation="Horizontal" Margin="0,0,4,0">
+                <Button x:Name="BtnUndo" ToolTip="撤销 (Ctrl+Z)" Style="{StaticResource ToolButton}" Click="OnUndo">
+                    <Path Style="{StaticResource IconPath}" Data="{StaticResource IcoUndo}" />
+                </Button>
+                <Button x:Name="BtnRedo" ToolTip="重做 (Ctrl+Y)" Style="{StaticResource ToolButton}" Click="OnRedo">
+                    <Path Style="{StaticResource IconPath}" Data="{StaticResource IcoRedo}" />
+                </Button>
+            </StackPanel>
+
+            <!-- 9. OCR -->
+            <StackPanel Orientation="Horizontal" Margin="0,0,4,0">
+                <Button x:Name="BtnOcr" ToolTip="识别图中文字" Style="{StaticResource ToolButton}" Click="OnOcr">
+                    <Path Style="{StaticResource IconPath}" Data="{StaticResource IcoOcr}" />
+                </Button>
+            </StackPanel>
+
+            <!-- 10. 取消 / 完成 -->
+            <StackPanel Orientation="Horizontal">
+                <Button x:Name="BtnCancel" ToolTip="取消 (Esc)" Style="{StaticResource ToolButton}" Click="OnCancel">
+                    <Path Style="{StaticResource IconPath}" Data="{StaticResource IcoCancel}" />
+                </Button>
+                <Button x:Name="BtnOk" ToolTip="完成 (Enter)" Style="{StaticResource ToolButton}" Click="OnConfirm">
+                    <Path Style="{StaticResource IconPath}" Data="{StaticResource IcoOk}" />
+                </Button>
+            </StackPanel>
+        </WrapPanel>
 
                 <!-- 颜色行：选中哪个，新画的标注就用哪个颜色 -->
                 <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" Margin="0,8,0,0">

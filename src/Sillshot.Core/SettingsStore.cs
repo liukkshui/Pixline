@@ -43,4 +43,34 @@ public static class SettingsStore
     public static string GetDefaultPath() => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
         "Sillshot", "settings.json");
+
+    /// <summary>
+    /// 复制一份设置并应用一处修改（v1.0）。
+    ///
+    /// 为什么需要它：设置项改成不可变式更新后，某处只想改一个字段时
+    /// 不能构造 <c>new AppSettings()</c>——那会把用户其它配置全部冲回默认值。
+    /// 这里用 JSON 往返做深拷贝：AppSettings 全是简单字段，
+    /// 这样写比手写 25 个字段的赋值更不容易漏项，且新增字段自动生效。
+    ///
+    /// 任何一步失败都退回原始实例（宁可这次改动没生效，也不丢用户配置）。
+    /// </summary>
+    public static AppSettings CloneWith(AppSettings source, Action<AppSettings> mutate)
+    {
+        ArgumentNullException.ThrowIfNull(source);
+        ArgumentNullException.ThrowIfNull(mutate);
+
+        try
+        {
+            var json = JsonSerializer.Serialize(source, Options);
+            var copy = JsonSerializer.Deserialize<AppSettings>(json, Options);
+            if (copy is null) return source;
+
+            mutate(copy);
+            return copy;
+        }
+        catch
+        {
+            return source;
+        }
+    }
 }

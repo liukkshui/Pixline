@@ -1,4 +1,4 @@
-﻿<Project Sdk="Microsoft.NET.Sdk">
+<Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
     <TargetFramework>net10.0-windows10.0.26100.0</TargetFramework>
@@ -7,11 +7,12 @@
     <UseWindowsForms>true</UseWindowsForms>
     <Nullable>enable</Nullable>
     <LangVersion>latest</LangVersion>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>Sillshot</AssemblyName>
     <RootNamespace>Sillshot</RootNamespace>
-    <Version>1.0.0</Version>
+    <Version>1.1.0</Version>
     <!-- exe 鏂囦欢鏈韩銆佷换鍔＄鐞嗗櫒銆佹爣棰樻爮閮界敤杩欎竴鏋氬浘鏍囥€?-->
     <ApplicationIcon>Assets\Sillshot.ico</ApplicationIcon>
     <!-- WFO0003锛歐inForms 鍒嗘瀽鍣ㄥ缓璁妸 DPI 鎰熺煡浠?app.manifest 鎸埌
@@ -25,6 +26,20 @@
     <Using Remove="System.Drawing" />
     <Using Remove="System.Windows.Forms" />
   </ItemGroup>
+  <!-- UI Automation：窗口/控件嗅探（v0.4.1）用 .NET 自带的托管程序集。
+
+       ⚠ **不要**把这里改回 <Reference Include="UIAutomationClient" HintPath="...Framework64\v4.0.30319\WPF\...">。
+       v0.4.1 最初就是这么写的，在 .NET 10 上是个**静默的运行时炸弹**：
+       - 编译能过（引用程序集能解析到类型，所以 `using System.Windows.Automation` 不报错）
+       - 但那份 DLL 是 .NET Framework 4.0 的，程序集身份（PublicKeyToken/版本）与
+         .NET 10 的 WindowsDesktop 运行时里自带的那份不一致
+       - 单文件发布时 Private=false 又不拷它，结果运行时要么加载失败、要么与
+         PresentationFramework 的依赖树打架
+       - 症状不固定：托盘图标不出现、部分 WPF 功能静默失效
+
+       .NET 10 的 Microsoft.WindowsDesktop.App 自带 UIAutomationClient / UIAutomationTypes，
+       UseWPF=true 时会自动解析到正确的版本，**不需要任何手动引用**。
+       下面这段注释就是这件事的墓碑，别重犯。 -->
   <ItemGroup>
     <ProjectReference Include="..\Sillshot.Core\Sillshot.Core.csproj" />
   </ItemGroup>

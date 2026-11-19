@@ -29,6 +29,25 @@ public sealed class ClipboardWatcher : IDisposable
     /// </summary>
     public event Action? TextHung;
 
+    /// <summary>
+    /// 捕获到一段可用文本时触发（v1.0），**无论是否上绳**。
+    ///
+    /// 与 <see cref="TextHung"/> 的区别：那个只在真正挂上绳子后触发，
+    /// 这个只要通过了剪贴板策略就触发——首页的历史记录靠它记录文字，
+    /// 所以「文字上绳」关掉时历史里照样看得到。
+    ///
+    /// 参数是已按策略裁剪好的文本（超长会被截断）。
+    /// </summary>
+    public event Action<string>? TextCaptured;
+
+    /// <summary>
+    /// 复制文字时是否挂到绳子上（v1.0，对应 <see cref="Core.AppSettings.TextToLine"/>）。
+    ///
+    /// 默认 true 保持升级前的既有行为。关掉后文字只进历史记录，
+    /// 不再占绳子的一格位置。
+    /// </summary>
+    public bool HangTextToLine { get; set; } = true;
+
     [DllImport("user32.dll")]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     public static extern uint GetClipboardSequenceNumber();
@@ -63,6 +82,13 @@ public sealed class ClipboardWatcher : IDisposable
             var text = Clipboard.GetText();
             var fit = _policy.Evaluate(text, ClipboardService.SuppressTextUntil);
             if (fit is null) return;
+
+            // v1.0：文字先无条件进首页的历史记录（用户要求历史里能看到复制的文字）。
+            TextCaptured?.Invoke(fit);
+
+            // 再按「文字上绳」开关决定要不要占一格绳子。
+            // 关掉时只进历史，不干扰只拿绳子放截图的人。
+            if (!HangTextToLine) return;
 
             var shot = _store.AddText(fit);
             Log.Info($"文本上绳 shot={shot.Id} len={text.Length}");

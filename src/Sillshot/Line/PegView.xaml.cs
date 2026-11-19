@@ -548,11 +548,11 @@ public partial class PegView : UserControl
             var owner = Window.GetWindow(this);
             if (owner is null)
                 MessageBox.Show("「打开」需要写入临时文件，请在设置里启用“临时文件”后再试。",
-                    "Sillshot", MessageBoxButton.OK, MessageBoxImage.Information);
+                    "窗拍", MessageBoxButton.OK, MessageBoxImage.Information);
             else
                 MessageBox.Show(owner,
                     "「打开」需要写入临时文件，请在设置里启用“临时文件”后再试。",
-                    "Sillshot", MessageBoxButton.OK, MessageBoxImage.Information);
+                    "窗拍", MessageBoxButton.OK, MessageBoxImage.Information);
             return;
         }
 
@@ -672,6 +672,15 @@ public partial class PegView : UserControl
                 menu.Items.Add(editItem);
                 menu.Items.Add(new Separator());
             }
+            else if (shot.Kind == ShotKind.Text)
+            {
+                // v1.0：便笺右键直接改文字（用户要求）。
+                // 图片走「编辑标注…」，文字走这条，两类各自有对应的编辑入口。
+                var editTextItem = new MenuItem { Header = "编辑文字…" };
+                editTextItem.Click += (_, _) => EditNoteText();
+                menu.Items.Add(editTextItem);
+                menu.Items.Add(new Separator());
+            }
 
             var openItem = new MenuItem { Header = "打开" };
             openItem.Click += (_, _) => OpenShot();
@@ -715,20 +724,131 @@ public partial class PegView : UserControl
                 return;
             }
 
-            // 原地替换：编辑的是同一张图，不该在绳上多出第二张。
-            if (_store.ReplaceImage(shot.Id, edited))
+            // v1.0：编辑成品进「已编辑照片」——这是与历史记录分开的第二份清单，
+            // 历史里留的是原图（截图时已记录），这里只放改出来的结果。
+            EditedSink?.Invoke(edited);
+
+            // v1.0：覆盖与否由设置决定。
+            //   开（默认）= 老行为，原地换图，绳上仍是同一格；
+            //   关 = 原图留在原位不动，编辑结果作为新的一格上绳，两版可并排对比。
+            if (OverwriteOnEdit)
             {
-                Log.Info($"编辑标注完成 shot={shot.Id} {edited.PixelWidth}x{edited.PixelHeight}");
+                if (_store.ReplaceImage(shot.Id, edited))
+                {
+                    Log.Info($"编辑标注完成（覆盖原图）shot={shot.Id} {edited.PixelWidth}x{edited.PixelHeight}");
+                }
+                else
+                {
+                    Log.Error($"编辑标注后替换失败（图可能已被移走）shot={shot.Id}");
+                }
             }
             else
             {
-                Log.Error($"编辑标注后替换失败（图可能已被移走）shot={shot.Id}");
+                _store.Add(edited);
+                Log.Info($"编辑标注完成（另起一格）shot={shot.Id} {edited.PixelWidth}x{edited.PixelHeight}");
             }
         }
         catch (Exception ex)
         {
             Log.Error($"编辑标注失败 shot={shot.Id}", ex);
         }
+    }
+
+    /// <summary>
+    /// 编辑完成后的成品去向（v1.0）。
+    ///
+    /// 做成**静态**事件而不是实例属性：PegView 由 LineWindow 在每次屏幕重建时
+    /// 重新创建，逐个挂接必然漏掉新创建的实例。静态事件只需在 App 启动时挂一次，
+    /// 覆盖全生命周期内所有相框。
+    /// </summary>
+    public static event Action<System.Windows.Media.Imaging.BitmapSource>? EditedSink;
+
+    /// <summary>
+    /// 编辑后是否覆盖绳上原图（v1.0，来自 <see cref="Core.AppSettings.OverwriteOnEdit"/>）。
+    ///
+    /// 静态的理由同上：设置对所有相框统一生效。
+    /// 默认 true 保持升级前的行为。
+    /// </summary>
+    public static bool OverwriteOnEdit { get; set; } = true;
+
+    /// <summary>
+    /// 便笺右键 →「编辑文字…」（v1.0）：弹输入框改这张便笺的内容。
+    ///
+    /// <see cref="Shot.Text"/> 是 init-only（不可变），所以采取
+    /// 「移除旧的 + 追加新的」：新便笺会出现在绳子最新一端，
+    /// 与首页历史记录里改文字的处理方式一致。
+    ///
+    /// 取消或留空都不改动原便笺——清空内容不该被理解成"删掉这张便笺"，
+    /// 想删请用「移除」。
+    /// </summary>
+    private void EditNoteText()
+    {
+        if (!TryResolveShot(out var shot)) return;
+        if (shot.Kind != ShotKind.Text) return;
+
+        var dialog = new Window
+        {
+            Title = "编辑文字",
+            Width = 460,
+            Height = 300,
+            WindowStartupLocation = WindowStartupLocation.CenterScreen,
+            ResizeMode = ResizeMode.CanResize,
+            ShowInTaskbar = false,
+        };
+
+        var grid = new Grid { Margin = new Thickness(16) };
+        grid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+        grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+
+        var box = new TextBox
+        {
+            Text = shot.Text ?? string.Empty,
+            AcceptsReturn = true,
+            TextWrapping = TextWrapping.Wrap,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            FontSize = 14,
+            Padding = new Thickness(8),
+        };
+        grid.Children.Add(box);
+
+        var buttons = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            HorizontalAlignment = HorizontalAlignment.Right,
+            Margin = new Thickness(0, 12, 0, 0),
+        };
+        var ok = new Button { Content = "保存", Width = 88, Height = 30, IsDefault = true };
+        var cancel = new Button
+        {
+            Content = "取消", Width = 88, Height = 30,
+            Margin = new Thickness(8, 0, 0, 0), IsCancel = true,
+        };
+        buttons.Children.Add(ok);
+        buttons.Children.Add(cancel);
+        Grid.SetRow(buttons, 1);
+        grid.Children.Add(buttons);
+
+        dialog.Content = grid;
+        box.Focus();
+        box.SelectAll();
+
+        ok.Click += (_, _) =>
+        {
+            var text = box.Text.Trim();
+            if (text.Length == 0)
+            {
+                // 留空不做事：清空内容不等于删除便笺
+                dialog.DialogResult = false;
+                return;
+            }
+
+            _store.Remove(shot.Id);
+            _store.AddText(text);
+            Log.Info($"便笺文字已编辑 shot={shot.Id}");
+            dialog.DialogResult = true;
+        };
+
+        dialog.ShowDialog();
     }
 
     private void TogglePinned()

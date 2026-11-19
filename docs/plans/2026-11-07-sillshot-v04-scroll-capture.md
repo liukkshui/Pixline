@@ -131,9 +131,9 @@ public class ScrollGeometryTests
 - [ ] **Step 3: 跑测试确认失败**
 
 ```powershell
-$dst = Join-Path $env:TEMP 'Sillshot-test'
+$dst = Join-Path $env:TEMP 'sillshot-test'
 if (Test-Path $dst) { Remove-Item $dst -Recurse -Force }
-robocopy '$REPO_ROOT' $dst /E /XD bin obj .git .superpowers dist dist-sc /NFL /NDL /NJH /NJS /NP | Out-Null
+robocopy 'D:\Microsoft\Documents\deepseek-harness\default-workspace\sillshot' $dst /E /XD bin obj .git .superpowers dist dist-sc /NFL /NDL /NJH /NJS /NP | Out-Null
 Push-Location $dst; dotnet test tests\Sillshot.Core.Tests\Sillshot.Core.Tests.csproj -c Debug; Pop-Location
 ```
 

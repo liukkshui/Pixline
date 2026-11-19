@@ -7,26 +7,52 @@ using System.Text;
 namespace Sillshot.Interop;
 
 /// <summary>
-/// 自绘程序图标：圆角深色底板上，一根下垂的晾衣绳挂着三件小衣物。
+/// 自绘程序图标：圆角浅色底板上，一根下垂的晾衣绳挂着三件小衣物。
 ///
 /// 同一个画法同时供三处使用：
 /// - 托盘（16/32）
-/// - exe 文件图标（16..256，见 scripts/make-icon）
+/// - exe 文件图标（16..256，见 tools/MakeIcon）
 /// - 窗口标题栏（系统自动从 exe 图标取）
 /// 所以画法必须能缩放到任何尺寸而不糊——全部用矢量绘制（路径 + 抗锯齿）。
+///
+/// ── v1.1：底板改浅色（用户要求），但必须够"窗拍" ──
+/// 第一版把底板做成几乎纯白（FB→E7），结果 16/20px 下整枚图标淡成一块白斑：
+/// 绳子与底板明度差太小、衣物的饱和度也被白底冲淡，"晾衣绳挂衣服"这个图形
+/// 在最关键的托盘尺寸上根本认不出来。
+///
+/// 这一版的改法：
+/// 1. 底板压到浅蓝灰（D8DEEF→B9C4DE），和浅色任务栏仍有明显分界，
+///    但给绳子和衣物留出了足够的对比空间；
+/// 2. 绳子加粗并改成近黑（2A2F3D），弧线是整枚图标的"主结构"，必须一眼可见；
+/// 3. 衣物加大、加饱和，三种颜色拉开明度差（蓝/绿/橙），小尺寸下也是三个清晰色块；
+/// 4. 小尺寸（≤20px）走另一套坐标：衣物顶到绳上、去掉夹子与高光，只保留可辨认轮廓。
 /// </summary>
 public static class IconFactory
 {
-    // 品牌色：深色底板 + 三件不同颜色的衣物，跟界面里的相框配色呼应。
-    private static readonly Color PlateTop = Color.FromArgb(0xFF, 0x2A, 0x2E, 0x3A);
-    private static readonly Color PlateBottom = Color.FromArgb(0xFF, 0x16, 0x18, 0x1E);
-    private static readonly Color RopeColor = Color.FromArgb(0xFF, 0xD8, 0xDE, 0xE8);
+    /// <summary>底板渐变：浅蓝灰，比纯白深一档，保证在浅色任务栏 / 白底资源管理器上都有分界。</summary>
+    private static readonly Color PlateTop = Color.FromArgb(0xFF, 0xDE, 0xE3, 0xF2);
+    private static readonly Color PlateBottom = Color.FromArgb(0xFF, 0xB8, 0xC3, 0xDD);
+
+    /// <summary>底板描边：中性深灰蓝，给圆角一个明确的轮廓。</summary>
+    private static readonly Color PlateBorder = Color.FromArgb(0x66, 0x4A, 0x54, 0x78);
+
+    /// <summary>
+    /// 绳子颜色：近黑蓝。原先深底板用浅灰绳，浅底必须反过来——
+    /// 绳是整枚图标的主结构线，明度必须压到底，否则 16px 下直接消失。
+    /// </summary>
+    private static readonly Color RopeColor = Color.FromArgb(0xFF, 0x2A, 0x2F, 0x3D);
+
+    /// <summary>夹子颜色：浅灰白，压在深绳上做"扣住"的读数。</summary>
+    private static readonly Color ClipColor = Color.FromArgb(0xFF, 0xF4, 0xF6, 0xFC);
+
+    /// <summary>夹子描边：深色细线，保证白夹子在浅板上也有形。</summary>
+    private static readonly Color ClipOutline = Color.FromArgb(0x88, 0x2A, 0x2F, 0x3D);
 
     private static readonly Color[] Clothes =
     {
-        Color.FromArgb(0xFF, 0x5B, 0xA8, 0xFF),   // 蓝
-        Color.FromArgb(0xFF, 0x5E, 0xD3, 0x92),   // 绿
-        Color.FromArgb(0xFF, 0xF0, 0xA0, 0x5C),   // 橙
+        Color.FromArgb(0xFF, 0x3D, 0x8B, 0xF0),   // 蓝（压深，白底上不吃色）
+        Color.FromArgb(0xFF, 0x2F, 0xBF, 0x74),   // 绿
+        Color.FromArgb(0xFF, 0xF2, 0x8C, 0x33),   // 橙
     };
 
     /// <summary>托盘用：16 + 32 两档。</summary>
@@ -95,74 +121,107 @@ public static class IconFactory
         g.PixelOffsetMode = PixelOffsetMode.HighQuality;
         g.Clear(Color.Transparent);
 
-        // 小尺寸（≤20px）用"简化版"：去边距、衣物占满、不画夹子和高光。
-        // 16px 下连夹子有 1px 都不到，画了只会糊成一团脏点。
+        // 小尺寸（≤20px）用"简化版"：去边距、衣物撑满、不画夹子和高光。
+        // 16px 下夹子只有 1px 不到，画了只会糊成脏点，反而降低辨识度。
         var small = size <= 20;
 
         // 统一缩放：设计稿是 32×32，大图标按倍数放大、小图标按倍数缩小。
         var k = size / 32f;
         g.ScaleTransform(k, k);
 
-        // 1) 圆角深色底板。小图不留边，尽量让内容占满像素。
+        // 1) 圆角底板。小图不留边，让衣物尽量占满像素。
         var inset = small ? 0f : 1.5f;
         using (var plate = RoundedRect(new RectangleF(inset, inset, 32 - inset * 2, 32 - inset * 2),
-                   small ? 5f : 7f))
+                   small ? 6f : 7f))
         using (var brush = new LinearGradientBrush(
                    new RectangleF(0, 0, 32, 32), PlateTop, PlateBottom, 90f))
         {
             g.FillPath(brush, plate);
+
+            // 描边：小图也画，但用更细的笔——它是小尺寸下唯一能勾出圆角形状的东西。
+            using var borderPen = new Pen(PlateBorder, small ? 0.7f : 0.9f);
+            g.DrawPath(borderPen, plate);
         }
 
-        // 2) 绳子：一条从上沿垂下、两端被拉住的弧。
-        using (var ropePen = new Pen(RopeColor, small ? 1.9f : 1.3f)
+        // 2) 绳子：从左上垂到右上的弧。这是"晾"这个动作唯一的载体，必须够粗。
+        //    大图 1.9、小图 2.6（相对设计稿单位），小图更粗是为了缩到 16px 后仍剩 ~1.2px。
+        using (var ropePen = new Pen(RopeColor, small ? 2.6f : 1.9f)
                {
                    StartCap = LineCap.Round,
                    EndCap = LineCap.Round,
+                   LineJoin = LineJoin.Round,
                })
         {
             using var rope = new GraphicsPath();
-            rope.AddBezier(
-                new PointF(5f, 7.5f),
-                new PointF(10f, 15.5f),
-                new PointF(22f, 15.5f),
-                new PointF(27f, 7.5f));
+            // 小图把弧压得更平（垂度浅），否则缩到 16px 后弧线会顶到衣物、
+            // 把"绳在上、衣服垂在下"的层次压没了。
+            if (small)
+            {
+                rope.AddBezier(
+                    new PointF(4.0f, 7.0f),
+                    new PointF(11f, 12.6f),
+                    new PointF(21f, 12.6f),
+                    new PointF(28.0f, 7.0f));
+            }
+            else
+            {
+                rope.AddBezier(
+                    new PointF(4.5f, 6.5f),
+                    new PointF(10f, 15.5f),
+                    new PointF(22f, 15.5f),
+                    new PointF(27.5f, 6.5f));
+            }
             g.DrawPath(ropePen, rope);
         }
 
-        // 3) 三件衣物：挂在线下方，各自顶边贴着绳的弧线。
+        // 3) 三件衣物。顶边压在绳的弧线上，尺寸按绳的垂度排：
+        //    两侧挂得高、中间挂得低，这个起伏就是"挂在绳上"的读数来源。
         if (small)
         {
-            // 简化版：更大、更靠中间，凑成一眼能认出的三个色点。
-            DrawClothes(g, 5.6f, 10.5f, 7.0f, 8.5f, Clothes[0]);
-            DrawClothes(g, 12.6f, 12.6f, 6.8f, 8.2f, Clothes[1]);
-            DrawClothes(g, 19.6f, 10.3f, 7.0f, 8.5f, Clothes[2]);
+            // 简化版：三块色块，但留出四周呼吸位（16px 下撑满反而糊成一团），
+            // 顶边严格贴绳弧，中间那件略低 —— 保住"绳 + 三件垂下物"的层次。
+            DrawClothes(g, 4.2f, 9.4f, 7.4f, 8.6f, Clothes[0], 1.8f);
+            DrawClothes(g, 12.3f, 11.4f, 7.4f, 8.6f, Clothes[1], 1.8f);
+            DrawClothes(g, 20.4f, 9.4f, 7.4f, 8.6f, Clothes[2], 1.8f);
         }
         else
         {
-            DrawClothes(g, 7.4f, 10.8f, 5.4f, 6.2f, Clothes[0]);
-            DrawClothes(g, 13.4f, 12.6f, 5.2f, 6.0f, Clothes[1]);
-            DrawClothes(g, 19.2f, 10.6f, 5.4f, 6.2f, Clothes[2]);
+            DrawClothes(g, 6.6f, 10.2f, 6.2f, 7.4f, Clothes[0], 1.7f);
+            DrawClothes(g, 12.9f, 12.4f, 6.0f, 7.2f, Clothes[1], 1.7f);
+            DrawClothes(g, 19.2f, 10.0f, 6.2f, 7.4f, Clothes[2], 1.7f);
 
-            // 高光只在能看清的尺寸上画。
-            using var highlight = new SolidBrush(Color.FromArgb(0x38, 0xFF, 0xFF, 0xFF));
-            g.FillPath(highlight, RoundedRect(new RectangleF(7.4f, 10.8f, 5.4f, 2.1f), 1.5f));
-            g.FillPath(highlight, RoundedRect(new RectangleF(13.4f, 12.6f, 5.2f, 2.0f), 1.5f));
-            g.FillPath(highlight, RoundedRect(new RectangleF(19.2f, 10.6f, 5.4f, 2.1f), 1.5f));
+            // 4) 高光：只在大尺寸画，压一条更亮的横带，做出"布面"的光泽。
+            using (var highlight = new SolidBrush(Color.FromArgb(0x2E, 0xFF, 0xFF, 0xFF)))
+            {
+                g.FillPath(highlight, RoundedRect(new RectangleF(6.6f, 10.2f, 6.2f, 2.4f), 1.2f));
+                g.FillPath(highlight, RoundedRect(new RectangleF(12.9f, 12.4f, 6.0f, 2.3f), 1.2f));
+                g.FillPath(highlight, RoundedRect(new RectangleF(19.2f, 10.0f, 6.2f, 2.4f), 1.2f));
+            }
 
-            // 5) 夹子：每件衣物顶部一枚小圆角扣，压在绳上——这样才像"挂在绳上"。
-            using var clipBrush = new SolidBrush(Color.FromArgb(0xFF, 0xF2, 0xF2, 0xF6));
-            g.FillPath(clipBrush, RoundedRect(new RectangleF(9.9f, 9.4f, 1.6f, 2.4f), 0.7f));
-            g.FillPath(clipBrush, RoundedRect(new RectangleF(15.6f, 11.2f, 1.6f, 2.4f), 0.7f));
-            g.FillPath(clipBrush, RoundedRect(new RectangleF(21.5f, 9.2f, 1.6f, 2.4f), 0.7f));
+            // 5) 夹子：每件衣物顶部一枚小圆角扣，压在绳与衣物的交界处。
+            //    白夹子 + 深描边：浅板上白块会糊，必须有轮廓才成形。
+            using var clipBrush = new SolidBrush(ClipColor);
+            using var clipPen = new Pen(ClipOutline, 0.6f);
+            foreach (var clip in new[]
+                     {
+                         new RectangleF(9.1f, 8.8f, 1.9f, 2.8f),
+                         new RectangleF(15.2f, 11.0f, 1.9f, 2.8f),
+                         new RectangleF(21.4f, 8.6f, 1.9f, 2.8f),
+                     })
+            {
+                using var clipPath = RoundedRect(clip, 0.8f);
+                g.FillPath(clipBrush, clipPath);
+                g.DrawPath(clipPen, clipPath);
+            }
         }
 
         return bmp;
     }
 
-    private static void DrawClothes(Graphics g, float x, float y, float w, float h, Color color)
+    private static void DrawClothes(Graphics g, float x, float y, float w, float h, Color color, float radius)
     {
         using var brush = new SolidBrush(color);
-        using var path = RoundedRect(new RectangleF(x, y, w, h), 1.6f);
+        using var path = RoundedRect(new RectangleF(x, y, w, h), radius);
         g.FillPath(brush, path);
     }
 

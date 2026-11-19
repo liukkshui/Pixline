@@ -19,12 +19,22 @@ public partial class App : Application
     private Mutex? _mutex;
     private TrayIcon? _tray;
     private HotkeyService? _hotkeys;
+    private ScrollCapture.ScrollCaptureRunner? _scrollRunner;
     private ShotStore? _store;
     private ScreenManager? _screens;
     private FullScreenWatcher? _fullScreen;
     private SessionWatcher? _session;
     private ClipboardWatcher? _clipboardWatcher;
     private System.Timers.Timer? _clearTimer;
+
+    /// <summary>历史记录（v1.0）：只放原图与文字，纯内存，不跨重启。</summary>
+    private HistoryStore? _history;
+
+    /// <summary>已编辑照片（v1.0）：只放编辑成品，纯内存，不跨重启。</summary>
+    private EditedStore? _editedStore;
+
+    /// <summary>首页窗口（v1.0）。为空表示还没打开或已被用户关掉。</summary>
+    private UI.HomeWindow? _home;
 
     /// <summary>全局滚轮钩子（只拦截绳带区域内的滚轮）。</summary>
     private Sillshot.Line.WheelHook? _wheelHook;
@@ -100,7 +110,7 @@ public partial class App : Application
         _mutex = new Mutex(true, @"Local\Sillshot.SingleInstance", out var created);
         if (!created)
         {
-            MessageBox.Show("Sillshot 已经在运行了。", "Sillshot", MessageBoxButton.OK, MessageBoxImage.Information);
+            MessageBox.Show("窗拍已经在运行了。", "Sillshot", MessageBoxButton.OK, MessageBoxImage.Information);
             Shutdown();
             return;
         }
@@ -113,25 +123,43 @@ public partial class App : Application
 
         _settings = SettingsStore.Load(_settingsPath);
 
+        // 启动埋点（v0.5.0 诊断）：托盘/拖放这类 Shell 交互出问题时，日志里必须有
+        // "程序起来了、走到哪一步了"的痕迹，否则只能靠猜。这几行是排障基线，不要删。
+        Log.Info($"===== 启动 v{typeof(App).Assembly.GetName().Version} pid={Environment.ProcessId} =====");
+        Log.Info($"工作集基线 64位进程={Environment.Is64BitProcess} 会话={System.Diagnostics.Process.GetCurrentProcess().SessionId}");
+
         _tray = new TrayIcon();
+        Log.Info($"托盘对象已构造 CanUndo 回调={(_tray.CanUndo is not null)}");
         // 菜单快捷键提示按当前设置拼，而不是硬编码默认组合（不做完整订阅，够用即止）。
         _tray.CaptureMenuText = $"截图  {_settings.HotkeyCapture}";
         _tray.ToggleLineMenuText = $"显示/隐藏  {_settings.HotkeyToggleLine}";
         _tray.CaptureRequested += () => Dispatcher.InvokeAsync(StartCapture);
         _tray.QuitRequested += Shutdown;
-        _tray.OpenSettings = () =>
-        {
-            var window = new UI.SettingsWindow(_settings, _settingsPath, ApplySettings, ProbeHotkeyAvailable, SuspendHotkeys);
-            window.ShowDialog();
-        };
+        // v1.1：托盘「设置…」不再弹独立小窗，直接打开首页并切到设置页。
+        // 全程序只有 SettingsPanel 这一份设置实现，避免两套界面各存一份逻辑。
+        _tray.OpenSettings = () => Dispatcher.InvokeAsync(ShowSettingsPage);
+
+        // v1.0：托盘里加「打开首页」——首页是主界面，但用户可能关掉了它
+        // （收起到托盘），需要一条回去的路。
+        _tray.OpenHome = () => Dispatcher.InvokeAsync(ShowHomeWindow);
 
         // 队列上限 / 清理时限即时生效：直接写进 store（改小当场淘汰、改 ttl 当场清超龄）。
         var store = new ShotStore(
-            maxShots: _settings.MaxShots,
+            maxShots: CloseActionValue.ClampCapacity(_settings.LineCapacity),
             ttl: TimeSpan.FromMinutes(_settings.TtlMinutes),
             memoryBudgetBytes: 256L * 1024 * 1024,
             clock: new SystemClock());
         _store = store;
+
+        // v1.0：首页用的两份内存清单。与绳子独立——历史记录记「发生过什么」，
+        // 已编辑照片记「改出来什么」，两者都不参与绳子的容量淘汰。
+        _history = new HistoryStore();
+        _editedStore = new EditedStore();
+
+        // v1.0：编辑完成的成品进「已编辑照片」。
+        // 用静态事件挂一次即可覆盖所有屏幕重建后新建的相框。
+        Sillshot.Line.PegView.EditedSink += image => _editedStore?.Add(image);
+        Sillshot.Line.PegView.OverwriteOnEdit = _settings.OverwriteOnEdit;
         // 复制文本到别处 → 自动挂一张便笺上绳；每 400ms 轮询剪贴板序列号。
         _clipboardWatcher = new ClipboardWatcher(store);
         WireClipboardAutoShow(_clipboardWatcher);
@@ -178,6 +206,9 @@ public partial class App : Application
             if (restored) screens.PrimaryLine?.SlideIn();
         };
         _tray.Show();
+        // Show() 只是把 NotifyIcon.Visible 设 true，真正的 Shell_NotifyIcon 注册在里面。
+        // 这一步失败不会抛异常（WinForms 会吞），所以必须记一笔，否则托盘不显示时无从判断。
+        Log.Info("托盘 Show() 已调用（若此后任务栏仍无图标，说明 Shell_NotifyIcon 注册被系统拒绝）");
 
         _hotkeys = new HotkeyService();
         _hotkeys.Pressed += id =>
@@ -186,11 +217,14 @@ public partial class App : Application
             // 不要在 WndProc 里直接开 ShowDialog 的嵌套消息泵：等钩子返回后再跑。
             if (id == 1) Dispatcher.InvokeAsync(StartCapture);
             else if (id == 2) Dispatcher.InvokeAsync(TogglePrimaryLine);
+            // 长截图是异步流程（覆盖层开着就返回），和截图共用 _capturing 重入闸。
+            else if (id == 5) Dispatcher.InvokeAsync(StartScrollCapture);
             else if (id == 3 && _debugRebuild) Dispatcher.InvokeAsync(() => screens.Rebuild(force: true));
             else if (id == 4 && _debugFullScreen) Dispatcher.InvokeAsync(() => _fullScreen?.Force(!_fullScreen.IsFullScreen));
         };
         if (!_hotkeys.Register(1, _settings.HotkeyCapture)) Log.Error("截图热键被占用");
         if (!_hotkeys.Register(2, _settings.HotkeyToggleLine)) Log.Error("切换热键被占用");
+        if (!_hotkeys.Register(5, _settings.HotkeyScrollCapture)) Log.Error("长截图热键被占用");
         if (_debugRebuild)
         {
             // Ctrl+Alt+R 在本机被别的进程占用（注册错误码 1409），调试重建换用 F10。
@@ -216,6 +250,94 @@ public partial class App : Application
         // （ScreenManager 只建线不 Show，展开由热区悬停 / 热键 / 截图落库触发），所以这里
         // 无需额外判断；记进日志，方便从 %LOCALAPPDATA%\Sillshot\logs 核对自启是否走到了这条分支。
         Log.Info(_launchMinimized ? "Sillshot started (--minimized)" : "Sillshot started");
+
+        // v1.0：启动时清空所有图文。
+        //
+        // 用户明确要求「关机重启时清空所有图文」——历史记录、已编辑照片、绳子上的
+        // 全部不跨进程存活。三个 store 都是纯内存结构（没有序列化代码），
+        // 所以这里清一次就够，不需要处理磁盘残留。
+        ClearAllContentOnStartup();
+
+        // v1.0：启动后直接打开首页（用户选择「启动时直接开首页」）。
+        // --minimized 时不开，保持"静默自启"的原有语义。
+        if (!_launchMinimized)
+        {
+            ShowHomeWindow();
+        }
+    }
+
+    /// <summary>
+    /// 清空历史记录、已编辑照片、绳子上的全部图文（v1.0）。
+    ///
+    /// 三个 store 都是纯内存结构，理论上一启动就是空的；
+    /// 这里显式清一次是为了防住两种边角：
+    /// 1) 将来若有人给它们加了持久化，这条清理会自动兜住；
+    /// 2) 进程内「重启」类操作（比如将来的重新加载设置）走同一条路径时行为一致。
+    /// </summary>
+    private void ClearAllContentOnStartup()
+    {
+        try
+        {
+            _store?.RemoveAll();
+            _history?.Clear();
+            _editedStore?.Clear();
+            Log.Info("启动清理：历史记录 / 已编辑照片 / 绳子上的图文已清空");
+        }
+        catch (Exception ex)
+        {
+            Log.Error("启动清理失败", ex);
+        }
+    }
+
+    /// <summary>
+    /// 打开首页（v1.0）。已打开则只是前置，不重复创建。
+    /// </summary>
+    private void ShowHomeWindow()
+    {
+        if (_home is not null)
+        {
+            if (!_home.IsVisible) _home.Show();
+            if (_home.WindowState == WindowState.Minimized) _home.WindowState = WindowState.Normal;
+            _home.Activate();
+            return;
+        }
+
+        try
+        {
+            _home = new UI.HomeWindow(
+                _settings,
+                _history!,
+                _editedStore!,
+                ApplySettings,
+                ProbeHotkeyAvailable,
+                SuspendHotkeys,
+                next =>
+                {
+                    // 首页保存设置后：落盘 + 就地应用（复用与旧设置窗同一条路径）
+                    SettingsStore.Save(next, _settingsPath);
+                    _settings = next;
+                });
+
+            _home.Closed += (_, _) => _home = null;
+            _home.Show();
+            Log.Info("首页已打开");
+        }
+        catch (Exception ex)
+        {
+            Log.Error("打开首页失败", ex);
+        }
+    }
+
+    /// <summary>
+    /// 打开首页并切到「设置」页（v1.1）。托盘右键的「设置…」直接调这里，
+    /// 取代原来的独立设置小窗——设置界面全程序只有首页这一份。
+    /// </summary>
+    private void ShowSettingsPage()
+    {
+        ShowHomeWindow();
+        // 新建与复用两条路都要切页：ShowHomeWindow 内部可能刚构造出窗口，
+        // 也可能只是把已有窗口前置，所以切页放在它之后统一做。
+        _home?.ShowSettingsPage();
     }
 
     /// <summary>
@@ -227,7 +349,8 @@ public partial class App : Application
     {
         if (_hotkeys is null) return false;
         if (_hotkeys.Register(1, next.HotkeyCapture) &&
-            _hotkeys.Register(2, next.HotkeyToggleLine))
+            _hotkeys.Register(2, next.HotkeyToggleLine) &&
+            _hotkeys.Register(5, next.HotkeyScrollCapture))
         {
             ApplyRuntimeConfig(next);
             _settings = next;
@@ -245,6 +368,7 @@ public partial class App : Application
         // 回滚到旧热键，保证旧的组合仍然生效。
         _hotkeys.Register(1, _settings.HotkeyCapture);
         _hotkeys.Register(2, _settings.HotkeyToggleLine);
+        _hotkeys.Register(5, _settings.HotkeyScrollCapture);
         return false;
     }
 
@@ -276,6 +400,8 @@ public partial class App : Application
             if (_hotkeys is null) return;
             if (!_hotkeys.Register(1, _settings.HotkeyCapture)) Log.Error("恢复截图热键失败");
             if (!_hotkeys.Register(2, _settings.HotkeyToggleLine)) Log.Error("恢复切换热键失败");
+            // UnregisterAll 把 5 号也注销了：不重绑的话，开过一次设置窗长截图热键就永久失效。
+            if (!_hotkeys.Register(5, _settings.HotkeyScrollCapture)) Log.Error("恢复长截图热键失败");
         };
     }
 
@@ -290,7 +416,11 @@ public partial class App : Application
     private void ApplyRuntimeConfig(AppSettings next)
     {
         if (_store is null) return;
-        if (_store.MaxShots != next.MaxShots) _store.MaxShots = next.MaxShots;
+
+        // v1.0：上限改用 LineCapacity（1~30）。MaxShots 是它的兼容别名，
+        // 两者由设置面板写成同一个值，这里读 LineCapacity 即可。
+        var capacity = CloseActionValue.ClampCapacity(next.LineCapacity);
+        if (_store.MaxShots != capacity) _store.MaxShots = capacity;
         var ttl = TimeSpan.FromMinutes(next.TtlMinutes);
         if (_store.Ttl != ttl) _store.Ttl = ttl;
 
@@ -311,6 +441,16 @@ public partial class App : Application
         var pegChanged = PegOptionsChanged(_settings, next);
         if (pegChanged) _screens?.SetPegOptions(BuildPegOptions(next));
         if (colorChanged || pegChanged) _screens?.Rebuild(force: true);
+
+        // v1.0 新增开关：都是"下一次操作时才用"的值，改完立刻生效，不需要重建任何窗口。
+        //   TextToLine      → 剪贴板监听器是否把文字挂上绳子
+        //   OverwriteOnEdit → 相框编辑后是原地替换还是另起一格
+        // CopyAfterCapture 每次截图时现读 _settings，无需同步。
+        if (_clipboardWatcher is not null)
+        {
+            _clipboardWatcher.HangTextToLine = next.TextToLine;
+        }
+        Sillshot.Line.PegView.OverwriteOnEdit = next.OverwriteOnEdit;
     }
 
     /// <summary>相框/便笺渲染相关设置是否变了（决定要不要重建条子）。</summary>
@@ -413,6 +553,97 @@ public partial class App : Application
     }
 
     /// <summary>
+    /// 长截图入口（v0.4.0）：框选 → 交给 ScrollCaptureRunner。
+    ///
+    /// 这是异步流程：Runner.Start 铺开覆盖层就返回，条子/热区的恢复必须挂在
+    /// onShot / onCancel 两条出口上，**不能**在 finally 里立刻恢复
+    /// （那样 Topmost 的条子会压在还开着的覆盖层上面）。
+    /// </summary>
+    private void StartScrollCapture()
+    {
+        if (_capturing) return;
+
+        _capturing = true;
+        var hidden = new List<LineWindow>();
+        try
+        {
+            _screens?.SuspendForCapture();
+
+            if (_screens is not null)
+            {
+                foreach (var line in _screens.Lines)
+                {
+                    if (!line.IsVisible) continue;
+                    hidden.Add(line);
+                    line.Hide();
+                }
+            }
+
+            if (hidden.Count > 0)
+            {
+                Dispatcher.Invoke(() => { }, DispatcherPriority.Render);
+                Interop.NativeMethods.DwmFlush();
+            }
+
+            var (image, x, y) = Capture.ScreenCapture.CaptureVirtualScreen();
+            var scale = Interop.Dpi.ScaleAt(x + image.PixelWidth / 2, y + image.PixelHeight / 2);
+
+            var overlay = new Capture.CaptureOverlay(image, x, y, scale);
+            var rectPx = overlay.ShowDialogAndSelect();
+            if (rectPx is null)
+            {
+                Log.Info("长截图取消（未框选）");
+                RestoreAfterScrollCapture(hidden);
+                return;
+            }
+
+            var scale2 = Interop.Dpi.ScaleAt(
+                rectPx.Value.X + rectPx.Value.Width / 2,
+                rectPx.Value.Y + rectPx.Value.Height / 2);
+
+            // 单屏校验：跨屏时缩放不一致，无法对齐。
+            var midY = rectPx.Value.Y + rectPx.Value.Height / 2;
+            var leftScale = Interop.Dpi.ScaleAt(rectPx.Value.X, midY);
+            var rightScale = Interop.Dpi.ScaleAt(rectPx.Value.X + rectPx.Value.Width - 1, midY);
+            if (Math.Abs(leftScale - rightScale) > 0.01)
+            {
+                Log.Error("长截图选区跨越了不同缩放的显示器");
+                MessageBox.Show("长截图需要在单块屏幕内", "窗拍", MessageBoxButton.OK, MessageBoxImage.Warning);
+                RestoreAfterScrollCapture(hidden);
+                return;
+            }
+
+            _scrollRunner ??= new ScrollCapture.ScrollCaptureRunner();
+            _scrollRunner.Start(
+                rectPx.Value,
+                scale2,
+                shot =>
+                {
+                    AcceptCapture(shot);
+                    RestoreAfterScrollCapture(hidden);
+                },
+                () => RestoreAfterScrollCapture(hidden));
+        }
+        catch (Exception ex)
+        {
+            Log.Error("长截图取选区失败", ex);
+            RestoreAfterScrollCapture(hidden);
+        }
+    }
+
+    /// <summary>长截图结束（出图或取消）后恢复条子与热区。幂等。</summary>
+    private void RestoreAfterScrollCapture(List<LineWindow> hidden)
+    {
+        _capturing = false;
+        _screens?.ResumeAfterCapture();
+        foreach (var line in hidden)
+        {
+            if (!line.IsClosed) line.Show();
+        }
+        hidden.Clear();
+    }
+
+    /// <summary>
     /// 一张裁好的截图落库，并按「截图后自动弹出」开关决定要不要把条子弹出来。
     /// 注意两个事实：① 关掉开关只是不弹条子，图照样上绳；② Add 可能当场被挤掉
     /// （钉住的图占满上限/超预算），那时既不弹也不假装挂上了。
@@ -420,11 +651,29 @@ public partial class App : Application
     private void AcceptCapture(System.Windows.Media.Imaging.BitmapSource shot)
     {
         Log.Info($"截图完成 {shot.PixelWidth}x{shot.PixelHeight}");
+
+        // v1.0：进历史记录（只放原图，编辑成品另有 EditedStore）。
+        // 放在入绳之前：即使这张图因为队列上限被当场淘汰，它也该留在历史里。
+        _history?.AddImage(shot);
+
         var added = _store!.Add(shot);
         if (!_store.Shots.Contains(added))
         {
             Log.Error($"截图未入架：{shot.PixelWidth}x{shot.PixelHeight} 被上限/内存预算当场淘汰");
             return;
+        }
+
+        // v1.0：按设置自动把截图放进剪贴板（默认开，沿用截图工具惯例）
+        if (_settings.CopyAfterCapture)
+        {
+            if (ClipboardService.TrySetImage(shot, out var copyError))
+            {
+                Log.Debug("截图已自动复制到剪贴板");
+            }
+            else
+            {
+                Log.Error($"截图自动复制失败：{copyError}");
+            }
         }
 
         // 用户得看见新图落下来；但「截图后自动弹出」关掉时只上图、不弹条子。
@@ -450,6 +699,13 @@ public partial class App : Application
     /// </summary>
     private void WireClipboardAutoShow(ClipboardWatcher watcher)
     {
+        // v1.0：文字被捕获就进历史记录（不管是否上绳）。
+        // 用户要求：历史记录里要看得到复制过的文字；而「文字上绳」是另一个开关。
+        watcher.TextCaptured += text => _history?.AddText(text);
+
+        // v1.0：「文字上绳」开关在启动时同步一次，之后改设置也要跟着变（见 ApplySettings）。
+        watcher.HangTextToLine = _settings.TextToLine;
+
         watcher.TextHung += () =>
         {
             if (!ShouldAutoShowOnCopy()) return;
