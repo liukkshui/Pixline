@@ -230,34 +230,37 @@ public static class WindowSniffer
 
 
     /// <summary>
-    /// 取窗口的「边缘带」宽度（物理像素）。
+    /// 从 Z 序顶端往下找「光标点落在其可见边界内」的第一个外部窗口。
     ///
-    /// 光标落在距窗口边界这么近的范围内时，判定用户想框**整个窗口**而不下钻。
-    /// 取 32px：足够覆盖标题栏高度（Win11 约 32px）与常见边框，
-    /// 又不会把窗口内容区上部误算进去。
-    /// </summary>
-    private const int EdgeBandPx = 32;
-
+    /// 覆盖层本身是全屏 topmost 窗口，<c>WindowFromPoint</c> 在截图时会**永远**先命中它，
+    /// 所以这条 Z 序扫描不是兜底、而是真实截图场景的主路径。
+    ///
+    /// 两个已知坑（v1.2 修）：
+    /// 1. 旧代码进循环第一件事就是 <c>GetWindow(GW_HWNDNEXT)</c>，把
+    ///    <c>GetTopWindow</c> 返回的最顶层窗口白白跳过。覆盖层之上若还压着别的
+    ///    topmost 窗口（悬浮工具条、输入法候选），光标落在它上面就再也找不回来。
+    /// 2. 只看 <c>IsWindowVisible</c> 不够：被 DWM 隐藏（cloaked）的窗口 —— 切走的
+    ///    虚拟桌面、挂起的 UWP frame —— 可见性仍是 TRUE、矩形也有效，但屏幕上没有它。
+    ///    不排除就会框到另一张桌面里的窗口，用户看到的现象是「这个应用死活框不到」。
     /// </summary>
     /// <returns>找到的窗口句柄；没有则 <see cref="IntPtr.Zero"/>。</returns>
     private static IntPtr FindWindowBeneath(POINT point, uint selfProcessId)
     {
-        var hwnd = GetTopWindow(IntPtr.Zero);
-
         // 防御性上限：Z 序里可能有几百个窗口，但不会上万。超了就放弃，别死循环。
-        for (var guard = 0; hwnd != IntPtr.Zero && guard < 4096; guard++)
+        // 更新放在 increment 里：循环体内任何一个 continue 都不会漏掉「往下一层」。
+        var hwnd = GetTopWindow(IntPtr.Zero);
+        for (var guard = 0;
+             hwnd != IntPtr.Zero && guard < 4096;
+             guard++, hwnd = GetWindow(hwnd, GW_HWNDNEXT))
         {
-            hwnd = GetWindow(hwnd, GW_HWNDNEXT);
-            if (hwnd == IntPtr.Zero) break;
-
             if (!IsWindowVisible(hwnd)) continue;
+            if (IsCloaked(hwnd)) continue;
 
             GetWindowThreadProcessId(hwnd, out var pid);
             if (pid == selfProcessId) continue;
 
             // 点在窗口矩形内才算（Z 序里的窗口大小不一，必须做这个筛选）
             if (!TryGetVisibleBounds(hwnd, out var rect)) continue;
-
             if (point.X < rect.Left || point.X >= rect.Right) continue;
             if (point.Y < rect.Top || point.Y >= rect.Bottom) continue;
 
@@ -272,6 +275,27 @@ public static class WindowSniffer
         }
 
         return IntPtr.Zero;
+    }
+
+    /// <summary>
+    /// 窗口是否被 DWM 隐藏（<c>DWMWA_CLOAKED</c> 非 0）。
+    ///
+    /// 虚拟桌面切走的窗口、被挂起的 UWP ApplicationFrame 都属于这种情况：
+    /// <c>IsWindowVisible</c> 仍返回 TRUE，DWM 边界也有效，但它根本没画在屏幕上。
+    /// 只有这个属性能把它们和真正可见的窗口区分开。
+    /// </summary>
+    private static bool IsCloaked(IntPtr hwnd)
+    {
+        try
+        {
+            var hr = DwmGetWindowAttributeInt(hwnd, DWMWA_CLOAKED, out var cloaked, sizeof(int));
+            return hr == 0 && cloaked != 0;
+        }
+        catch
+        {
+            // 老系统或 dwmapi 不可用：当作没被隐藏，退回旧行为
+            return false;
+        }
     }
 
     /// <summary>
@@ -579,7 +603,15 @@ public static class WindowSniffer
     [DllImport("gdi32.dll")]
     private static extern int GetDeviceCaps(IntPtr hdc, int index);
 
+    /// <summary>DWMWA_CLOAKED：窗口被 DWM 隐藏（虚拟桌面切走、UWP 挂起）。</summary>
+    private const int DWMWA_CLOAKED = 14;
+
     [DllImport("dwmapi.dll")]
     private static extern int DwmGetWindowAttribute(
         IntPtr hwnd, int attribute, out RECT value, int size);
+
+    /// <summary>同一个导出的 int 版本，用于 <c>DWMWA_CLOAKED</c>。</summary>
+    [DllImport("dwmapi.dll", EntryPoint = "DwmGetWindowAttribute")]
+    private static extern int DwmGetWindowAttributeInt(
+        IntPtr hwnd, int attribute, out int value, int size);
 }

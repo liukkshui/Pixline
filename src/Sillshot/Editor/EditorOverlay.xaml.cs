@@ -1,5 +1,6 @@
 namespace Sillshot.Editor;
 
+using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -8,6 +9,7 @@ using System.Windows.Media.Imaging;
 using System.Windows.Shapes;
 using Sillshot.Core;
 using Sillshot.Diagnostics;
+using Sillshot.Interop;
 using Sillshot.Services;
 
 /// <summary>编辑器当前选中的标注工具。</summary>
@@ -363,29 +365,130 @@ public partial class EditorOverlay : Window
     /// <summary>放大镜默认倍数（工具条暂不提供倍数调节，见报告）。</summary>
     private const double MagnifierFactor = MagnifierAnnotation.DefaultFactor;
 
+    /// <summary>编辑器窗口的最小宽度（DIP）：再窄工具条就挤成一列了。</summary>
+    private const double MinEditorWidth = 520;
+
+    /// <summary>编辑器窗口的最小高度（DIP）：要给图片留出至少一小块可见区域。</summary>
+    private const double MinEditorHeight = 420;
+
+    /// <summary>图片四周留白（DIP）。贴边会让窗口看起来还是「图片铺满整个窗口」。</summary>
+    private const double EditorPadding = 16;
+
+    /// <summary>
+    /// 底部工具条区域的固定占位（DIP）：工具条本体 + 它的 28 DIP 底部边距 + 状态行。
+    /// 只在算窗口尺寸时用一个保守值，真实让位由 <see cref="AdjustCanvasForWrappedToolbar"/> 定。
+    /// </summary>
+    private const double ToolbarReserve = 132;
+
+    /// <summary>取光标所在显示器的工作区（DIP）。</summary>
+    private static Rect WorkAreaNearCursor()
+    {
+        try
+        {
+            if (GetCursorPos(out var pt))
+            {
+                var monitor = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+                if (monitor != IntPtr.Zero)
+                {
+                    var info = new EditorMonitorInfo { cbSize = Marshal.SizeOf<EditorMonitorInfo>() };
+                    if (GetMonitorInfo(monitor, ref info))
+                    {
+                        // rcWork 是物理像素（本进程按 per-monitor DPI 感知），WPF 要 DIP。
+                        var scale = Dpi.ScaleAt(pt.X, pt.Y);
+                        if (!(scale > 0)) scale = 1.0;
+
+                        return new Rect(
+                            info.rcWork.Left / scale,
+                            info.rcWork.Top / scale,
+                            (info.rcWork.Right - info.rcWork.Left) / scale,
+                            (info.rcWork.Bottom - info.rcWork.Top) / scale);
+                    }
+                }
+            }
+        }
+        catch
+        {
+            // 任何 P/Invoke 意外都退回主屏工作区，不能因为算窗口位置把编辑器打死
+        }
+
+        return SystemParameters.WorkArea;
+    }
+
+    // ---------------- 独立窗口定位用的互操作（v1.2） ----------------
+
+    private const uint MONITOR_DEFAULTTONEAREST = 2;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct EditorPOINT
+    {
+        public int X;
+        public int Y;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct EditorRECT
+    {
+        public int Left;
+        public int Top;
+        public int Right;
+        public int Bottom;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct EditorMonitorInfo
+    {
+        public int cbSize;
+        public EditorRECT rcMonitor;
+        public EditorRECT rcWork;
+        public uint dwFlags;
+    }
+
+    [DllImport("user32.dll")]
+    private static extern bool GetCursorPos(out EditorPOINT point);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr MonitorFromPoint(EditorPOINT point, uint flags);
+
+    [DllImport("user32.dll")]
+    private static extern bool GetMonitorInfo(IntPtr monitor, ref EditorMonitorInfo info);
+
     public EditorOverlay(BitmapSource shot)
     {
         InitializeComponent();
         _source = shot;
         Preview.Source = shot;
 
-        // 全屏：铺满鼠标所在显示器的工作区。
-        var wa = SystemParameters.WorkArea;
-        Left = wa.Left;
-        Top = wa.Top;
-        Width = wa.Width;
-        Height = wa.Height;
+        // v1.2：独立窗口，不再铺满屏幕。
+        //
+        // 尺寸按「图片的 DIP 尺寸」开：截图位图是 @96 DPI 元数据，DIP 尺寸 == 像素尺寸，
+        // 所以 300x200 的小图开 300x200 的窗（再加留白与工具条），1920x1080 的截图
+        // 才会被显示器工作区夹住、按比例缩小显示。旧行为（Left/Top/Width/Height 全取
+        // WorkArea）等于是把每张图都硬铺成满屏，小图被放大到糊、大图盖住整个桌面。
+        var wa = WorkAreaNearCursor();
+        var imgW = shot.PixelWidth * 96.0 / Math.Max(1.0, shot.DpiX);
+        var imgH = shot.PixelHeight * 96.0 / Math.Max(1.0, shot.DpiY);
 
-        // 图片区域 = 整屏可用高度（底部给工具条让出约 110 DIP）。
-        CanvasHost.Margin = new Thickness(0, 0, 0, 0);
-        InkLayer.Width = wa.Width;
-        InkLayer.Height = wa.Height;
+        var maxW = Math.Max(MinEditorWidth, wa.Width * 0.92);
+        var maxH = Math.Max(MinEditorHeight, wa.Height * 0.92);
+        var fitW = Math.Max(120, maxW - 2 * EditorPadding);
+        var fitH = Math.Max(120, maxH - ToolbarReserve);
+
+        // 只缩不放：小图保持 1:1，绝不为了填满窗口而放大。
+        var fit = Math.Min(1.0, Math.Min(fitW / imgW, fitH / imgH));
+
+        Width = Math.Clamp(imgW * fit + 2 * EditorPadding, MinEditorWidth, maxW);
+        Height = Math.Clamp(imgH * fit + ToolbarReserve, MinEditorHeight, maxH);
+        Left = wa.Left + (wa.Width - Width) / 2;
+        Top = wa.Top + (wa.Height - Height) / 2;
+
+        // 图片四周留白：贴边会让窗口看起来还是「图片铺满整个窗口」。
+        // 底部由 AdjustCanvasForWrappedToolbar 按工具条实际行数再让。
+        CanvasHost.Margin = new Thickness(EditorPadding, EditorPadding, EditorPadding, 0);
         InkLayer.Background = Brushes.Transparent;
 
-        // 工具行宽度上限：屏幕宽度的 92%。留 8% 让两侧边距 + 窗口边框，
-        // 否则 WrapPanel 会一路顶到屏幕边缘。用 WorkArea（已算好的真实宽度）而不是
-        // 写死像素——换显示器、改缩放都会对，也符合 R3「不为工具条改造版式」。
-        ToolRow.MaxWidth = Math.Max(200, wa.Width * 0.92);
+        // 工具行宽度上限：窗口宽度扣掉左右留白与工具条自身内边距，
+        // 否则 WrapPanel 会一路顶到窗口边框上。
+        ToolRow.MaxWidth = Math.Max(200, Width - 2 * EditorPadding - 40);
 
         UpdateUndoButtons();
         UpdateColorSelection();
@@ -401,6 +504,11 @@ public partial class EditorOverlay : Window
             Focus();
             AdjustCanvasForWrappedToolbar();
         };
+
+        // 窗口能被拖大拖小了：宽度一变，工具条可能从两排变一排（或反过来），
+        // 底部让位必须跟着重算，否则要么压住图、要么白留一条空。
+        SizeChanged += (_, _) => AdjustCanvasForWrappedToolbar();
+
         PreviewKeyDown += OnPreviewKeyDown;
 
         InkLayer.MouseLeftButtonDown += OnInkDown;
@@ -423,36 +531,25 @@ public partial class EditorOverlay : Window
     }
 
     /// <summary>
-    /// 工具条折成两排时，把画布底部让出一点空间，别让工具条压住图的下缘。
+    /// 让画布底部让出工具条占用的高度，别让工具条压住图的下缘。
     ///
-    /// 为什么要判断而不是固定给 110 DIP：既有行为里 <see cref="CanvasHost"/> 的
-    /// 底部 Margin 是 0（工具条浮在图上，用户已接受）。**单排时保持 0** 才是
-    /// 「不改变既有行为」，否则等于顺手改了老用户看到的图片高度。
-    ///
-    /// 判据用 <see cref="ToolRow"/> 的**实际高度**与单排按钮高度（30 DIP，见 ToolButton
-    /// 样式）比较：折行了才会比它高。必须等布局跑完才有 ActualHeight，所以只在
-    /// Loaded 之后调用。
+    /// v1.2 起编辑器是独立窗口，工具条不再「浮在屏幕边缘」而是压在用户正在编辑的图上，
+    /// 所以无条件让位（旧版只在工具条折行时才让，单排时底部留 0）。
+    /// 必须等布局跑完才有 ActualHeight，因此只在 Loaded 与 SizeChanged 之后调用。
     ///
     /// 让出的高度取「工具条总高 + 底部 28 DIP 边距 + Status 文本 20 DIP」。
-    /// 单排时各元素是叠在一起的，两排时多出来的那排高度正好需要这么多。
     /// </summary>
     private void AdjustCanvasForWrappedToolbar()
     {
         // 布局还没跑过（或尺寸为 NaN）时读不到有效值，别在这里瞎算。
-        if (!(ToolRow.ActualHeight > 0)) return;
+        if (!(Toolbar.ActualHeight > 0)) return;
 
-        const double OneRowHeight = 30;      // ToolButton 样式的 Height
-        var rows = Math.Max(1, (int)Math.Round(ToolRow.ActualHeight / OneRowHeight, MidpointRounding.AwayFromZero));
-        if (rows <= 1)
-        {
-            // 单排：保持既有行为，画布底部不让空间。
-            CanvasHost.Margin = new Thickness(0, 0, 0, 0);
-            return;
-        }
-
-        // 两排及以上：让出工具条实际占用的高度 + 它的底部边距 + 状态文字。
+        // v1.2：独立窗口下**总是**给工具条让位，不再区分单排/双排。
+        //
+        // 全屏时代工具条浮在图片上，遮住的是屏幕边缘；现在窗口就是这张图，遮住的是
+        // 用户正在编辑的内容本身——图的下缘恰恰是最常放标注说明的位置。
         var reserve = Toolbar.ActualHeight + 28 + 20;
-        CanvasHost.Margin = new Thickness(0, 0, 0, reserve);
+        CanvasHost.Margin = new Thickness(EditorPadding, EditorPadding, EditorPadding, reserve);
     }
 
     /// <summary>当前标注数量（供验证读取）。</summary>
@@ -1276,7 +1373,10 @@ public partial class EditorOverlay : Window
         var ph = _source.PixelHeight;
         if (pw <= 0 || ph <= 0) return (new Rect(0, 0, 0, 0), 1);
 
-        var scale = Math.Min(hostW / pw, hostH / ph);
+        // 与 Image 的 StretchDirection="DownOnly" 保持同一套规则：图片只缩不放。
+        // 少了这个 1.0 上限，小图在窗口里按 1:1 显示，而这里算出 scale > 1，
+        // 标注坐标会整体放大偏移（小图上一画就飘）。
+        var scale = Math.Min(1.0, Math.Min(hostW / pw, hostH / ph));
         var w = pw * scale;
         var h = ph * scale;
         var x = (hostW - w) / 2;
