@@ -11,4 +11,6 @@ dist-sc/
 dist-v041-backup/
 dist-sc-110/
 .work/
+dist-v121/
+debug.log
 scripts/installer/*.exe

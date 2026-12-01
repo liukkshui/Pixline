@@ -98,10 +98,14 @@ public static class OcrService
     }
 
     /// <summary>
-    /// v0.5.1 预处理：按需放大 + 对比度拉伸。
+    /// v1.2.1 预处理三段：按需放大 → 对比度拉伸 → 中位数二值化。
+    ///
+    /// 相比 v0.5.1 的两段，新增的二值化直接针对**中英混排**痛点：
+    /// 截图里中文正文 + 英文小字/代码/路径混在一起时，灰度对 OCR 引擎是噪音
+    /// （抗锯齿、次像素渲染、ClearType 彩边），白底黑字输出让引擎的特征提取稳定得多。
     ///
     /// 失败时**返回原图**而不是抛异常——宁可识别率低一点，也不能因为预处理把 OCR 搞挂。
-    /// 放大倍数与对比度阈值都在 <see cref="Sillshot.Core.OcrPreprocess"/> 里，
+    /// 放大倍数、对比度、二值化阈值都在 <see cref="Sillshot.Core.OcrPreprocess"/> 里，
     /// 那边的规则有单元测试覆盖。
     /// </summary>
     private static BitmapSource Prepare(BitmapSource source)
@@ -110,7 +114,7 @@ public static class OcrService
         {
             BitmapSource current = source;
 
-            // 1) 放大
+            // 1) 放大（v1.2.1：最高 3x，中英混排小字的主收益来源）
             var scale = Sillshot.Core.OcrPreprocess.SuggestedScale(
                 source.PixelWidth, source.PixelHeight);
 
@@ -122,7 +126,7 @@ public static class OcrService
                 Log.Debug($"OCR 预处理：放大 {factor:F2}x → {current.PixelWidth}x{current.PixelHeight}");
             }
 
-            // 2) 对比度拉伸：BGRA 字节数组往返
+            // 2) 对比度拉伸 + 3) 中位数二值化：BGRA 字节数组往返
             var converted = new FormatConvertedBitmap(
                 current, System.Windows.Media.PixelFormats.Bgra32, null, 0);
             var w = converted.PixelWidth;
@@ -134,6 +138,7 @@ public static class OcrService
             converted.CopyPixels(pixels, stride, 0);
 
             Sillshot.Core.OcrPreprocess.StretchContrast(pixels, w, h);
+            Sillshot.Core.OcrPreprocess.BinarizeByMedian(pixels, w, h);
 
             var result = BitmapSource.Create(
                 w, h, 96, 96, System.Windows.Media.PixelFormats.Bgra32, null, pixels, stride);

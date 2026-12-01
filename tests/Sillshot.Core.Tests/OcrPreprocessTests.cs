@@ -2,11 +2,13 @@ using Sillshot.Core;
 using Xunit;
 
 /// <summary>
-/// OCR 预处理（v0.5.1）：放大倍数决策 + 对比度拉伸。
+/// OCR 预处理（v0.5.1 引入，v1.2.1 细化）：放大倍数决策 + 对比度拉伸 + 中位数二值化。
 ///
 /// 重点保护两件事：
 /// 1. 倍数决策不会在超大图上 OOM（面积上限生效）；
 /// 2. 对比度拉伸对已经高对比的图是**无操作**，不能把干净图搞坏。
+///
+/// v1.2.1 倍数规则：短边 ≥1400 不放大；≤700 满倍（3.0）；两者间线性衰减。
 /// </summary>
 public class OcrPreprocessTests
 {
@@ -19,39 +21,55 @@ public class OcrPreprocessTests
     }
 
     [Fact]
-    public void 短边达到1000就不放大()
+    public void 短边达到1400就不放大()
     {
-        Assert.Equal(1.0, OcrPreprocess.SuggestedScale(1000, 4000));
-        Assert.Equal(1.0, OcrPreprocess.SuggestedScale(4000, 1000));
+        Assert.Equal(1.0, OcrPreprocess.SuggestedScale(1400, 4000));
+        Assert.Equal(1.0, OcrPreprocess.SuggestedScale(4000, 1400));
+        // v1.2.0 的旧阈值 1000 在新规则下处于衰减带（700~1400），仍应有温和放大
+        Assert.True(OcrPreprocess.SuggestedScale(1000, 4000) > 1.0);
     }
 
     [Fact]
-    public void 小图放大两倍()
+    public void 小图满倍放大()
     {
-        Assert.Equal(2.0, OcrPreprocess.SuggestedScale(400, 300));
+        // 短边 300 ≤ 700 → 满倍 MaxUpscale=3.0
+        Assert.Equal(3.0, OcrPreprocess.SuggestedScale(400, 300));
     }
 
     [Fact]
-    public void 中等图放大但受面积上限约束()
+    public void 中等图衰减带线性放大()
     {
-        // 900x900 放大 2 倍 = 1800x1800 = 3.24M 像素，远小于 16M，所以仍是 2 倍
-        Assert.Equal(2.0, OcrPreprocess.SuggestedScale(900, 900));
+        // 900x900：短边 900 在衰减带中段，应落在 1.0 与 3.0 之间且明显 > 1
+        var scale = OcrPreprocess.SuggestedScale(900, 900);
+        Assert.True(scale > 1.5 && scale < 3.0, $"衰减带应给出 (1.5, 3.0) 的值，实际 {scale}");
     }
 
     [Fact]
     public void 原图已超面积上限时返回1倍()
     {
-        // 999 x 20000 = 19.98M > 16M，原图本身就超了 → 不放大
-        var scale = OcrPreprocess.SuggestedScale(999, 20000);
-
-        Assert.Equal(1.0, scale);
+        // 999 x 20000 = 19.98M，原图就超 24M 上限？没有——但 3 倍后必然超，
+        // 面积上限应把倍数压回小值；而真正超上限的大图直接返回 1。
+        var huge = OcrPreprocess.SuggestedScale(5000, 5000);   // 25M > 24M
+        Assert.Equal(1.0, huge);
     }
 
     [Fact]
     public void 面积上限内正常放大()
     {
-        // 999 x 800 = 799k，2 倍 = 3.2M，远小于 16M → 应为 2 倍
-        Assert.Equal(2.0, OcrPreprocess.SuggestedScale(999, 800));
+        // 999 x 800：短边 800 在衰减带，倍数按 (1400-800)/700 线性算 ≈ 2.57
+        var scale = OcrPreprocess.SuggestedScale(999, 800);
+        Assert.True(scale > 2.0 && scale < 3.0, $"衰减带应给出 (2.0, 3.0) 的值，实际 {scale}");
+    }
+
+    [Fact]
+    public void 面积上限会收敛倍数()
+    {
+        // 2000x6000=12M 原图未超 24M，但任何 >1.4 倍都会超——面积上限必须把倍数夹住，
+        // 放大后像素数不得超过 MaxPixelsAfterUpscale。
+        var w = 2000; var h = 6000;
+        var scale = OcrPreprocess.SuggestedScale(w, h);
+        Assert.True((double)w * h * scale * scale <= OcrPreprocess.MaxPixelsAfterUpscale + 1,
+            $"放大后面积超上限：{w}x{h} x {scale:F2}");
     }
 
     [Theory]
@@ -77,6 +95,49 @@ public class OcrPreprocessTests
     {
         Assert.True(OcrPreprocess.ShouldUpscale(400, 300));
         Assert.False(OcrPreprocess.ShouldUpscale(2000, 1500));
+    }
+
+    // ---------- 中位数二值化（v1.2.1） ----------
+
+    [Fact]
+    public void 暗底亮字被二值化为白底黑字()
+    {
+        // 深色主题截图：背景 40、文字 220，各占一半 → 中位数落在分界附近。
+        var w = 20; var h = 20;
+        var bgra = new byte[w * h * 4];
+        for (var i = 0; i < w * h; i++)
+        {
+            var v = (byte)(i % 2 == 0 ? 40 : 220);
+            bgra[i * 4] = v; bgra[i * 4 + 1] = v; bgra[i * 4 + 2] = v; bgra[i * 4 + 3] = 255;
+        }
+
+        OcrPreprocess.BinarizeByMedian(bgra, w, h, softness: 10);
+
+        for (var i = 0; i < w * h; i++)
+        {
+            var expect = i % 2 == 0 ? (byte)0 : (byte)255;
+            Assert.Equal(expect, bgra[i * 4 + 1]);
+        }
+    }
+
+    [Fact]
+    public void 二值化不动Alpha()
+    {
+        var w = 8; var h = 8;
+        var bgra = new byte[w * h * 4];
+        for (var i = 0; i < w * h; i++) bgra[i * 4 + 3] = 200;
+
+        OcrPreprocess.BinarizeByMedian(bgra, w, h);
+
+        for (var i = 0; i < w * h; i++) Assert.Equal(200, bgra[i * 4 + 3]);
+    }
+
+    [Fact]
+    public void 二值化退化输入不崩()
+    {
+        OcrPreprocess.BinarizeByMedian(null!, 10, 10);
+        OcrPreprocess.BinarizeByMedian(Array.Empty<byte>(), 10, 10);
+        OcrPreprocess.BinarizeByMedian(new byte[4], 0, 0);
     }
 
     // ---------- 对比度拉伸 ----------

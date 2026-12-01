@@ -173,6 +173,65 @@ public static class PenHighlightMask
     private static byte Blend(byte src, byte dim, double opacity) =>
         (byte)Math.Clamp((int)Math.Round(src * (1.0 - opacity) + dim * opacity), 0, 255);
 
+    /// <summary>
+    /// 给带**以内**的像素着色（v1.2.1 荧光笔多色）：向 <paramref name="tintB/G/R"/>
+    /// 线性混合 <paramref name="strength"/> 比例，保留原亮度纹理——
+    /// 荧光笔的核心诉求是"被划过的字仍然看得清"，纯色填充会把字盖死。
+    ///
+    /// 只在带内（<see cref="BandContains"/> 同款几何）改像素，带外一个字节都不动。
+    /// 退化输入安全返回（不改任何像素）。
+    ///
+    /// 返回被着色的像素数。
+    /// </summary>
+    public static int TintBand(
+        byte[] pixels, int width, int height,
+        IReadOnlyList<Vec2> path, double radius, int blockSize,
+        byte tintB, byte tintG, byte tintR, double strength)
+    {
+        if (pixels.Length < (long)width * height * 4) return 0;
+        if (width <= 0 || height <= 0 || blockSize <= 0) return 0;
+        strength = Math.Clamp(strength, 0.0, 1.0);
+        if (strength <= 0) return 0;
+        if (path.Count == 0 || !(radius > 0) || double.IsNaN(radius)) return 0;
+        if (Tiles(path, radius, blockSize).Count == 0) return 0;
+
+        var changed = 0;
+        var r2 = radius * radius;
+        var segCount = path.Count == 1 ? 1 : path.Count - 1;
+
+        for (var s = 0; s < segCount; s++)
+        {
+            var a = path[s];
+            var b = path[path.Count == 1 ? 0 : s + 1];
+            if (!double.IsFinite(a.X) || !double.IsFinite(a.Y)
+                || !double.IsFinite(b.X) || !double.IsFinite(b.Y))
+            {
+                continue;
+            }
+
+            var x0 = Math.Max(0, (int)Math.Floor(Math.Min(a.X, b.X) - radius));
+            var x1 = Math.Min(width - 1, (int)Math.Ceiling(Math.Max(a.X, b.X) + radius));
+            var y0 = Math.Max(0, (int)Math.Floor(Math.Min(a.Y, b.Y) - radius));
+            var y1 = Math.Min(height - 1, (int)Math.Ceiling(Math.Max(a.Y, b.Y) + radius));
+
+            for (var y = y0; y <= y1; y++)
+            {
+                for (var x = x0; x <= x1; x++)
+                {
+                    if (SquaredDistanceToSegment(a, b, x, y) > r2) continue;
+
+                    var i = (y * width + x) * 4;
+                    pixels[i] = Blend(pixels[i], tintB, strength);
+                    pixels[i + 1] = Blend(pixels[i + 1], tintG, strength);
+                    pixels[i + 2] = Blend(pixels[i + 2], tintR, strength);
+                    changed++;
+                }
+            }
+        }
+
+        return changed;
+    }
+
     private static double SquaredDistanceToPoint(Vec2 a, double px, double py)
     {
         var dx = px - a.X;

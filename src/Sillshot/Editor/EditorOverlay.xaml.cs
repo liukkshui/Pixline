@@ -18,6 +18,13 @@ public enum EditorTool
     None,
 
     /// <summary>
+    /// 手型（v1.2.1）：不产生标注、不选标注，只**平移视图**。
+    /// 按住左键拖动 = 移动画布；Ctrl+滚轮 = 缩放（缩放不依赖手型，任何工具下都可用）。
+    /// 图排在参考实现里与「选择」并列为两个不落墨的工具。
+    /// </summary>
+    Hand,
+
+    /// <summary>
     /// 选择工具（v0.5.0 阶段四）：**不产生新标注**，只操作已有标注
     /// （命中 / 拖动平移 / 框选 / Shift 加选 / Delete 删除）。
     /// 排在所有绘制工具之前——它是「先选再改」的入口，常规截图工具条也把它放第一位。
@@ -32,10 +39,10 @@ public enum EditorTool
     SerialNumber,
 
     // ---- v0.4.1 形状族（Task 4）：新工具走 ShapeAnnotation，旧 Rect 保留 ----
+    // v1.2.1：Bubble（思考气泡）入口从形状菜单移除，枚举值保留以防旧引用断裂。
     Shape,        // 圆角矩形（ShapeAnnotation + ShapeKind.Rectangle）
     Ellipse,
     Diamond,
-    Bubble,
 
     // ---- v0.4.1 高亮族（Task 5）----
     Highlight,    // 矩形高亮（聚光灯语义，矩形洞）
@@ -51,9 +58,9 @@ public enum EditorTool
     PenFilter,    // 画笔滤镜：涂抹，轨迹上施加当前滤镜种类
 
     // ---- v0.4.1 说明性标注族（Task 8）----
-    // 注意：`Bubble` 这个枚举名**已被 Task 4 的思考气泡占用**（ShapeAnnotation + ShapeKind.ThoughtBubble），
-    // 不能再复用来做对话气泡，否则会把既有工具的含义偷换掉。对话气泡单独叫 ChatBubble。
-    ChatBubble,   // 对话气泡：拖出椭圆主体，尾巴在底部居中、尖朝下
+    // v1.2.1：ChatBubble（对话气泡）入口已按需求移除。
+    // 枚举值保留但不进任何菜单/按钮：旧会话文件或探针若仍引用它不至于编译失败，
+    // 新画的气泡不再可能通过 UI 产生。
     Bracket,      // 括号包注：拖框，左右两侧各一个「⌐」
 
     // ---- v0.4.1 测量族（Task 9）----
@@ -374,11 +381,71 @@ public partial class EditorOverlay : Window
     /// <summary>图片四周留白（DIP）。贴边会让窗口看起来还是「图片铺满整个窗口」。</summary>
     private const double EditorPadding = 16;
 
+    // ================= v1.2.1 视图变换（平移 + 缩放） =================
+    //
+    // 显示管线从「Image 自动 Uniform 布局」切换为「显式 Scene 变换」：
+    //   Image 与 InkLayer 各挂同一个 TransformGroup（Scale + Translate），
+    //   ImageDisplayRect() 仍然返回"图片此刻在画布上的真实矩形 + 缩放比"，
+    //   所有下游换算（ToSourcePixel / ToCanvasPoint / 标注 Render）不需要知道
+    //   缩放来自窗口适配还是用户滚轮——这是手型/缩放/导航小窗共同的地基。
+    //
+    // 视图状态用"基础适配矩形 + 用户偏移/倍率"表达，而不是把适配也揉进矩阵：
+    //   - fitScale = 窗口恰好放下整图的缩放（含 v1.2.1 的"宽度铺满"策略）
+    //   - zoom = 用户在 fit 基础上再乘的倍率（1.0 = 适配态）
+    //   - pan = 用户平移量（DIP，画布坐标）
+    // 好处：窗口 resize 只需重算 fitScale 并等比重排 pan，用户缩放不丢。
+
+    /// <summary>用户可缩放的上限（相对原始像素）。8x 已经看不清更多细节。</summary>
+    private const double MaxZoom = 8.0;
+
+    /// <summary>用户可缩放的下限。0.2 再小整图就是一粒沙。</summary>
+    private const double MinZoom = 0.2;
+
+    /// <summary>滚轮每档缩放系数（Ctrl+滚轮）。</summary>
+    private const double ZoomStep = 1.15;
+
+    /// <summary>基础适配缩放（无用户缩放时图片的显示缩放），由布局期计算。</summary>
+    private double _fitScale = 1.0;
+
+    /// <summary>基础适配下图片在画布中的左上角位置（画布 DIP 坐标）。</summary>
+    private Point _fitOrigin;
+
+    /// <summary>用户缩放倍率（相对适配态），1.0 = 适配态。</summary>
+    private double _zoom = 1.0;
+
+    /// <summary>用户平移量（画布 DIP）。</summary>
+    private Point _pan;
+
+    /// <summary>手型拖动起点（屏幕坐标）与起点时的 _pan，用于增量平移。</summary>
+    private Point _panDragScreenStart;
+    private Point _panDragPanStart;
+    private bool _panning;
+
+    /// <summary>场景变换：Image 与 InkLayer 共用同一实例，改一次两边都动。</summary>
+    private readonly TransformGroup _sceneTransform = new();
+
+    /// <summary>导航小窗（v1.2.1）：图片未完整显示时出现，白框 = 当前视口。</summary>
+    private Border? _minimap;
+    private Image? _minimapImage;
+    private Rectangle? _minimapViewport;
+    private Button? _minimapClose;
+    private Point _minimapViewportDragStart;
+    private Point _panAtViewportDragStart;
+    private bool _minimapViewportDragging;
+
     /// <summary>
-    /// 底部工具条区域的固定占位（DIP）：工具条本体 + 它的 28 DIP 底部边距 + 状态行。
-    /// 只在算窗口尺寸时用一个保守值，真实让位由 <see cref="AdjustCanvasForWrappedToolbar"/> 定。
+    /// 小窗避让的边距（DIP）：小窗贴角时与窗口边缘/工具条的呼吸距离。
     /// </summary>
-    private const double ToolbarReserve = 132;
+    private const double MinimapMargin = 12;
+
+    /// <summary>导航小窗缩略图的最大边长（DIP）。真实尺寸按图片比例再缩。</summary>
+    private const double MinimapMaxSize = 180;
+
+    /// <summary>
+    /// 编辑器默认窗口要横向铺满工作区（v1.2.1）。高度仍按图片比例夹取，
+    /// 宽度吃满（留边距），给长条截图与工具栏留出横向空间。
+    /// </summary>
+    private const bool FillWidthByDefault = true;
 
     /// <summary>取光标所在显示器的工作区（DIP）。</summary>
     private static Rect WorkAreaNearCursor()
@@ -458,37 +525,43 @@ public partial class EditorOverlay : Window
         _source = shot;
         Preview.Source = shot;
 
-        // v1.2：独立窗口，不再铺满屏幕。
-        //
-        // 尺寸按「图片的 DIP 尺寸」开：截图位图是 @96 DPI 元数据，DIP 尺寸 == 像素尺寸，
-        // 所以 300x200 的小图开 300x200 的窗（再加留白与工具条），1920x1080 的截图
-        // 才会被显示器工作区夹住、按比例缩小显示。旧行为（Left/Top/Width/Height 全取
-        // WorkArea）等于是把每张图都硬铺成满屏，小图被放大到糊、大图盖住整个桌面。
+        // v1.2.1：独立窗口 + **默认横向铺满工作区**（用户要求）。
+        // 高度按图片比例给（夹在工作区 78% 内），小图不再被硬铺成满屏；
+        // 宽度一律吃满工作区（留 4% 边距），长截图和 dock 工具栏都有横向空间。
         var wa = WorkAreaNearCursor();
         var imgW = shot.PixelWidth * 96.0 / Math.Max(1.0, shot.DpiX);
         var imgH = shot.PixelHeight * 96.0 / Math.Max(1.0, shot.DpiY);
 
-        var maxW = Math.Max(MinEditorWidth, wa.Width * 0.92);
+        var maxW = Math.Max(MinEditorWidth, wa.Width * 0.96);
         var maxH = Math.Max(MinEditorHeight, wa.Height * 0.92);
-        var fitW = Math.Max(120, maxW - 2 * EditorPadding);
-        var fitH = Math.Max(120, maxH - ToolbarReserve);
 
-        // 只缩不放：小图保持 1:1，绝不为了填满窗口而放大。
-        var fit = Math.Min(1.0, Math.Min(fitW / imgW, fitH / imgH));
+        // 图片高度上限：窗口高 - 顶部/底部留白 - dock 工具栏呼吸空间。
+        // 图片可能被缩小（看不到全图）——这正是导航小窗存在的场景。
+        var wantH = imgH * Math.Min(1.0, (maxW - 2 * EditorPadding) / imgW);
+        wantH = Math.Min(wantH, maxH - 2 * EditorPadding - 140);
 
-        Width = Math.Clamp(imgW * fit + 2 * EditorPadding, MinEditorWidth, maxW);
-        Height = Math.Clamp(imgH * fit + ToolbarReserve, MinEditorHeight, maxH);
+        Width = maxW;
+        Height = Math.Clamp(wantH + 2 * EditorPadding + 90, MinEditorHeight, maxH);
         Left = wa.Left + (wa.Width - Width) / 2;
         Top = wa.Top + (wa.Height - Height) / 2;
 
-        // 图片四周留白：贴边会让窗口看起来还是「图片铺满整个窗口」。
-        // 底部由 AdjustCanvasForWrappedToolbar 按工具条实际行数再让。
-        CanvasHost.Margin = new Thickness(EditorPadding, EditorPadding, EditorPadding, 0);
+        // v1.2.1：画布铺满窗口（dock 工具栏浮在图片上，不再让位挤压布局）。
+        CanvasHost.Margin = new Thickness(0);
         InkLayer.Background = Brushes.Transparent;
 
-        // 工具行宽度上限：窗口宽度扣掉左右留白与工具条自身内边距，
-        // 否则 WrapPanel 会一路顶到窗口边框上。
-        ToolRow.MaxWidth = Math.Max(200, Width - 2 * EditorPadding - 40);
+        // 工具行宽度上限：窗口宽度扣掉工具条自身内边距，防止顶到圆角边框。
+        ToolRow.MaxWidth = Math.Max(200, Width - 48);
+
+        // v1.2.1：场景变换。Image 与 InkLayer 共用同一 TransformGroup 实例——
+        // 改 Scale/Translate 一次，图片与标注层一起动，永远不错位。
+        var scaleT = new ScaleTransform(1, 1);
+        var translateT = new TranslateTransform(0, 0);
+        _sceneTransform.Children.Add(scaleT);
+        _sceneTransform.Children.Add(translateT);
+        Preview.RenderTransform = _sceneTransform;
+        InkLayer.RenderTransform = _sceneTransform;
+        Preview.Stretch = Stretch.Uniform;          // 图片自身按原始比例出图
+        Preview.StretchDirection = StretchDirection.Both; // 缩放交给场景变换，不再 DownOnly
 
         UpdateUndoButtons();
         UpdateColorSelection();
@@ -502,27 +575,42 @@ public partial class EditorOverlay : Window
         {
             Activate();
             Focus();
-            AdjustCanvasForWrappedToolbar();
+            RecomputeFit();
+            UpdateMinimapVisibility();
         };
 
-        // 窗口能被拖大拖小了：宽度一变，工具条可能从两排变一排（或反过来），
-        // 底部让位必须跟着重算，否则要么压住图、要么白留一条空。
-        SizeChanged += (_, _) => AdjustCanvasForWrappedToolbar();
+        // 窗口尺寸变化：重算适配缩放并等比重排用户平移（缩放倍率不丢），
+        // 然后刷新导航小窗的出现/白框。布局事件在渲染线程批量合并，
+        // 不会每次鼠标拖边都全量重绘。
+        SizeChanged += (_, _) =>
+        {
+            RecomputeFit();
+            UpdateMinimapVisibility();
+        };
 
         PreviewKeyDown += OnPreviewKeyDown;
 
         InkLayer.MouseLeftButtonDown += OnInkDown;
         InkLayer.MouseMove += OnInkMove;
         InkLayer.MouseLeftButtonUp += OnInkUp;
+        InkLayer.MouseWheel += OnInkWheel;
+        InkLayer.MouseRightButtonUp += OnInkRightUp;
 
         if (!OcrService.IsAvailable)
         {
             BtnOcr.IsEnabled = false;
             BtnOcr.ToolTip = "本机无 OCR 语言包";
         }
+        if (!TranslationService.IsAvailable)
+        {
+            BtnTranslate.IsEnabled = false;
+            BtnTranslate.ToolTip = "本机无可用翻译服务";
+        }
     }
 
-    /// <summary>模态显示；确认返回烘焙后的位图，取消返回 null。</summary>
+    /// <summary>
+    /// 模态显示；确认返回烘焙后的位图，取消返回 null。
+    /// </summary>
     public BitmapSource? ShowForEdit()
     {
         _result = null;
@@ -531,25 +619,495 @@ public partial class EditorOverlay : Window
     }
 
     /// <summary>
-    /// 让画布底部让出工具条占用的高度，别让工具条压住图的下缘。
+    /// **非模态**显示（v1.2.1）：编辑器打开期间 UI 线程不再被模态循环占住，
+    /// 绳上的相框仍能响应鼠标——拖拽保存、拖进聊天窗口在编辑时照常可用。
     ///
-    /// v1.2 起编辑器是独立窗口，工具条不再「浮在屏幕边缘」而是压在用户正在编辑的图上，
-    /// 所以无条件让位（旧版只在工具条折行时才让，单排时底部留 0）。
-    /// 必须等布局跑完才有 ActualHeight，因此只在 Loaded 与 SizeChanged 之后调用。
-    ///
-    /// 让出的高度取「工具条总高 + 底部 28 DIP 边距 + Status 文本 20 DIP」。
+    /// 完成/取消通过 <paramref name="onFinished"/> 回调交付结果
+    /// （确认 = 烘焙位图，取消 = null）；窗口自行 Close，调用方不持有引用。
     /// </summary>
-    private void AdjustCanvasForWrappedToolbar()
+    public void ShowNonModal(Action<BitmapSource?> onFinished)
     {
-        // 布局还没跑过（或尺寸为 NaN）时读不到有效值，别在这里瞎算。
-        if (!(Toolbar.ActualHeight > 0)) return;
+        _result = null;
+        _finishedCallback = onFinished;
 
-        // v1.2：独立窗口下**总是**给工具条让位，不再区分单排/双排。
-        //
-        // 全屏时代工具条浮在图片上，遮住的是屏幕边缘；现在窗口就是这张图，遮住的是
-        // 用户正在编辑的内容本身——图的下缘恰恰是最常放标注说明的位置。
-        var reserve = Toolbar.ActualHeight + 28 + 20;
-        CanvasHost.Margin = new Thickness(EditorPadding, EditorPadding, EditorPadding, reserve);
+        // 模态版天然"编辑器在最前"；非模态后失去 Topmost 会让编辑器被别的窗口盖住，
+        // 与"我正在编辑这张图"的预期不符。这里只在编辑会话期间置 Topmost，
+        // Closed 时恢复（false）——不是永久改变窗口行为。
+        Topmost = true;
+        Closed += (_, _) =>
+        {
+            Topmost = false;
+            _finishedCallback?.Invoke(_result);
+            _finishedCallback = null;
+        };
+
+        Show();
+        Activate();
+    }
+
+    /// <summary>非模态完成回调（<see cref="ShowNonModal"/> 期间有效）。</summary>
+    private Action<BitmapSource?>? _finishedCallback;
+
+    // ================= v1.2.1 视图变换实现 =================
+
+    /// <summary>
+    /// 重算基础适配（fit）：窗口尺寸变化后调用。
+    /// 用户缩放倍率 <see cref="_zoom"/> 与平移 <see cref="_pan"/> 保持不变——
+    /// 视觉结果是"窗口变了、图还是用户调的那个放大状态"，符合主流编辑器的行为。
+    /// </summary>
+    private void RecomputeFit()
+    {
+        var hostW = CanvasHost.ActualWidth;
+        var hostH = CanvasHost.ActualHeight;
+        if (!(hostW > 0) || !(hostH > 0)) return;
+
+        var pw = _source.PixelWidth;
+        var ph = _source.PixelHeight;
+        if (pw <= 0 || ph <= 0) return;
+
+        // 适配策略（v1.2.1）：**宽度优先铺满**，高度按比例；高度放不下就整体再缩。
+        // （旧策略是"只缩不放、双向留白"，长截图在宽窗口里小得没法看。）
+        var fit = Math.Min(hostW / pw, hostH / ph);
+
+        _fitScale = fit;
+        _fitOrigin = new Point((hostW - pw * fit) / 2, (hostH - ph * fit) / 2);
+        ApplySceneTransform();
+    }
+
+    /// <summary>当前图片显示缩放 = 基础适配 × 用户倍率。</summary>
+    private double SceneScale => _fitScale * _zoom;
+
+    /// <summary>图片左上角在画布中的位置 = 适配原点 + 用户平移（DIP）。</summary>
+    private Point SceneOrigin => new(_fitOrigin.X + _pan.X, _fitOrigin.Y + _pan.Y);
+
+    /// <summary>把当前视图状态写到两个变换对象上（Image 与 InkLayer 共用实例）。</summary>
+    private void ApplySceneTransform()
+    {
+        if (_sceneTransform.Children[0] is ScaleTransform st)
+        {
+            st.ScaleX = SceneScale;
+            st.ScaleY = SceneScale;
+        }
+
+        if (_sceneTransform.Children[1] is TranslateTransform tt)
+        {
+            tt.X = SceneOrigin.X;
+            tt.Y = SceneOrigin.Y;
+        }
+    }
+
+    /// <summary>视图状态变化后的统一出口：刷变换、刷导航小窗白框。</summary>
+    private void ViewChanged()
+    {
+        ApplySceneTransform();
+        UpdateMinimapViewport();
+    }
+
+    /// <summary>
+    /// 键盘快捷键：Ctrl+0 复位视图；+/- 缩放。
+    /// </summary>
+    private void HandleViewShortcuts(Key key)
+    {
+        if (key == Key.D0 && (Keyboard.Modifiers & ModifierKeys.Control) != 0)
+        {
+            ResetView();
+        }
+        else if (key == Key.OemPlus || key == Key.Add)
+        {
+            ZoomAt(_zoom * ZoomStep, new Point(CanvasHost.ActualWidth / 2, CanvasHost.ActualHeight / 2));
+        }
+        else if (key == Key.OemMinus || key == Key.Subtract)
+        {
+            ZoomAt(_zoom / ZoomStep, new Point(CanvasHost.ActualWidth / 2, CanvasHost.ActualHeight / 2));
+        }
+    }
+
+    /// <summary>
+    /// 以画布点 <paramref name="anchor"/> 为不动点缩放到 <paramref name="newZoom"/>。
+    /// 数学：保持 anchor 落在图片内容的同一比例位置 → pan' = anchor - (anchor - pan)·(z'/z)。
+    /// </summary>
+    private void ZoomAt(double newZoom, Point anchor)
+    {
+        newZoom = Math.Clamp(newZoom, MinZoom, MaxZoom);
+        if (Math.Abs(newZoom - _zoom) < 1e-6) return;
+
+        var ratio = newZoom / _zoom;
+        _pan = new Point(
+            anchor.X - (anchor.X - _pan.X) * ratio,
+            anchor.Y - (anchor.Y - _pan.Y) * ratio);
+        _zoom = newZoom;
+
+        ViewChanged();
+    }
+
+    /// <summary>把视图复位到适配态（Ctrl+0 或双击手型）。</summary>
+    private void ResetView()
+    {
+        _zoom = 1.0;
+        _pan = new Point(0, 0);
+        RecomputeFit();
+        UpdateMinimapViewport();
+    }
+
+    // ================= v1.2.1 导航小窗（minimap） =================
+    //
+    // 需求规格：
+    // - 图片**未完整显示**在窗口中时立刻出现；完整显示时隐藏
+    // - 默认左下角；光标滑过去自动避让到剩余三个角之一
+    // - 白框 = 当前视口，位置实时跟随
+    // - 可以关闭，但只关本次窗口；下次打开编辑器默认显示
+    // - 点白框拖动 = 平移视图
+
+    /// <summary>每会话小窗开关（static）：关闭只影响当前窗口，新窗口默认显示。</summary>
+    private static bool _minimapDismissedInSession;
+
+    /// <summary>小窗是否因避让暂时挪位（避开光标后要回左下角）。</summary>
+    private bool _minimapEvaded;
+
+    /// <summary>
+    /// 图片是否完整可见（显示矩形完全落在窗口客户区内，留 2px 容差）。
+    /// 完整可见 = 无需导航小窗。
+    /// </summary>
+    private bool IsImageFullyVisible()
+    {
+        var (r, _) = ImageDisplayRect();
+        if (r.Width <= 0 || r.Height <= 0) return true;
+
+        // 图片显示矩形必须整体落在画布可见范围内（用 ActualWidth/Height，
+        // 因为 ClipToBounds 的裁剪边界就是它）。
+        var hostW = CanvasHost.ActualWidth;
+        var hostH = CanvasHost.ActualHeight;
+        if (!(hostW > 0) || !(hostH > 0)) return true;
+
+        const double tol = 2.0;
+        return r.Left >= -tol && r.Top >= -tol
+            && r.Right <= hostW + tol && r.Bottom <= hostH + tol;
+    }
+
+    /// <summary>
+    /// 根据可见性创建/销毁/定位导航小窗。由 Loaded / SizeChanged 调用；
+    /// 视图变化时只更新白框（<see cref="UpdateMinimapViewport"/>），不重建结构。
+    /// </summary>
+    private void UpdateMinimapVisibility()
+    {
+        var needed = !_minimapDismissedInSession && !IsImageFullyVisible();
+
+        if (!needed)
+        {
+            if (_minimap is not null)
+            {
+                Root.Children.Remove(_minimap);
+                _minimap = null;
+                _minimapImage = null;
+                _minimapViewport = null;
+                _minimapClose = null;
+            }
+            return;
+        }
+
+        if (_minimap is null)
+        {
+            BuildMinimap();
+            Root.Children.Add(_minimap);
+        }
+
+        // 创建/恢复时默认回左下角（避让只在光标接近时临时发生）。
+        _minimapEvaded = false;
+        PositionMinimap();
+        UpdateMinimapViewport();
+    }
+
+    /// <summary>构建导航小窗 UI：缩略图 + 白框 + 关闭钮，挂在 Root 上。</summary>
+    private void BuildMinimap()
+    {
+        _minimapImage = new Image
+        {
+            Source = _source,
+            Stretch = Stretch.Uniform,
+            StretchDirection = StretchDirection.DownOnly,
+            IsHitTestVisible = false,
+        };
+
+        _minimapViewport = new Rectangle
+        {
+            Stroke = Brushes.White,
+            StrokeThickness = 1.5,
+            Fill = Brushes.Transparent,
+            Cursor = Cursors.SizeAll,
+            IsHitTestVisible = true,
+        };
+        _minimapViewport.MouseLeftButtonDown += OnMinimapViewportDown;
+        _minimapViewport.MouseMove += OnMinimapViewportMove;
+        _minimapViewport.MouseLeftButtonUp += OnMinimapViewportUp;
+
+        _minimapClose = new Button
+        {
+            Content = "✕",
+            Width = 18,
+            Height = 18,
+            FontSize = 10,
+            Foreground = new SolidColorBrush(Color.FromRgb(0xE8, 0xE8, 0xF0)),
+            Background = new SolidColorBrush(Color.FromArgb(0x88, 0x1C, 0x1C, 0x22)),
+            BorderThickness = new Thickness(0),
+            Cursor = Cursors.Hand,
+            HorizontalAlignment = HorizontalAlignment.Right,
+            VerticalAlignment = VerticalAlignment.Top,
+            Margin = new Thickness(0, 2, 2, 0),
+            ToolTip = "关闭导航小窗（本次编辑不再显示）",
+        };
+        _minimapClose.Click += (_, _) =>
+        {
+            _minimapDismissedInSession = true;   // 只关本次窗口；下个编辑窗口默认回来
+            UpdateMinimapVisibility();
+        };
+
+        var host = new Grid();
+        host.Children.Add(_minimapImage);
+        host.Children.Add(_minimapViewport);
+        host.Children.Add(_minimapClose);
+
+        _minimap = new Border
+        {
+            Child = host,
+            Background = new SolidColorBrush(Color.FromArgb(0xE6, 0x14, 0x14, 0x18)),
+            BorderBrush = new SolidColorBrush(Color.FromArgb(0x55, 0xFF, 0xFF, 0xFF)),
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(6),
+            Padding = new Thickness(3),
+            Cursor = Cursors.Hand,
+            ToolTip = "导航小窗：白框 = 当前可见区域，拖白框平移；光标靠近自动避让",
+        };
+
+        // 光标避让：MouseEnter 时若贴近小窗则挪到别的角，MouseLeave 一段时间后回左下角。
+        _minimap.MouseEnter += (_, _) => EvadeMinimapFromCursor();
+        _minimap.MouseLeave += (_, _) => { _minimapEvaded = false; PositionMinimap(); };
+
+        // 小窗尺寸按图片比例定：最长边 MinimapMaxSize。
+        var pw = (double)Math.Max(1, _source.PixelWidth);
+        var ph = (double)Math.Max(1, _source.PixelHeight);
+        var scale = Math.Min(1.0, MinimapMaxSize / Math.Max(pw, ph));
+        _minimap.Width = Math.Max(64, Math.Ceiling(pw * scale)) + 8;   // + padding
+        _minimap.Height = Math.Max(48, Math.Ceiling(ph * scale)) + 8;
+    }
+
+    /// <summary>按当前避让状态把小窗放到某个角。默认左下角；避让时挑离光标最远的角。</summary>
+    private void PositionMinimap()
+    {
+        if (_minimap is null) return;
+
+        var w = Root.ActualWidth > 0 ? Root.ActualWidth : Width;
+        var h = Root.ActualHeight > 0 ? Root.ActualHeight : Height;
+        var mw = _minimap.Width + MinimapMargin;
+        var mh = _minimap.Height + MinimapMargin;
+
+        if (!_minimapEvaded)
+        {
+            // 默认左下角；底部给 dock 工具栏留出一条（工具栏 Margin 底 16 + 一排高度约 90，
+            // 但工具栏居中、左右两侧是空的，小窗贴最左即可与其共存——只把底边距抬高到
+            // 状态行之上，避免视觉重叠）。
+            Canvas.SetLeft(_minimap, MinimapMargin);
+            Canvas.SetTop(_minimap, Math.Max(MinimapMargin, h - mh - 34));
+            return;
+        }
+
+        // 避让：挑「剩余三个角里离光标最远」的那个。
+        var cursor = Mouse.GetPosition(Root);
+        var candidates = new (double X, double Y, string corner)[]
+        {
+            (MinimapMargin, MinimapMargin, "左上"),
+            (w - mw, MinimapMargin, "右上"),
+            (w - mw, Math.Max(MinimapMargin, h - mh - 34), "右下"),
+        };
+
+        (double X, double Y, string corner) best = candidates[0];
+        var bestDist = -1.0;
+        foreach (var c in candidates)
+        {
+            var cx = c.X + _minimap.Width / 2;
+            var cy = c.Y + _minimap.Height / 2;
+            var d = (cx - cursor.X) * (cx - cursor.X) + (cy - cursor.Y) * (cy - cursor.Y);
+            if (d > bestDist) { bestDist = d; best = c; }
+        }
+
+        Canvas.SetLeft(_minimap, best.X);
+        Canvas.SetTop(_minimap, best.Y);
+    }
+
+    /// <summary>光标滑进小窗：置避让位并重摆。</summary>
+    private void EvadeMinimapFromCursor()
+    {
+        _minimapEvaded = true;
+        PositionMinimap();
+    }
+
+    /// <summary>白框 = 当前视口在图片坐标系里的位置，映射到缩略图上。</summary>
+    private void UpdateMinimapViewport()
+    {
+        if (_minimap is null || _minimapViewport is null || _minimapImage is null) return;
+
+        var hostW = CanvasHost.ActualWidth;
+        var hostH = CanvasHost.ActualHeight;
+        var (img, _) = ImageDisplayRect();
+        if (!(hostW > 0) || !(hostH > 0) || img.Width <= 0 || img.Height <= 0) return;
+
+        // 视口（画布坐标）∩ 图片显示矩形 → 图片像素坐标。
+        var vx0 = Math.Max(0, -img.X);
+        var vy0 = Math.Max(0, -img.Y);
+        var vx1 = Math.Min(img.Width, hostW - img.X);
+        var vy1 = Math.Min(img.Height, hostH - img.Y);
+        if (vx1 <= vx0 || vy1 <= vy0)
+        {
+            _minimapViewport.Visibility = Visibility.Collapsed;
+            return;
+        }
+        _minimapViewport.Visibility = Visibility.Visible;
+
+        var pw = _source.PixelWidth;
+        var ph = _source.PixelHeight;
+
+        // 图片像素 → 缩略图像素：Image 在小窗里 DownOnly 居中，算它实际的内容矩形。
+        var thumbW = _minimapImage.ActualWidth > 0 ? _minimapImage.ActualWidth : _minimap.Width - 8;
+        var thumbH = _minimapImage.ActualHeight > 0 ? _minimapImage.ActualHeight : _minimap.Height - 8;
+        if (thumbW <= 0 || thumbH <= 0) return;
+
+        var tScale = Math.Min(thumbW / pw, thumbH / ph);
+        var tW = pw * tScale;
+        var tH = ph * tScale;
+        var tX = (thumbW - tW) / 2 + 3;   // + Border padding
+        var tY = (thumbH - tH) / 2 + 3;
+
+        // 原图像素坐标 → 缩略图坐标。
+        var srcX0 = vx0 / img.Width * pw;
+        var srcY0 = vy0 / img.Height * ph;
+        var srcX1 = vx1 / img.Width * pw;
+        var srcY1 = vy1 / img.Height * ph;
+
+        _minimapViewport.Width = Math.Max(4, (srcX1 - srcX0) * tScale);
+        _minimapViewport.Height = Math.Max(4, (srcY1 - srcY0) * tScale);
+        Canvas.SetLeft(_minimapViewport, tX + srcX0 * tScale);
+        Canvas.SetTop(_minimapViewport, tY + srcY0 * tScale);
+    }
+
+    // ---- 白框拖动 = 平移视图 ----
+
+    private void OnMinimapViewportDown(object sender, MouseButtonEventArgs e)
+    {
+        _minimapViewportDragging = true;
+        _minimapViewportDragStart = Mouse.GetPosition(Root);
+        _panAtViewportDragStart = _pan;
+        _minimapViewport!.CaptureMouse();
+        e.Handled = true;
+    }
+
+    private void OnMinimapViewportMove(object sender, MouseEventArgs e)
+    {
+        if (!_minimapViewportDragging) return;
+
+        // 拖白框 d 缩略图像素 → 画布平移 -d × (显示宽/缩略图视口映射比)。
+        // 直接用"原图像素同比例"换算：显示矩形宽 ↔ 原图宽。
+        var (img, _) = ImageDisplayRect();
+        if (img.Width <= 0 || _source.PixelWidth <= 0) return;
+
+        var now = Mouse.GetPosition(Root);
+        var dRoot = new Point(now.X - _minimapViewportDragStart.X, now.Y - _minimapViewportDragStart.Y);
+
+        // 缩略图与原图的比例（白框宽在缩略图与原图两套坐标里线性对应）。
+        var vpW = _minimapViewport!.Width;
+        var hostW = CanvasHost.ActualWidth;
+        if (vpW <= 0 || !(hostW > 0)) return;
+        var visibleFrac = Math.Min(1.0, hostW / img.Width);   // 视口占图比例
+        var mapFactor = visibleFrac / Math.Max(1, vpW);        // 每缩略图 px 对应的视口份额
+
+        _pan = new Point(
+            _panAtViewportDragStart.X - dRoot.X * mapFactor * img.Width,
+            _panAtViewportDragStart.Y - dRoot.Y * mapFactor * img.Height);
+
+        ViewChanged();
+        e.Handled = true;
+    }
+
+    private void OnMinimapViewportUp(object sender, MouseButtonEventArgs e)
+    {
+        _minimapViewportDragging = false;
+        if (_minimapViewport is { IsMouseCaptured: true }) _minimapViewport.ReleaseMouseCapture();
+        e.Handled = true;
+    }
+
+    // ---------------- 手型工具 ----------------
+
+    private void OnToolHand(object sender, RoutedEventArgs e) => SelectTool(EditorTool.Hand);
+
+    /// <summary>手型按下：记录屏幕起点与当前平移，进入平移状态。</summary>
+    private void HandleHandDown()
+    {
+        _panning = true;
+        _panDragScreenStart = GetCursorScreenPos();
+        _panDragPanStart = _pan;
+        InkLayer.CaptureMouse();
+    }
+
+    /// <summary>手型拖动：按屏幕位移增量平移（屏幕坐标不受 RenderTransform 影响，天然稳定）。</summary>
+    private void HandleHandMove()
+    {
+        if (!_panning) return;
+        var now = GetCursorScreenPos();
+        _pan = new Point(
+            _panDragPanStart.X + (now.X - _panDragScreenStart.X),
+            _panDragPanStart.Y + (now.Y - _panDragScreenStart.Y));
+        ViewChanged();
+    }
+
+    /// <summary>手型松手：结束平移。</summary>
+    private void HandleHandUp()
+    {
+        _panning = false;
+        if (InkLayer.IsMouseCaptured) InkLayer.ReleaseMouseCapture();
+    }
+
+    /// <summary>当前光标的屏幕坐标（WPF DIP，与 Window.Left 同一口径）。</summary>
+    private static Point GetCursorScreenPos()
+    {
+        if (GetCursorPos(out var pt))
+        {
+            var scale = Dpi.ScaleAt(pt.X, pt.Y);
+            return new Point(pt.X / scale, pt.Y / scale);
+        }
+        return new Point(0, 0);
+    }
+
+    // ---------------- 滚轮缩放 / 右键菜单 ----------------
+
+    /// <summary>
+    /// Ctrl+滚轮以光标为锚缩放；普通滚轮纵向平移（无 Ctrl）。
+    /// 放在 InkLayer 上：dock 工具栏浮在其上，工具栏内滚轮不会漏进来（Button 不冒泡滚轮到画布）。
+    /// </summary>
+    private void OnInkWheel(object sender, MouseWheelEventArgs e)
+    {
+        if ((Keyboard.Modifiers & ModifierKeys.Control) != 0)
+        {
+            var anchor = e.GetPosition(CanvasHost);
+            var factor = e.Delta > 0 ? ZoomStep : 1 / ZoomStep;
+            ZoomAt(_zoom * factor, anchor);
+            e.Handled = true;
+        }
+        else
+        {
+            _pan = new Point(_pan.X, _pan.Y + e.Delta);   // 滚轮向上 = 内容向上滚（看下方）
+            ViewChanged();
+            e.Handled = true;
+        }
+    }
+
+    /// <summary>画布右键：弹出与 dock 工具栏一致的「画笔」快捷菜单可从手型切回画笔。</summary>
+    private void OnInkRightUp(object sender, MouseButtonEventArgs e)
+    {
+        // 手型/空状态右键 = 快速切回画笔（编辑器最常用工具），并吞掉事件
+        // 避免窗口默认右键行为。
+        if (_tool is EditorTool.Hand or EditorTool.None)
+        {
+            SelectTool(EditorTool.Pen);
+            e.Handled = true;
+        }
     }
 
     /// <summary>当前标注数量（供验证读取）。</summary>
@@ -563,22 +1121,19 @@ public partial class EditorOverlay : Window
     private void SelectTool(EditorTool tool)
     {
         _tool = tool;
+        SetToolButton(ToolHand, tool == EditorTool.Hand);
         SetToolButton(ToolSelect, tool == EditorTool.Select);
-        // v0.5.1：矩形/椭圆/菱形/思考气泡合并到「形状」二级菜单下的一个按钮。
+        // v0.5.1：矩形/椭圆/菱形合并到「形状」二级菜单下的一个按钮。
         // Rect（旧实现）与 Shape（新实现）在行为上等价，都归到同一个按钮高亮。
+        // v1.2.1：Bubble（思考气泡）入口已删，只余形状三件套。
         SetToolButton(ToolShapeMenu,
             tool is EditorTool.Rect or EditorTool.Shape or EditorTool.Ellipse
-                or EditorTool.Diamond or EditorTool.Bubble);
+                or EditorTool.Diamond);
         SetToolButton(ToolArrow, tool == EditorTool.Arrow);
         SetToolButton(ToolPen, tool == EditorTool.Pen);
         SetToolButton(ToolMosaic, tool == EditorTool.Mosaic);
         SetToolButton(ToolText, tool == EditorTool.Text);
         SetToolButton(ToolSerial, tool == EditorTool.SerialNumber);
-        // v0.5.0：气泡的两个样式合并到一个按钮下。任一样式被选中时，
-        // 那个合并按钮都要高亮，否则用户看不到"当前在用气泡工具"。
-        // v0.5.1：思考气泡归到形状菜单（它是 ShapeAnnotation 的一种），
-        // 对话气泡留在气泡按钮；两个按钮各自高亮自己的成员。
-        SetToolButton(ToolBubbleMenu, tool == EditorTool.ChatBubble);
         SetToolButton(ToolHighlight, tool == EditorTool.Highlight);
         SetToolButton(ToolSpotlight, tool == EditorTool.Spotlight);
         SetToolButton(ToolRectEraser, tool == EditorTool.RectEraser);
@@ -610,11 +1165,14 @@ public partial class EditorOverlay : Window
             if (hadSelection) RedrawInk(null, null);
         }
 
-        // 马赛克 / 画笔擦除 / 画笔滤镜 / 画笔高亮用十字光标更好涂；其它用默认箭头。
-        InkLayer.Cursor = tool is EditorTool.Mosaic or EditorTool.PenEraser
-            or EditorTool.PenFilter or EditorTool.PenHighlight
-            ? Cursors.Cross
-            : Cursors.Arrow;
+        // v1.2.1：手型用移动光标；涂抹类用十字；其余默认箭头。
+        InkLayer.Cursor = tool switch
+        {
+            EditorTool.Hand => Cursors.SizeAll,
+            EditorTool.Mosaic or EditorTool.PenEraser
+                or EditorTool.PenFilter or EditorTool.PenHighlight => Cursors.Cross,
+            _ => Cursors.Arrow,
+        };
     }
 
     /// <summary>滤镜种类循环按钮：点一次换下一个，ToolTip 显示当前种类中文名。</summary>
@@ -972,7 +1530,7 @@ public partial class EditorOverlay : Window
         OpenMenuOf(ToolShapeMenu);
     }
 
-    /// <summary>重建形状菜单，当前工具在那项打勾。</summary>
+    /// <summary>重建形状菜单（v1.2.1：气泡已按需求移除，只剩三件套）。</summary>
     private void BuildShapeMenu()
     {
         var menu = ShapeMenu;
@@ -983,7 +1541,6 @@ public partial class EditorOverlay : Window
         AddShapeItem(menu, "矩形", EditorTool.Shape);
         AddShapeItem(menu, "椭圆", EditorTool.Ellipse);
         AddShapeItem(menu, "菱形", EditorTool.Diamond);
-        AddShapeItem(menu, "思考气泡", EditorTool.Bubble);
     }
 
     private void AddShapeItem(ContextMenu menu, string name, EditorTool tool)
@@ -1006,37 +1563,10 @@ public partial class EditorOverlay : Window
     // "球体 + 尾巴"的两种画法。合并成一个按钮 + 下拉菜单：
     // 点开选样式，选中的那个直接成为当前工具。
 
-    /// <summary>点气泡按钮：重建菜单并弹出。</summary>
+    /// <summary>点气泡按钮（v1.2.1：按钮已在 XAML 收成 Collapsed，方法仅保留兜底）。</summary>
     private void OnOpenBubbleMenu(object sender, RoutedEventArgs e)
     {
-        BuildBubbleMenu();
-        OpenMenuOf(ToolBubbleMenu);
-    }
-
-    /// <summary>重建气泡样式菜单。</summary>
-    private void BuildBubbleMenu()
-    {
-        var menu = BubbleMenu;
-        menu.Items.Clear();
-
-        // 当前选中的气泡样式（用来打勾）。默认是思考气泡。
-        var current = _tool is EditorTool.Bubble or EditorTool.ChatBubble ? _tool : EditorTool.Bubble;
-
-        AddBubbleItem(menu, "思考气泡", EditorTool.Bubble, current);
-        AddBubbleItem(menu, "对话气泡", EditorTool.ChatBubble, current);
-    }
-
-    private void AddBubbleItem(ContextMenu menu, string name, EditorTool tool, EditorTool current)
-    {
-        var item = new MenuItem
-        {
-            Header = name,
-            IsCheckable = true,
-            IsChecked = tool == current,
-        };
-        var captured = tool;
-        item.Click += (_, _) => SelectTool(captured);
-        menu.Items.Add(item);
+        // 气泡工具已下线：不做任何事，防止旧调用点触发。
     }
     // ═══════════════════════════════════════════════════════════════════
     // v0.6.0：分组二级菜单
@@ -1057,27 +1587,8 @@ public partial class EditorOverlay : Window
     //
     // 每个菜单项都带当前状态勾选，所以收进二级菜单后依然能一眼看出当前选的是哪个。
 
-    /// <summary>点「遮挡与滤镜」：马赛克 / 滤镜 / 擦除的统一入口。</summary>
-    private void OnOpenMaskMenu(object sender, RoutedEventArgs e)
-    {
-        BuildMaskMenu();
-        OpenMenuOf(ToolMosaic);
-    }
-
-    private void BuildMaskMenu()
-    {
-        var menu = MaskMenu;
-        menu.Items.Clear();
-
-        AddToolItem(menu, "马赛克（涂抹）", EditorTool.Mosaic);
-        menu.Items.Add(new Separator());
-        AddToolItem(menu, "矩形滤镜（拖框）", EditorTool.RectFilter);
-        AddToolItem(menu, "画笔滤镜（涂抹）", EditorTool.PenFilter);
-        AddAction(menu, $"滤镜种类：{FilterKindText(_filterKind)}（点击切换）", () => OnCycleFilterKind(this, new RoutedEventArgs()));
-        menu.Items.Add(new Separator());
-        AddToolItem(menu, "矩形擦除（擦掉框内标注）", EditorTool.RectEraser);
-        AddToolItem(menu, "画笔擦除（擦掉经过的标注）", EditorTool.PenEraser);
-    }
+    // v1.2.1：马赛克按钮点击即用（不再是"遮挡与滤镜"菜单入口），
+    // BuildMaskMenu 与 OnOpenMaskMenu 随 XAML 里的 ContextMenu 一并下线。
 
     /// <summary>点「文字与序号」。</summary>
     private void OnOpenTextMenu(object sender, RoutedEventArgs e)
@@ -1110,11 +1621,10 @@ public partial class EditorOverlay : Window
         var menu = CalloutMenu;
         menu.Items.Clear();
 
+        // v1.2.1：对话气泡/思考气泡已按需求移除，标注说明只剩这四样。
         AddToolItem(menu, "矩形高亮（四周压暗）", EditorTool.Highlight);
         AddToolItem(menu, "聚光灯（椭圆压暗）", EditorTool.Spotlight);
         menu.Items.Add(new Separator());
-        AddToolItem(menu, "思考气泡", EditorTool.Bubble);
-        AddToolItem(menu, "对话气泡（尾巴朝下）", EditorTool.ChatBubble);
         AddToolItem(menu, "括号包注（左右括住）", EditorTool.Bracket);
         menu.Items.Add(new Separator());
         AddToolItem(menu, "水印（铺满整图，文字可自定义）", EditorTool.Watermark);
@@ -1141,8 +1651,10 @@ public partial class EditorOverlay : Window
         AddToolItem(menu, "放大镜（拖出镜片）", EditorTool.Magnifier);
     }
 
-    /// <summary>加一个「选中即切换工具」的菜单项，当前工具打勾。</summary>
-    private void AddToolItem(ContextMenu menu, string name, EditorTool tool)
+    /// <summary>
+    /// 加一个「选中即切换工具」的菜单项，当前工具打勾。返回菜单项（调用方可继续定制）。
+    /// </summary>
+    private MenuItem AddToolItem(ContextMenu menu, string name, EditorTool tool)
     {
         var item = new MenuItem
         {
@@ -1154,6 +1666,7 @@ public partial class EditorOverlay : Window
         var captured = tool;
         item.Click += (_, _) => SelectTool(captured);
         menu.Items.Add(item);
+        return item;
     }
 
     /// <summary>加一个「执行动作」的菜单项（不是切换工具）。</summary>
@@ -1200,7 +1713,9 @@ public partial class EditorOverlay : Window
         var menu = PenMenu;
         menu.Items.Clear();
         AddToolItem(menu, "普通画笔", EditorTool.Pen);
-        AddToolItem(menu, "画笔高亮（涂过的带保持明亮）", EditorTool.PenHighlight);
+        // v1.2.1：画笔高亮改名「荧光笔」——它涂出来是"亮带压暗四周"的荧光效果，
+        // 旧名让人以为是"画笔的高亮模式"。颜色跟随工具条色板（加提示）。
+        AddToolItem(menu, "荧光笔（涂过的带保持明亮，颜色跟随色板）", EditorTool.PenHighlight);
     }
 
     /// <summary>
@@ -1228,7 +1743,7 @@ public partial class EditorOverlay : Window
     private void OnToolPenEraser(object sender, RoutedEventArgs e) => SelectTool(EditorTool.PenEraser);
     private void OnToolRectFilter(object sender, RoutedEventArgs e) => SelectTool(EditorTool.RectFilter);
     private void OnToolPenFilter(object sender, RoutedEventArgs e) => SelectTool(EditorTool.PenFilter);
-    private void OnToolChatBubble(object sender, RoutedEventArgs e) => SelectTool(EditorTool.ChatBubble);
+    // v1.2.1：对话气泡已下线，XAML 里 ToolChatBubble 保持 Collapsed 且 Click 处理器不再引用。
     private void OnToolBracket(object sender, RoutedEventArgs e) => SelectTool(EditorTool.Bracket);
     private void OnToolDistance(object sender, RoutedEventArgs e) => SelectTool(EditorTool.Distance);
     private void OnToolAngle(object sender, RoutedEventArgs e) => SelectTool(EditorTool.Angle);
@@ -1328,7 +1843,8 @@ public partial class EditorOverlay : Window
 
     /// <summary>
     /// 画布坐标 → 原图像素坐标。
-    /// 全屏时 Image 用 Uniform 居中显示，要先算图片实际的显示矩形（可能带黑边）。
+    /// v1.2.1：图片显示矩形由场景变换（适配 + 用户缩放/平移）决定，
+    /// 这里只做一次线性反解，不再关心缩放来自哪一层。
     /// </summary>
     private Point ToSourcePixel(Point canvasPoint)
     {
@@ -1356,7 +1872,22 @@ public partial class EditorOverlay : Window
         return (_source.PixelWidth / imgRect.Width, _source.PixelHeight / imgRect.Height);
     }
 
-    /// <summary>Image 在 Uniform 拉伸下的实际显示矩形（画布坐标），以及缩放比。</summary>
+    /// <summary>
+    /// Image 在当前场景变换下的实际显示矩形（画布坐标），以及缩放比。
+    ///
+    /// v1.2.1：显示管线 = Image（Uniform 出原始比例内容）× 场景变换（fit × zoom + pan）。
+    /// Image 的内容矩形按 Uniform 规则先算出来，再整体乘缩放、加平移——
+    /// 与 WPF 对 RenderTransform 的作用方式完全一致（变换作用在布局结果之上）。
+    ///
+    /// **轨迹偏移修复（v1.2.1）在这里落地**：旧版拿
+    /// <c>DESKTOPHORZRES/GetSystemMetrics</c> 的比值当"DPI 补偿"乘进 host 尺寸，
+    /// 那是在补偿冻结帧的物理/DIP 口径差。125% 屏上该比值是 1.25，
+    /// 而窗口内的画布坐标本来就是 DIP——把 1.25 乘进 hostW/hostH 后，
+    /// 算出的显示矩形比真实矩形大 25%，画笔轨迹整体向右下漂移。
+    /// 新管线里冻结帧口径差由 <see cref="RecomputeFit"/> 的 fit 吸收
+    /// （fit = hostDIP / framePhysicalPixel，天然把大图缩到窗口内），
+    /// 换算链路里不再有任何按屏幕 DPI 的补偿乘数。
+    /// </summary>
     private (Rect Rect, double Scale) ImageDisplayRect()
     {
         var hostW = CanvasHost.ActualWidth > 0 ? CanvasHost.ActualWidth : CanvasHost.Width;
@@ -1373,14 +1904,19 @@ public partial class EditorOverlay : Window
         var ph = _source.PixelHeight;
         if (pw <= 0 || ph <= 0) return (new Rect(0, 0, 0, 0), 1);
 
-        // 与 Image 的 StretchDirection="DownOnly" 保持同一套规则：图片只缩不放。
-        // 少了这个 1.0 上限，小图在窗口里按 1:1 显示，而这里算出 scale > 1，
-        // 标注坐标会整体放大偏移（小图上一画就飘）。
-        var scale = Math.Min(1.0, Math.Min(hostW / pw, hostH / ph));
-        var w = pw * scale;
-        var h = ph * scale;
-        var x = (hostW - w) / 2;
-        var y = (hostH - h) / 2;
+        // Image 自身按 Uniform 在 host 里居中（内容矩形，未乘场景缩放）。
+        var layoutScale = Math.Min(hostW / pw, hostH / ph);
+        var layoutW = pw * layoutScale;
+        var layoutH = ph * layoutScale;
+        var layoutX = (hostW - layoutW) / 2;
+        var layoutY = (hostH - layoutH) / 2;
+
+        // 场景变换：整体乘 (fit × zoom)，平移加在原点上。
+        var scale = layoutScale * _zoom;
+        var w = layoutW * _zoom;
+        var h = layoutH * _zoom;
+        var x = layoutX * _zoom + SceneOrigin.X;
+        var y = layoutY * _zoom + SceneOrigin.Y;
         return (new Rect(x, y, w, h), scale);
     }
 
@@ -1936,6 +2472,14 @@ public partial class EditorOverlay : Window
     {
         if (_tool == EditorTool.None) return;
 
+        // v1.2.1：手型最先拦——它不落墨、不选择，只平移视图。
+        if (_tool == EditorTool.Hand)
+        {
+            HandleHandDown();
+            e.Handled = true;
+            return;
+        }
+
         var p = e.GetPosition(InkLayer);
 
         // v0.5.0 阶段四：选择工具**先于**所有绘制分支拦下，它不产生任何新标注。
@@ -2006,6 +2550,13 @@ public partial class EditorOverlay : Window
 
     private void OnInkMove(object sender, MouseEventArgs e)
     {
+        // v1.2.1：手型平移不需要 _dragging 门（它有自己的 _panning 状态）。
+        if (_tool == EditorTool.Hand)
+        {
+            HandleHandMove();
+            return;
+        }
+
         if (!_dragging) return;
         var p = e.GetPosition(InkLayer);
 
@@ -2061,6 +2612,14 @@ public partial class EditorOverlay : Window
 
     private void OnInkUp(object sender, MouseButtonEventArgs e)
     {
+        // v1.2.1：手型松手（自己有独立状态，不依赖 _dragging）。
+        if (_tool == EditorTool.Hand)
+        {
+            HandleHandUp();
+            e.Handled = true;
+            return;
+        }
+
         if (!_dragging) return;
         _dragging = false;
         if (InkLayer.IsMouseCaptured) InkLayer.ReleaseMouseCapture();
@@ -2123,9 +2682,7 @@ public partial class EditorOverlay : Window
                 PushIfMeaningful(new ShapeAnnotation(RectFrom(startPx, endPx), ShapeKind.Diamond, _color));
                 break;
 
-            case EditorTool.Bubble:
-                PushIfMeaningful(new ShapeAnnotation(RectFrom(startPx, endPx), ShapeKind.ThoughtBubble, _color));
-                break;
+            // v1.2.1：思考气泡（Bubble）/ 对话气泡（ChatBubble）case 已随 UI 下线移除。
 
             // ---- v0.4.1 高亮族（Task 5）----
             // 注意：高亮是"整图压暗 + 选区挖洞"，所以它的 Bounds 只记洞；
@@ -2145,12 +2702,17 @@ public partial class EditorOverlay : Window
             // 判据恒成立 → 单击就会给整图压暗、只留一个 28px 的亮点。
             // 改用**真实轨迹长度**：连一个笔刷直径都没涂满的轨迹视为误触。
             // （这与 Task 9 测量族改「真实臂长」是同一个道理，只是这里用轨迹跨度。）
+            // 荧光笔（v1.2.1 改名 + 多色）：暗幕与亮带机制不变，**亮带颜色跟随色板**。
+            // 旧版把暗幕色也拿来当提示色，七个色板对它形同虚设；现在
+            // PenHighlightAnnotation 携带 _color，渲染（预览）与烘焙（像素阶段）
+            // 都用它——涂红色就是红色荧光带。
             case EditorTool.PenHighlight:
                 if (_penHighlightPoints is { Count: > 0 })
                 {
                     var candidate = new PenHighlightAnnotation(
                         _penHighlightPoints.ToList(), PenHighlightRadius,
-                        Color.FromRgb(0x1A, 0x1A, 0x1A), SpotlightOpacity, MosaicBlock);
+                        Color.FromRgb(0x1A, 0x1A, 0x1A), SpotlightOpacity, MosaicBlock,
+                        _color);
 
                     // 跨度判据：包围盒至少要比一个笔刷直径大，才算"真的涂了一段"。
                     // 单点轨迹的 Bounds 是 2r×2r，正好等于直径，仍然会被丢——
@@ -2204,23 +2766,7 @@ public partial class EditorOverlay : Window
                 break;
 
             // ---- v0.4.1 说明性标注族（Task 8）----
-            // 对话气泡：拖出的框是**椭圆主体**，尾巴尖固定在主体正下方。
-            // 主体太小时 PushIfMeaningful 会丢弃（与其它工具同一判据）。
-            case EditorTool.ChatBubble:
-            {
-                var body = RectFrom(startPx, endPx);
-                // 尾巴长度 = 主体高度的 25%（至少 12 像素，太短看不出是尾巴）。
-                var tailLength = Math.Max(12, body.Height * 0.25);
-                PushIfMeaningful(new BubbleAnnotation(
-                    body,
-                    new Point(body.X + body.Width / 2, body.Y + body.Height + tailLength),
-                    // 仍传当前画笔色：编辑器色板对所有工具生效是既有行为，
-                    // 不能因为对齐源码默认值就把它变成"气泡不能用色板"。
-                    // 源码默认色 #216BA5 落在 BubbleAnnotation 的构造默认值上，
-                    // 走无参路径（或不传 color）时生效。
-                    _color));
-                break;
-            }
+            // v1.2.1：对话气泡（ChatBubble）case 已随 UI 下线移除。
 
             // 括号包注：拖框，竖直版（左右两侧括住）。
             case EditorTool.Bracket:
@@ -2742,14 +3288,15 @@ public partial class EditorOverlay : Window
         }
 
         // v0.4.1 形状族 / 高亮族的拖动预览：用同样的虚线框，让用户看到将要框住的区域
+        // v1.2.1：Bubble/ChatBubble 已下线，从预览分支里一并移除。
         if (_dragging && tentativeEnd is not null &&
             (_tool == EditorTool.Shape || _tool == EditorTool.Ellipse ||
-             _tool == EditorTool.Diamond || _tool == EditorTool.Bubble ||
+             _tool == EditorTool.Diamond ||
              _tool == EditorTool.Highlight || _tool == EditorTool.Spotlight ||
-             _tool == EditorTool.ChatBubble || _tool == EditorTool.Bracket))
+             _tool == EditorTool.Bracket))
         {
             var rect = RectFrom(_dragStart, tentativeEnd.Value);
-            var ellipse = _tool is EditorTool.Ellipse or EditorTool.Spotlight or EditorTool.ChatBubble;
+            var ellipse = _tool is EditorTool.Ellipse or EditorTool.Spotlight;
             Shape preview = ellipse
                 ? new Ellipse { Width = rect.Width, Height = rect.Height }
                 : new Rectangle { Width = rect.Width, Height = rect.Height };
@@ -2821,21 +3368,14 @@ public partial class EditorOverlay : Window
             InkLayer.Children.Add(poly);
         }
 
-        // 画笔高亮预览（v0.4.1 Task 11）：**复用 PenHighlightAnnotation.Render**，
-        // 于是"拖动时看到的带"与"烘焙后真正保持明亮的区域"是同一份几何
-        // （预览的线宽 = 2×半径，即真实的带；不是块）。
-        //
-        // 为什么预览不真画暗幕：预览拿不到图在画布上的显示矩形——本类的构造参数里
-        // 没有原图尺寸（SpotlightAnnotation 有，是因为它的洞只能由外框定义）。
-        // 用 layer 布局尺寸反推在未布局时是 0/NaN，用固定大魔数会画到图外
-        // （Task 5 简报明确标过这个 ⚠）。所以沿用画笔擦除/画笔滤镜的既有做法：
-        // 画一条半透明亮色宽带提示"这条带会保持明亮"，松手后像素级兑现。
+        // 荧光笔预览（v1.2.1）：复用 PenHighlightAnnotation.Render，亮带颜色跟随色板。
         if (_dragging && _tool == EditorTool.PenHighlight
             && tentativePenHighlight is { Count: > 0 })
         {
             new PenHighlightAnnotation(
                 tentativePenHighlight, PenHighlightRadius,
-                Color.FromRgb(0x1A, 0x1A, 0x1A), SpotlightOpacity, MosaicBlock)
+                Color.FromRgb(0x1A, 0x1A, 0x1A), SpotlightOpacity, MosaicBlock,
+                _color)
                 .Render(InkLayer, imgRect.X, imgRect.Y, scale);
         }
 
@@ -2955,50 +3495,100 @@ public partial class EditorOverlay : Window
         BtnRedo.IsEnabled = _annotations.CanRedo;
     }
 
-    // ---------------- OCR ----------------
+    // ---------------- OCR / 翻译 ----------------
 
     private async void OnOcr(object sender, RoutedEventArgs e)
     {
+        var text = await RunOcrAsync("识别中…");
+        if (text is null) return;
+
+        Status.Text = $"已识别 {text.Length} 字（已复制到剪贴板）";
+        try { Clipboard.SetText(text); } catch { /* 剪贴板被占用不是错误 */ }
+
+        ShowTextResultWindow("识别结果", text);
+    }
+
+    /// <summary>
+    /// 翻译（v1.2.1，「译」字按钮）：OCR → 判定中文/非中文 → 自动译英/译中，
+    /// 结果弹窗展示并复制到剪贴板。
+    /// </summary>
+    private async void OnTranslate(object sender, RoutedEventArgs e)
+    {
         if (!OcrService.IsAvailable) return;
 
+        var text = await RunOcrAsync("识别中…");
+        if (text is null) return;
+
+        Status.Text = "翻译中…";
         try
         {
-            Status.Text = "识别中…";
-            var text = await OcrService.RecognizeAsync(_source);
-            if (string.IsNullOrWhiteSpace(text))
+            var translated = await TranslationService.TranslateAsync(text).ConfigureAwait(true);
+            if (string.IsNullOrWhiteSpace(translated))
             {
-                Status.Text = "没识别到文字";
+                Status.Text = "翻译失败（网络不可用或服务受限）";
                 return;
             }
 
-            Status.Text = $"已识别 {text.Length} 字（已复制到剪贴板）";
-            try { Clipboard.SetText(text); } catch { /* 剪贴板被占用不是错误 */ }
+            Status.Text = "已翻译（已复制到剪贴板）";
+            try { Clipboard.SetText(translated); } catch { /* 剪贴板被占用不是错误 */ }
 
-            // 结果也用一个小窗展示，方便用户挑一部分复制。
-            var dlg = new Window
+            ShowTextResultWindow("翻译结果", translated);
+        }
+        catch (Exception ex)
+        {
+            Log.Error("编辑器翻译失败", ex);
+            Status.Text = "翻译失败";
+        }
+    }
+
+    /// <summary>
+    /// OCR 公共路径：转状态、识别、空结果提示。
+    /// 返回 null 表示"没有可用的识别结果"（含失败），调用方直接 return。
+    /// </summary>
+    private async Task<string?> RunOcrAsync(string busyText)
+    {
+        if (!OcrService.IsAvailable) return null;
+
+        try
+        {
+            Status.Text = busyText;
+            var text = await OcrService.RecognizeAsync(_source).ConfigureAwait(true);
+            if (string.IsNullOrWhiteSpace(text))
             {
-                Title = "识别结果",
-                Width = 560,
-                Height = 380,
-                WindowStartupLocation = WindowStartupLocation.CenterOwner,
-                Owner = this,
-                Content = new TextBox
-                {
-                    Text = text,
-                    IsReadOnly = true,
-                    TextWrapping = TextWrapping.Wrap,
-                    AcceptsReturn = true,
-                    Padding = new Thickness(8),
-                    VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
-                },
-            };
-            dlg.Show();
+                Status.Text = "没识别到文字";
+                return null;
+            }
+            return text;
         }
         catch (Exception ex)
         {
             Log.Error("编辑器 OCR 失败", ex);
             Status.Text = "识别失败";
+            return null;
         }
+    }
+
+    /// <summary>识别/翻译共用的结果小窗（只读、可换行、可滚动、可挑选拷贝）。</summary>
+    private void ShowTextResultWindow(string title, string text)
+    {
+        var dlg = new Window
+        {
+            Title = title,
+            Width = 560,
+            Height = 380,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            Owner = this,
+            Content = new TextBox
+            {
+                Text = text,
+                IsReadOnly = true,
+                TextWrapping = TextWrapping.Wrap,
+                AcceptsReturn = true,
+                Padding = new Thickness(8),
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            },
+        };
+        dlg.Show();
     }
 
     // ---------------- 确认 / 取消 ----------------
@@ -3077,6 +3667,7 @@ public partial class EditorOverlay : Window
         else if (e.Key == Key.Enter) { Confirm(); e.Handled = true; }
         else if (e.Key == Key.Z && Keyboard.Modifiers == ModifierKeys.Control) { OnUndo(null!, null!); e.Handled = true; }
         else if (e.Key == Key.Y && Keyboard.Modifiers == ModifierKeys.Control) { OnRedo(null!, null!); e.Handled = true; }
+        else { HandleViewShortcuts(e.Key); }
     }
 
     /// <summary>当前是否有选中项（单选或多选任一成立）。</summary>

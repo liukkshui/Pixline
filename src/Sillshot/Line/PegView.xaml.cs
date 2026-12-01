@@ -717,36 +717,56 @@ public partial class PegView : UserControl
 
         try
         {
-            var edited = new Sillshot.Editor.EditorOverlay(shot.Image).ShowForEdit();
-            if (edited is null)
+            // v1.2.1：编辑器改**非模态**。旧 ShowDialog 会把 UI 线程锁进模态循环，
+            // 编辑期间绳上的相框收不到鼠标事件——"编辑时把绳上的图拖去保存/发给别人"
+            // 完全不可能。非模态后编辑器与绳子并存，两边都能操作；
+            // 编辑结果通过回调交付（确认 = 成品位图，取消 = null）。
+            // 回调里按 id 重新解析：非模态期间这张图可能已被拖走/移除。
+            var editor = new Sillshot.Editor.EditorOverlay(shot.Image);
+            editor.ShowNonModal(edited =>
             {
-                Log.Info($"编辑标注取消 shot={shot.Id}");
-                return;
-            }
-
-            // v1.0：编辑成品进「已编辑照片」——这是与历史记录分开的第二份清单，
-            // 历史里留的是原图（截图时已记录），这里只放改出来的结果。
-            EditedSink?.Invoke(edited);
-
-            // v1.0：覆盖与否由设置决定。
-            //   开（默认）= 老行为，原地换图，绳上仍是同一格；
-            //   关 = 原图留在原位不动，编辑结果作为新的一格上绳，两版可并排对比。
-            if (OverwriteOnEdit)
-            {
-                if (_store.ReplaceImage(shot.Id, edited))
+                if (edited is null)
                 {
-                    Log.Info($"编辑标注完成（覆盖原图）shot={shot.Id} {edited.PixelWidth}x{edited.PixelHeight}");
+                    Log.Info($"编辑标注取消 shot={shot.Id}");
+                    return;
                 }
-                else
+
+                try
                 {
-                    Log.Error($"编辑标注后替换失败（图可能已被移走）shot={shot.Id}");
+                    // v1.0：编辑成品进「已编辑照片」——这是与历史记录分开的第二份清单，
+                    // 历史里留的是原图（截图时已记录），这里只放改出来的结果。
+                    EditedSink?.Invoke(edited);
+
+                    // 编辑期间图可能已被移出 store：重新按 id 找一遍，
+                    // 找不到就只进"已编辑照片"，不炸、也不假装覆盖成功。
+                    if (!TryResolveShot(out var current))
+                    {
+                        Log.Info($"编辑完成但原图已不在架上，仅存入已编辑照片 shot={shot.Id}");
+                        return;
+                    }
+
+                    if (OverwriteOnEdit)
+                    {
+                        if (_store.ReplaceImage(current.Id, edited))
+                        {
+                            Log.Info($"编辑标注完成（覆盖原图）shot={shot.Id} {edited.PixelWidth}x{edited.PixelHeight}");
+                        }
+                        else
+                        {
+                            Log.Error($"编辑标注后替换失败（图可能已被移走）shot={shot.Id}");
+                        }
+                    }
+                    else
+                    {
+                        _store.Add(edited);
+                        Log.Info($"编辑标注完成（另起一格）shot={shot.Id} {edited.PixelWidth}x{edited.PixelHeight}");
+                    }
                 }
-            }
-            else
-            {
-                _store.Add(edited);
-                Log.Info($"编辑标注完成（另起一格）shot={shot.Id} {edited.PixelWidth}x{edited.PixelHeight}");
-            }
+                catch (Exception ex)
+                {
+                    Log.Error($"编辑结果落盘失败 shot={shot.Id}", ex);
+                }
+            });
         }
         catch (Exception ex)
         {
