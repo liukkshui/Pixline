@@ -2,6 +2,7 @@ using System.Windows;
 using System.Windows.Controls;
 using Sillshot.Core;
 using Sillshot.Diagnostics;
+using Sillshot.Services;
 using Sillshot.Startup;
 using Sillshot.UI.Apple;
 
@@ -68,6 +69,7 @@ public partial class SettingsPanel : UserControl
     private readonly GlassToggle _overwriteOnEdit = new();
     private readonly GlassToggle _noteBold = new();
     private readonly GlassToggle _noteItalic = new();
+    private readonly GlassToggle _autoCopyAfterOcr = new();
 
     /// <summary>
     /// 保存请求：宿主收到后自行落盘并执行后续动作（重绑热键、应用队列上限等）。
@@ -109,6 +111,7 @@ public partial class SettingsPanel : UserControl
         _textToLine.SetInitial(settings.TextToLine);
         _copyAfterCapture.SetInitial(settings.CopyAfterCapture);
         _overwriteOnEdit.SetInitial(settings.OverwriteOnEdit);
+        _autoCopyAfterOcr.SetInitial(settings.AutoCopyAfterOcr);
 
         DwellSlider.Value = DwellTime.ClampSeconds(settings.LineDwellSeconds);
         DwellSlider.ValueChanged += (_, _) => UpdateDwellLabel();
@@ -142,6 +145,115 @@ public partial class SettingsPanel : UserControl
         HeightLimit.Value = Math.Clamp(settings.HeightLimitPercent, HeightLimitMin, HeightLimitMax);
         HeightLimit.ValueChanged += (_, _) => UpdateHeightLimitLabel();
         UpdateHeightLimitLabel();
+
+        // ---- 离线翻译模型（v1.2.2）----
+        RefreshTranslateModelState();
+
+        // v1.2.2 性能：翻译线程上限滑块（0 语义在 UI 层显示为"自动"，滑块从 1 起步）。
+        var threadLimit = settings.TranslateThreadLimit > 0
+            ? settings.TranslateThreadLimit
+            : TranslationPerformance.RecommendedThreadLimit;
+        TranslateThreads.Maximum = Math.Max(2, Environment.ProcessorCount);
+        TranslateThreads.Value = Math.Clamp(threadLimit, 1, (int)TranslateThreads.Maximum);
+        TranslateThreads.ValueChanged += (_, _) => UpdateTranslateThreadLabel();
+        UpdateTranslateThreadLabel();
+    }
+
+    /// <summary>线程滑块标签：当前值 + 推荐值提示。</summary>
+    private void UpdateTranslateThreadLabel()
+    {
+        var v = (int)TranslateThreads.Value;
+        var rec = TranslationPerformance.RecommendedThreadLimit;
+        TranslateThreadLabel.Text = $"翻译推理线程：{v} 核"
+            + (v > rec ? $"（推荐 ≤ {rec}，太大翻译时可能卡顿）" : "");
+    }
+
+    /// <summary>把线程上限与开关的变更应用到运行时（保存成功后由宿主调 TrySave 链路触发）。</summary>
+    private void ApplyTranslationPerformance()
+    {
+        TranslationPerformance.SetThreadLimit((int)TranslateThreads.Value);
+        TranslationService.ReloadEngines();   // 会话级参数，重建后才生效
+    }
+
+    // ---------------- 离线翻译模型管理（v1.2.2） ----------------
+
+    /// <summary>刷新模型状态行与按钮可用性。</summary>
+    private void RefreshTranslateModelState()
+    {
+        var enzh = TranslationService.IsDirectionReady(true);
+        var zhen = TranslationService.IsDirectionReady(false);
+        TranslateModelStatus.Text = (enzh, zhen) switch
+        {
+            (true, true) => $"已就绪（中英双向，占用 {ModelDownloadService.UsedSpaceMb():F0} MB）",
+            (true, false) => $"仅英→中（占用 {ModelDownloadService.UsedSpaceMb():F0} MB，可继续补齐中→英）",
+            (false, true) => $"仅中→英（占用 {ModelDownloadService.UsedSpaceMb():F0} MB，可继续补齐英→中）",
+            _ => "未下载（翻译按钮在编辑器中为灰）",
+        };
+        BtnDownloadModels.IsEnabled = !(enzh && zhen) && !_downloadingModels;
+        BtnRemoveModels.IsEnabled = (enzh || zhen) && !_downloadingModels;
+    }
+
+    private bool _downloadingModels;
+
+    /// <summary>下载两个方向的离线翻译模型（已就绪的方向自动跳过）。</summary>
+    private async void OnDownloadModels(object sender, RoutedEventArgs e)
+    {
+        if (_downloadingModels) return;
+        _downloadingModels = true;
+        BtnDownloadModels.IsEnabled = false;
+        BtnRemoveModels.IsEnabled = false;
+        ModelProgress.Visibility = Visibility.Visible;
+        ModelProgressText.Visibility = Visibility.Visible;
+
+        try
+        {
+            var directions = new (bool ToChinese, string Name)[]
+            {
+                (true, "英→中"),
+                (false, "中→英"),
+            };
+
+            var ready = directions.Count(d => TranslationService.IsDirectionReady(d.ToChinese));
+            foreach (var (toChinese, name) in directions)
+            {
+                if (TranslationService.IsDirectionReady(toChinese)) continue;
+
+                ModelProgressText.Text = $"正在下载 {name} 模型…";
+                var before = ready / (double)directions.Length;
+                var span = 1.0 / directions.Length;
+                await ModelDownloadService.DownloadDirectionAsync(
+                    toChinese,
+                    p => Dispatcher.Invoke(() =>
+                        ModelProgress.Value = before + p * span));
+                ready++;
+            }
+
+            ModelProgress.Value = 1;
+            ModelProgressText.Text = "下载完成，翻译已离线可用。";
+        }
+        catch (OperationCanceledException)
+        {
+            ModelProgressText.Text = "下载已取消。";
+        }
+        catch (Exception ex)
+        {
+            Log.Error("下载翻译模型失败", ex);
+            ModelProgressText.Text = $"下载失败：{ex.Message}";
+        }
+        finally
+        {
+            _downloadingModels = false;
+            RefreshTranslateModelState();
+        }
+    }
+
+    /// <summary>删除已下载的模型，释放磁盘空间。</summary>
+    private void OnRemoveModels(object sender, RoutedEventArgs e)
+    {
+        ModelDownloadService.RemoveDirection(true);
+        ModelDownloadService.RemoveDirection(false);
+        ModelProgressText.Text = "已删除全部离线翻译模型。";
+        RefreshTranslateModelState();
     }
 
     /// <summary>
@@ -160,6 +272,7 @@ public partial class SettingsPanel : UserControl
         Mount(OverwriteOnEditHost, _overwriteOnEdit);
         Mount(NoteBoldHost, _noteBold);
         Mount(NoteItalicHost, _noteItalic);
+        Mount(AutoCopyAfterOcrHost, _autoCopyAfterOcr);
 
         static void Mount(ContentControl host, GlassToggle toggle)
         {
@@ -303,6 +416,10 @@ public partial class SettingsPanel : UserControl
             NoteItalic = _noteItalic.IsOn,
             LineColorMode = Modes[Math.Clamp(LineColor.SelectedIndex, 0, Modes.Length - 1)],
             LineDwellSeconds = DwellTime.ClampSeconds(DwellSlider.Value),
+
+            // v1.2.2
+            AutoCopyAfterOcr = _autoCopyAfterOcr.IsOn,
+            TranslateThreadLimit = (int)TranslateThreads.Value,
         };
     }
 
@@ -346,6 +463,9 @@ public partial class SettingsPanel : UserControl
             Rollback();
             return false;
         }
+
+        // v1.2.2：翻译线程上限是会话级运行参数，保存成功即生效（重建推理会话）。
+        ApplyTranslationPerformance();
 
         SaveRequested?.Invoke(next);
         return true;

@@ -13,4 +13,5 @@ dist-sc-110/
 .work/
 dist-v121/
 debug.log
+build/
 scripts/installer/*.exe

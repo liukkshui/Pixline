@@ -140,6 +140,57 @@ public class OcrPreprocessTests
         OcrPreprocess.BinarizeByMedian(new byte[4], 0, 0);
     }
 
+    // ---------- 中文空格收紧（v1.2.2） ----------
+
+    [Fact]
+    public void 中文之间的空格被删()
+    {
+        Assert.Equal("你好世界", OcrPreprocess.CollapseCjkSpaces("你 好 世 界"));
+        Assert.Equal("窗拍测试", OcrPreprocess.CollapseCjkSpaces("窗 拍 测 试"));
+    }
+
+    [Fact]
+    public void 连续空格一并删()
+    {
+        Assert.Equal("你好", OcrPreprocess.CollapseCjkSpaces("你   好"));
+        Assert.Equal("你好", OcrPreprocess.CollapseCjkSpaces("你\u3000好"));   // 全角空格
+    }
+
+    [Fact]
+    public void 英文词内空格保留()
+    {
+        Assert.Equal("Hello world", OcrPreprocess.CollapseCjkSpaces("Hello world"));
+        Assert.Equal("Hello world 你好", OcrPreprocess.CollapseCjkSpaces("Hello world 你 好"));
+    }
+
+    [Fact]
+    public void 中文与数字之间的空格保留()
+    {
+        // "30 秒" 的空格是排版语义，删掉反而难读；只删 CJK-CJK 之间的。
+        Assert.Equal("共 30 秒", OcrPreprocess.CollapseCjkSpaces("共 30 秒"));
+    }
+
+    [Fact]
+    public void 中文标点与汉字之间的空格被删()
+    {
+        Assert.Equal("你好，世界", OcrPreprocess.CollapseCjkSpaces("你 好 ， 世 界"));
+        Assert.Equal("（测试）", OcrPreprocess.CollapseCjkSpaces("（ 测 试 ）"));
+    }
+
+    [Fact]
+    public void 多行文本逐行处理()
+    {
+        Assert.Equal("第一行\n第二行", OcrPreprocess.CollapseCjkSpaces("第 一 行\n第 二 行"));
+    }
+
+    [Fact]
+    public void 空收紧输入安全()
+    {
+        Assert.Equal("", OcrPreprocess.CollapseCjkSpaces(""));
+        Assert.Equal("", OcrPreprocess.CollapseCjkSpaces("  "));   // 纯空白：行首行尾都丢
+        Assert.Equal("", OcrPreprocess.CollapseCjkSpaces(null!));  // null 兜底成空串
+    }
+
     // ---------- 对比度拉伸 ----------
 
     /// <summary>造一张低对比度图：灰度都在 100~140 之间。</summary>

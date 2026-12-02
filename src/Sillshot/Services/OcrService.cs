@@ -25,8 +25,18 @@ public static class OcrService
 {
     private static readonly Lazy<OcrEngine?> Engine = new(CreateEngine);
 
-    /// <summary>本机是否具备可用的 OCR 引擎（识别语言包）。结果缓存。</summary>
-    public static bool IsAvailable => Engine.Value is not null;
+    /// <summary>
+    /// Windows OCR 引擎是否可用。**v1.2.2 起只作兜底通道**——离线 Tesseract 优先，
+    /// 这个属性不再决定 OCR 按钮的可用性（见编辑器对 OfflineOcrService 的判断）。
+    /// </summary>
+    public static bool IsAvailable => Engine.Value is not null || OfflineOcrService.IsAvailable;
+
+    /// <summary>OCR 能力状态描述（按钮 ToolTip 用，v1.2.2）。</summary>
+    public static string AvailabilityText => OfflineOcrService.IsAvailable
+        ? $"离线识别（{OfflineOcrService.StatusText}）"
+        : Engine.Value is not null
+            ? $"系统识别（{LanguageTag}）"
+            : "本机无离线语言包且无系统 OCR 语言包";
 
     /// <summary>当前引擎的识别语言 tag（如 zh-Hans-CN）；不可用时为空串。</summary>
     public static string LanguageTag
@@ -41,10 +51,25 @@ public static class OcrService
     /// <summary>
     /// 识别一张位图里的文字；行之间用 <c>\n</c> 连接。
     /// 引擎不可用、或识别失败时返回空字符串（调用方据空串决定提示）。
+    ///
+    /// v1.2.2 通道选择：**离线 Tesseract 优先**（语言包随安装程序分发，任何机器可用），
+    /// Windows OCR 作为兜底（离线包缺失但系统语言包在的机器）。两通道都走
+    /// 同一套预处理（放大 + 对比度拉伸 + 中位数二值化）。
     /// </summary>
     public static async Task<string> RecognizeAsync(BitmapSource source)
     {
         if (source is null) return "";
+
+        // ---- 主通道：离线 Tesseract（v1.2.2）----
+        if (OfflineOcrService.IsAvailable)
+        {
+            var prepared = Prepare(source);
+            var text = OfflineOcrService.Recognize(prepared);
+            if (!string.IsNullOrWhiteSpace(text)) return text.TrimEnd();
+            Log.Debug("离线 Tesseract 未识别到文字，尝试 Windows OCR 兜底");
+        }
+
+        // ---- 兜底通道：Windows 内置 OCR ----
         var engine = Engine.Value;
         if (engine is null) return "";
 
@@ -70,13 +95,91 @@ public static class OcrService
                 if (i > 0) sb.Append('\n');
                 sb.Append(lines[i].Text);
             }
-            return sb.ToString();
+            // v1.2.2：中文行内空格收紧（与 Tesseract 通道同一口径）。
+            return Sillshot.Core.OcrPreprocess.CollapseCjkSpaces(sb.ToString());
         }
         catch (Exception ex)
         {
             Log.Error("OCR 识别失败", ex);
             return "";
         }
+    }
+
+    /// <summary>
+    /// OCR 结果的一行：文本 + 它在图中的包围盒（**输入位图像素坐标**）。
+    /// 覆盖层（v1.2.2）按盒定位译文。
+    /// </summary>
+    public sealed record OcrLine(string Text, int X, int Y, int Width, int Height);
+
+    /// <summary>
+    /// 带**逐行几何**的识别（v1.2.2，翻译覆盖层用）。
+    /// 返回的行按阅读序（上→下）排列；盒坐标是**传入位图**的像素坐标系——
+    /// 注意预处理会放大图片，这里把盒按放大系数**反算回原图坐标**。
+    /// 失败返回空列表（调用方回退到无定位的整段译文展示）。
+    /// </summary>
+    public static async Task<List<OcrLine>> RecognizeWithGeometryAsync(BitmapSource source)
+    {
+        var result = new List<OcrLine>();
+        if (source is null) return result;
+
+        // ---- 主通道：离线 Tesseract（有词级几何）----
+        if (OfflineOcrService.IsAvailable)
+        {
+            var prep = PrepareWithScale(source, out var scale);
+            foreach (var line in OfflineOcrService.RecognizeLines(prep))
+            {
+                // 预处理放大了 scale 倍，盒要除回去才是原图坐标。
+                result.Add(new OcrLine(
+                    line.Text,
+                    (int)(line.X / scale), (int)(line.Y / scale),
+                    (int)(line.Width / scale), (int)(line.Height / scale)));
+            }
+            if (result.Count > 0) return result;
+        }
+
+        // ---- 兜底通道：Windows OCR（行级几何）----
+        var engine = Engine.Value;
+        if (engine is null) return result;
+
+        try
+        {
+            var prep = PrepareWithScale(source, out var scale);
+            var software = await ToSoftwareBitmapAsync(prep).ConfigureAwait(false);
+            if (software is null) return result;
+
+            var ocr = await engine.RecognizeAsync(software).AsTask().ConfigureAwait(false);
+            foreach (var line in ocr.Lines)
+            {
+                // 行盒 = 行内全部词盒的并集（OcrLine 没有直接的 BoundingRect，
+                // 词盒是稳定 API；聚合一遍成本低）。
+                if (line.Words.Count == 0) continue;
+
+                var minX = line.Words.Min(w => w.BoundingRect.X);
+                var minY = line.Words.Min(w => w.BoundingRect.Y);
+                var maxX = line.Words.Max(w => w.BoundingRect.X + w.BoundingRect.Width);
+                var maxY = line.Words.Max(w => w.BoundingRect.Y + w.BoundingRect.Height);
+
+                result.Add(new OcrLine(
+                    line.Text,
+                    (int)(minX / scale), (int)(minY / scale),
+                    (int)((maxX - minX) / scale), (int)((maxY - minY) / scale)));
+            }
+        }
+        catch (Exception ex)
+        {
+            Log.Error("带几何 OCR 识别失败", ex);
+        }
+        return result;
+    }
+
+    /// <summary>Prepare 的变体：同时带出放大倍数（几何反算用）。</summary>
+    private static BitmapSource PrepareWithScale(BitmapSource source, out double scale)
+    {
+        // 复刻 Prepare 的放大逻辑，把 factor 记下来。
+        var suggested = Sillshot.Core.OcrPreprocess.SuggestedScale(
+            source.PixelWidth, source.PixelHeight);
+        scale = Math.Min(suggested, Sillshot.Core.OcrPreprocess.MaxUpscale);
+        return Prepare(source);
     }
 
     /// <summary>把 WPF 位图编码成 PNG 再解码成 OCR 需要的 SoftwareBitmap（Bgra8）。</summary>

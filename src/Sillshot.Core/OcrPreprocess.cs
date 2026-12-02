@@ -198,4 +198,84 @@ public static class OcrPreprocess
     /// 最近的放大倍数（用于日志与测试断言）。
     /// </summary>
     public static bool ShouldUpscale(int width, int height) => SuggestedScale(width, height) > 1.0;
+
+    /// <summary>
+    /// 中文文本去赘空格（v1.2.2）：识别文字之后**中文字符之间**的空格几乎都是
+    /// Tesseract 的插值残留——LSTM 对相邻汉字的间隔拿不准时按英文习惯插一个空格，
+    /// 但中文排版本来就没有词间空格。
+    ///
+    /// 规则（保守，只删确定错的）：
+    /// - CJK 字符 与 CJK 字符 之间的空格 → 删（含全角空格）
+    /// - CJK 与 全角标点 之间的空格 → 删
+    /// - 数字/拉丁字母 **内部**的空格一律保留（"Hello world"、"30 秒" 的语义空格不动）
+    /// - 行首行尾空白清掉
+    ///
+    /// 纯函数（可单测）：<c>"你 好 世 界"</c> → <c>"你好世界"</c>；
+    /// <c>"Hello world 你 好"</c> → <c>"Hello world 你好"</c>。
+    /// </summary>
+    public static string CollapseCjkSpaces(string text)
+    {
+        if (string.IsNullOrEmpty(text)) return text ?? string.Empty;
+
+        var sb = new System.Text.StringBuilder(text.Length);
+        var lineStart = true;
+
+        for (var i = 0; i < text.Length; i++)
+        {
+            var c = text[i];
+
+            // 只关心空格（半角 + 全角）。
+            var isSpace = c == ' ' || c == '\u3000';
+            if (!isSpace)
+            {
+                sb.Append(c);
+                lineStart = false;
+                continue;
+            }
+
+            // 行/段边界上的空白直接丢（调用方逐行处理时行尾空白无意义）。
+            var prev = sb.Length > 0 ? sb[^1] : '\0';
+            if (lineStart || prev == '\n' || prev == '\0')
+            {
+                continue;   // 行首空白丢弃
+            }
+
+            // 找下一个非空白字符，判断它和前一个字符是否都是"CJK 家族"。
+            var j = i + 1;
+            while (j < text.Length && (text[j] == ' ' || text[j] == '\u3000')) j++;
+            var next = j < text.Length ? text[j] : '\0';
+
+            if (next == '\n' || next == '\0')
+            {
+                continue;   // 行尾空白丢弃
+            }
+
+            if (IsCjkFamily(prev) && IsCjkFamily(next))
+            {
+                // 两侧都是 CJK：这个空格是插值残留，删。
+                i = j - 1;   // 连续空格一并吃掉
+                continue;
+            }
+
+            // 其它情况（英文词内、英文与数字间……）保留一个空格。
+            sb.Append(' ');
+        }
+
+        return sb.ToString();
+    }
+
+    /// <summary>
+    /// CJK 家族判定：汉字 + 中文标点（全角逗号句号等）+ 全角括号引号。
+    /// 这些字符之间的空格在中文排版里都不该存在。
+    /// </summary>
+    public static bool IsCjkFamily(char c)
+    {
+        // CJK 统一表意文字 + 扩展 A 区
+        if ((c >= 0x4E00 && c <= 0x9FFF) || (c >= 0x3400 && c <= 0x4DBF)) return true;
+        // 全角标点（，。！？；：（）《》“”‘’—— 等）
+        if (c >= 0x3000 && c <= 0x303F) return true;
+        // 全角形式（！＂＃　等 ASCII 全角变体）
+        if (c >= 0xFF00 && c <= 0xFFEF) return true;
+        return false;
+    }
 }

@@ -102,6 +102,25 @@ public sealed class AppSettings
     /// 读取时仍夹到 [1,30]，旧配置里的 100 会被拉到 30。
     /// </summary>
     public int LineCapacity { get; set; } = 30;
+
+    // --- v1.2.2 离线能力 ---
+
+    /// <summary>
+    /// 图片识字（OCR）完成后是否自动把识别结果复制进剪贴板（v1.2.2，默认关）。
+    ///
+    /// 默认关：OCR 高频用于"看看图里写了什么"，自动复制会覆盖用户剪贴板里
+    /// 正在用的内容；确认要文本的用户会点结果窗自己复制。
+    /// </summary>
+    public bool AutoCopyAfterOcr { get; set; }
+
+    /// <summary>
+    /// 翻译推理占用的 CPU 线程上限（v1.2.2，0 = 交给 ONNX Runtime 默认）。
+    /// </summary>
+    [JsonIgnore]
+    public int TranslationThreadLimit => TranslateThreadLimit;
+
+    /// <summary>翻译推理线程上限的持久化字段（0 = 自动）。</summary>
+    public int TranslateThreadLimit { get; set; }
 }
 
 /// <summary>关闭行为的取值与解析（字符串进 JSON，集中管避免魔法值散落）。</summary>

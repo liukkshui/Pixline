@@ -599,12 +599,16 @@ public partial class EditorOverlay : Window
         if (!OcrService.IsAvailable)
         {
             BtnOcr.IsEnabled = false;
-            BtnOcr.ToolTip = "本机无 OCR 语言包";
+            BtnOcr.ToolTip = OcrService.AvailabilityText;
+        }
+        else
+        {
+            BtnOcr.ToolTip = $"识别图中文字（{OcrService.AvailabilityText}）";
         }
         if (!TranslationService.IsAvailable)
         {
             BtnTranslate.IsEnabled = false;
-            BtnTranslate.ToolTip = "本机无可用翻译服务";
+            BtnTranslate.ToolTip = "翻译模型未安装（可在设置中下载）";
         }
     }
 
@@ -3502,43 +3506,224 @@ public partial class EditorOverlay : Window
         var text = await RunOcrAsync("识别中…");
         if (text is null) return;
 
-        Status.Text = $"已识别 {text.Length} 字（已复制到剪贴板）";
-        try { Clipboard.SetText(text); } catch { /* 剪贴板被占用不是错误 */ }
+        // v1.2.2：自动复制改为设置开关（默认关——避免覆盖用户正在用的剪贴板）。
+        // App 启动时把静态读取的设置接到这里（见 AppSettingsBridge）。
+        if (AutoCopyAfterOcrEnabled)
+        {
+            try { Clipboard.SetText(text); } catch { /* 剪贴板被占用不是错误 */ }
+            Status.Text = $"已识别 {text.Length} 字（已复制到剪贴板）";
+        }
+        else
+        {
+            Status.Text = $"已识别 {text.Length} 字（结果窗可挑选拷贝）";
+        }
 
         ShowTextResultWindow("识别结果", text);
     }
 
     /// <summary>
-    /// 翻译（v1.2.1，「译」字按钮）：OCR → 判定中文/非中文 → 自动译英/译中，
-    /// 结果弹窗展示并复制到剪贴板。
+    /// 「识字后自动复制」设置的进程内镜像（v1.2.2）。
+    /// 由 App 启动与设置保存时写入；编辑器不直接引用 App 单例，方便探针与测试。
+    /// </summary>
+    public static bool AutoCopyAfterOcrEnabled { get; set; }
+
+    /// <summary>
+    /// 翻译（v1.2.1，「译」字按钮）：OCR → 判定中文/非中文 → 自动译英/译中。
+    /// **v1.2.2 新增**：翻译完成后把译文**临时覆盖**到图上原文字的位置——
+    /// 每行一个底色贴条压住原文、译文写在上面，可读性直接拉满。
+    /// 再点一次「译」（或 Esc / 确认 / 取消）即整体消失，不进标注栈、不影响烘焙。
     /// </summary>
     private async void OnTranslate(object sender, RoutedEventArgs e)
     {
         if (!OcrService.IsAvailable) return;
 
-        var text = await RunOcrAsync("识别中…");
-        if (text is null) return;
+        // 再点一次 = 清掉覆盖层（开关语义）。
+        if (_translationOverlay is not null)
+        {
+            ClearTranslationOverlay();
+            Status.Text = "已清除译文覆盖";
+            return;
+        }
 
-        Status.Text = "翻译中…";
+        // ---- ① 识别（带行级几何，覆盖层定位用）----
+        Status.Text = "识别中…";
+        List<OcrService.OcrLine> ocrLines;
         try
         {
-            var translated = await TranslationService.TranslateAsync(text).ConfigureAwait(true);
-            if (string.IsNullOrWhiteSpace(translated))
-            {
-                Status.Text = "翻译失败（网络不可用或服务受限）";
-                return;
-            }
+            ocrLines = await OcrService.RecognizeWithGeometryAsync(_source).ConfigureAwait(true);
+        }
+        catch (Exception ex)
+        {
+            Log.Error("翻译前 OCR 失败", ex);
+            Status.Text = "识别失败";
+            return;
+        }
 
-            Status.Text = "已翻译（已复制到剪贴板）";
-            try { Clipboard.SetText(translated); } catch { /* 剪贴板被占用不是错误 */ }
+        if (ocrLines.Count == 0)
+        {
+            Status.Text = "没识别到文字";
+            return;
+        }
 
-            ShowTextResultWindow("翻译结果", translated);
+        var fullText = string.Join("\n", ocrLines.Select(l => l.Text));
+
+        // ---- ② 翻译 ----
+        Status.Text = "翻译中…";
+        string? translated;
+        try
+        {
+            translated = await TranslationService.TranslateAsync(fullText).ConfigureAwait(true);
         }
         catch (Exception ex)
         {
             Log.Error("编辑器翻译失败", ex);
             Status.Text = "翻译失败";
+            return;
         }
+
+        if (string.IsNullOrWhiteSpace(translated))
+        {
+            Status.Text = "翻译失败（模型未安装或推理出错）";
+            return;
+        }
+
+        // ---- ③ 覆盖层：按行切译文 → 贴回原行位置 ----
+        // 贪心解码的整段译文没有逐行对应关系，按原文行数**比例切分**：
+        // 译文按句读切成 N 段（N = 原文行数），行高足够就一一对应贴回。
+        var targetLines = SplitTranslation(translated, ocrLines.Count);
+        ShowTranslationOverlay(ocrLines, targetLines);
+
+        Status.Text = $"已翻译 {ocrLines.Count} 行（再点「译」或 Esc 清除覆盖）· 原文已复制";
+        try { Clipboard.SetText(translated); } catch { /* 剪贴板被占用不是错误 */ }
+    }
+
+    // ---------------- 译文覆盖层（v1.2.2） ----------------
+
+    /// <summary>覆盖层元素集合；null = 当前没有覆盖。不进标注栈、不参与烘焙。</summary>
+    private readonly List<UIElement>?[] _translationOverlayHolder = new List<UIElement>?[1];
+    private List<UIElement>? _translationOverlay => _translationOverlayHolder[0];
+
+    /// <summary>
+    /// 把整段译文切成 <paramref name="count"/> 份（按句读优先，退化为按长度均分）。
+    /// 每份对应原文一行。
+    /// </summary>
+    internal static string[] SplitTranslation(string translated, int count)
+    {
+        if (count <= 1) return new[] { translated };
+
+        // 优先按句读切（中英都认），切够 count 份就用；不够再按长度均分补齐。
+        var separators = new[] { '。', '！', '？', '；', '.', '!', '?', ';', '\n' };
+        var sentences = new List<string>();
+        var start = 0;
+        for (var i = 0; i < translated.Length; i++)
+        {
+            if (Array.IndexOf(separators, translated[i]) >= 0)
+            {
+                var seg = translated.Substring(start, i - start + 1).Trim();
+                if (seg.Length > 0) sentences.Add(seg);
+                start = i + 1;
+            }
+        }
+        if (start < translated.Length)
+        {
+            var tail = translated[start..].Trim();
+            if (tail.Length > 0) sentences.Add(tail);
+        }
+
+        if (sentences.Count >= count)
+        {
+            // 句子多于行数：把句子均匀合并成 count 份。
+            var merged = new string[count];
+            var per = (double)sentences.Count / count;
+            for (var i = 0; i < count; i++)
+            {
+                var from = (int)Math.Round(i * per);
+                var to = (int)Math.Round((i + 1) * per);
+                merged[i] = string.Join("", sentences[from..Math.Max(from + 1, to)]);
+            }
+            return merged;
+        }
+
+        // 句子不够：按长度均分整段译文。
+        var chunks = new string[count];
+        var size = (double)translated.Length / count;
+        for (var i = 0; i < count; i++)
+        {
+            var from = (int)Math.Round(i * size);
+            var to = (int)Math.Round((i + 1) * size);
+            chunks[i] = translated[from..Math.Max(from + 1, Math.Min(to, translated.Length))].Trim();
+        }
+        return chunks;
+    }
+
+    /// <summary>画覆盖层：每行一个不透明底条压住原文 + 译文文字，整体可一键清除。</summary>
+    private void ShowTranslationOverlay(List<OcrService.OcrLine> sourceLines, string[] translatedLines)
+    {
+        ClearTranslationOverlay();
+        var elements = new List<UIElement>();
+        var (imgRect, scale) = ImageDisplayRect();
+        if (imgRect.Width <= 0) return;
+
+        for (var i = 0; i < sourceLines.Count; i++)
+        {
+            var src = sourceLines[i];
+            var text = i < translatedLines.Length ? translatedLines[i] : "";
+            if (string.IsNullOrWhiteSpace(text)) continue;
+
+            // 原图像素 → 画布坐标（含缩放/平移，跟标注同一套换算）。
+            var x = imgRect.X + src.X * scale;
+            var y = imgRect.Y + src.Y * scale;
+            var w = Math.Max(24, src.Width * scale);
+            var h = Math.Max(14, src.Height * scale);
+
+            // 底条：不透明白底 + 圆角，压住原文（可读性的关键是不透明）。
+            var bg = new Border
+            {
+                Background = Brushes.White,
+                BorderBrush = new SolidColorBrush(Color.FromArgb(0x33, 0x00, 0x00, 0x00)),
+                BorderThickness = new Thickness(0.5),
+                CornerRadius = new CornerRadius(2),
+                Width = w,
+                Height = h,
+                IsHitTestVisible = false,
+            };
+            Canvas.SetLeft(bg, x);
+            Canvas.SetTop(bg, y);
+            elements.Add(bg);
+
+            // 译文文字：深色、按行高自适应字号、过宽自动缩小。
+            var fontSize = Math.Clamp(h * 0.72, 8, 42);
+            var tb = new TextBlock
+            {
+                Text = text,
+                Foreground = new SolidColorBrush(Color.FromRgb(0x1A, 0x1A, 0x1A)),
+                FontSize = fontSize,
+                FontWeight = FontWeights.Medium,
+                FontFamily = new FontFamily("Microsoft YaHei UI"),
+                MaxWidth = Math.Max(w, 40),
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                IsHitTestVisible = false,
+            };
+            tb.LayoutTransform = new ScaleTransform(1, 1);
+            // 文字过长的兜底：按底条宽度粗略压字号（1 汉字 ≈ fontSize 宽）。
+            var estimate = text.Length * fontSize;
+            if (estimate > w * 1.05) tb.FontSize = Math.Max(7, fontSize * w / estimate * 1.05);
+
+            Canvas.SetLeft(tb, x + 2);
+            Canvas.SetTop(tb, y + (h - fontSize * 1.3) / 2);
+            elements.Add(tb);
+        }
+
+        foreach (var el in elements) InkLayer.Children.Add(el);
+        _translationOverlayHolder[0] = elements;
+    }
+
+    /// <summary>清掉译文覆盖层（换图 / 确认 / 取消 / Esc / 再点「译」都走这里）。</summary>
+    private void ClearTranslationOverlay()
+    {
+        if (_translationOverlay is null) return;
+        foreach (var el in _translationOverlay) InkLayer.Children.Remove(el);
+        _translationOverlayHolder[0] = null;
     }
 
     /// <summary>
@@ -3595,6 +3780,38 @@ public partial class EditorOverlay : Window
 
     private void OnConfirm(object sender, RoutedEventArgs e) => Confirm();
     private void OnCancel(object sender, RoutedEventArgs e) => Cancel();
+
+    /// <summary>
+    /// 编辑确认（v1.2.2 补覆盖层清理）：烘焙只认标注栈，覆盖层不影响输出，
+    /// 但元素挂在 InkLayer 上，关窗前清掉避免残留引用。
+    /// </summary>
+    private void Confirm()
+    {
+        ClearTranslationOverlay();
+        try
+        {
+            var baked = _annotations.Count == 0
+                ? _source
+                : AnnotationRenderer.Bake(_source, _annotations.Snapshot());
+
+            _result = ScaleDown(baked, OutputScale);
+        }
+        catch (Exception ex)
+        {
+            Log.Error("烘焙标注失败，改用原图", ex);
+            // 退回原图时也按同样比例缩放，保证「确认」的输出尺寸始终一致。
+            try { _result = ScaleDown(_source, OutputScale); }
+            catch { _result = _source; }
+        }
+        Close();
+    }
+
+    private void Cancel()
+    {
+        ClearTranslationOverlay();
+        _result = null;
+        Close();
+    }
 
     private void OnPreviewKeyDown(object sender, KeyEventArgs e)
     {
@@ -3663,7 +3880,19 @@ public partial class EditorOverlay : Window
             }
         }
 
-        if (e.Key == Key.Escape) { Cancel(); e.Handled = true; }
+        if (e.Key == Key.Escape)
+        {
+            // v1.2.2：译文覆盖层优先——Esc 先清覆盖，再按才取消编辑。
+            if (_translationOverlay is not null)
+            {
+                ClearTranslationOverlay();
+                Status.Text = "已清除译文覆盖";
+                e.Handled = true;
+                return;
+            }
+            Cancel();
+            e.Handled = true;
+        }
         else if (e.Key == Key.Enter) { Confirm(); e.Handled = true; }
         else if (e.Key == Key.Z && Keyboard.Modifiers == ModifierKeys.Control) { OnUndo(null!, null!); e.Handled = true; }
         else if (e.Key == Key.Y && Keyboard.Modifiers == ModifierKeys.Control) { OnRedo(null!, null!); e.Handled = true; }
@@ -3745,26 +3974,6 @@ public partial class EditorOverlay : Window
     /// <summary>编辑确认后输出图缩到 70%（用户要求「缩小 30%」）。</summary>
     private const double OutputScale = 0.70;
 
-    private void Confirm()
-    {
-        try
-        {
-            var baked = _annotations.Count == 0
-                ? _source
-                : AnnotationRenderer.Bake(_source, _annotations.Snapshot());
-
-            _result = ScaleDown(baked, OutputScale);
-        }
-        catch (Exception ex)
-        {
-            Log.Error("烘焙标注失败，改用原图", ex);
-            // 退回原图时也按同样比例缩放，保证「确认」的输出尺寸始终一致。
-            try { _result = ScaleDown(_source, OutputScale); }
-            catch { _result = _source; }
-        }
-        Close();
-    }
-
     /// <summary>
     /// 把位图等比缩到 <paramref name="scale"/>（0.70 = 缩到 70%）。
     /// scale 非法（&lt;=0 或 &gt;=1）时原样返回。
@@ -3781,11 +3990,5 @@ public partial class EditorOverlay : Window
         var transformed = new TransformedBitmap(src, new ScaleTransform(scale, scale));
         transformed.Freeze();
         return transformed;
-    }
-
-    private void Cancel()
-    {
-        _result = null;
-        Close();
     }
 }

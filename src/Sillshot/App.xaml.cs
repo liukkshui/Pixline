@@ -316,6 +316,8 @@ public partial class App : Application
                     // 首页保存设置后：落盘 + 就地应用（复用与旧设置窗同一条路径）
                     SettingsStore.Save(next, _settingsPath);
                     _settings = next;
+                    // v1.2.2：编辑器静态镜像同步（识字自动复制）
+                    Editor.EditorOverlay.AutoCopyAfterOcrEnabled = next.AutoCopyAfterOcr;
                 });
 
             _home.Closed += (_, _) => _home = null;
@@ -416,6 +418,9 @@ public partial class App : Application
     private void ApplyRuntimeConfig(AppSettings next)
     {
         if (_store is null) return;
+
+        // v1.2.2：编辑器静态镜像（识字后自动复制），启动与每次保存都同步。
+        Editor.EditorOverlay.AutoCopyAfterOcrEnabled = next.AutoCopyAfterOcr;
 
         // v1.0：上限改用 LineCapacity（1~30）。MaxShots 是它的兼容别名，
         // 两者由设置面板写成同一个值，这里读 LineCapacity 即可。

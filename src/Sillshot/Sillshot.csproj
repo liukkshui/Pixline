@@ -12,36 +12,41 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>Sillshot</AssemblyName>
     <RootNamespace>Sillshot</RootNamespace>
-    <Version>1.2.1</Version>
-    <!-- exe 鏂囦欢鏈韩銆佷换鍔＄鐞嗗櫒銆佹爣棰樻爮閮界敤杩欎竴鏋氬浘鏍囥€?-->
+    <Version>1.2.2</Version>
+    <!-- exe 閺傚洣娆㈤張顒冮煩閵嗕椒鎹㈤崝锛勵吀閻炲棗娅掗妴浣圭垼妫版ɑ鐖柈鐣屾暏鏉╂瑤绔撮弸姘禈閺嶅洢鈧?-->
     <ApplicationIcon>Assets\Sillshot.ico</ApplicationIcon>
-    <!-- WFO0003锛歐inForms 鍒嗘瀽鍣ㄥ缓璁妸 DPI 鎰熺煡浠?app.manifest 鎸埌
-         Application.SetHighDpiMode銆傛湰搴旂敤鏄?WPF锛圵inForms 浠呯敤浜庢墭鐩橀€氱煡鍥炬爣锛夛紝
-         PerMonitorV2 蹇呴』鐢辨竻鍗曞０鏄庯紝璇ュ缓璁笉閫傜敤銆?-->
+    <!-- WFO0003閿涙瓙inForms 閸掑棙鐎介崳銊ョ紦鐠侇喗濡?DPI 閹扮喓鐓℃禒?app.manifest 閹割亜鍩?         Application.SetHighDpiMode閵嗗倹婀版惔鏃傛暏閺?WPF閿涘湹inForms 娴犲懐鏁ゆ禍搴㈠閻╂﹢鈧氨鐓￠崶鐐垼閿涘绱?         PerMonitorV2 韫囧懘銆忛悽杈ㄧ閸楁洖锛愰弰搴礉鐠囥儱缂撶拋顔荤瑝闁倻鏁ら妴?-->
     <NoWarn>$(NoWarn);WFO0003</NoWarn>
   </PropertyGroup>
   <ItemGroup>
-    <!-- WPF 涓轰富銆乄inForms 鍙敤浜庢墭鐩樺浘鏍囥€傜Щ闄?WinForms 鐨勫叏灞€ using锛圫DK 鍦?         UseWindowsForms=true 鏃朵細鏃犳潯浠朵笅鍙戯級锛屽惁鍒?Application/MessageBox/Point/Color
-         浼氫笌 System.Windows.* 鐨勫悓鍚嶇被鍨嬪啿绐併€俆rayIcon.cs 宸叉樉寮?using 杩欎袱涓懡鍚嶇┖闂淬€?-->
+    <!-- WPF 娑撹桨瀵岄妴涔刬nForms 閸欘亞鏁ゆ禍搴㈠閻╂ê娴橀弽鍥モ偓鍌溞╅梽?WinForms 閻ㄥ嫬鍙忕仦鈧?using閿涘湯DK 閸?         UseWindowsForms=true 閺冩湹绱伴弮鐘虫蒋娴犳湹绗呴崣鎴礆閿涘苯鎯侀崚?Application/MessageBox/Point/Color
+         娴兼矮绗?System.Windows.* 閻ㄥ嫬鎮撻崥宥囪閸ㄥ鍟跨粣浣碘偓淇唕ayIcon.cs 瀹稿弶妯夊?using 鏉╂瑤琚辨稉顏勬嚒閸氬秶鈹栭梻娣偓?-->
     <Using Remove="System.Drawing" />
     <Using Remove="System.Windows.Forms" />
   </ItemGroup>
-  <!-- UI Automation：窗口/控件嗅探（v0.4.1）用 .NET 自带的托管程序集。
+  <!-- UI Automation锛氱獥鍙?鎺т欢鍡呮帰锛坴0.4.1锛夌敤 .NET 鑷甫鐨勬墭绠＄▼搴忛泦銆?
+       鈿?**涓嶈**鎶婅繖閲屾敼鍥?<Reference Include="UIAutomationClient" HintPath="...Framework64\v4.0.30319\WPF\...">銆?       v0.4.1 鏈€鍒濆氨鏄繖涔堝啓鐨勶紝鍦?.NET 10 涓婃槸涓?*闈欓粯鐨勮繍琛屾椂鐐稿脊**锛?       - 缂栬瘧鑳借繃锛堝紩鐢ㄧ▼搴忛泦鑳借В鏋愬埌绫诲瀷锛屾墍浠?`using System.Windows.Automation` 涓嶆姤閿欙級
+       - 浣嗛偅浠?DLL 鏄?.NET Framework 4.0 鐨勶紝绋嬪簭闆嗚韩浠斤紙PublicKeyToken/鐗堟湰锛変笌
+         .NET 10 鐨?WindowsDesktop 杩愯鏃堕噷鑷甫鐨勯偅浠戒笉涓€鑷?       - 鍗曟枃浠跺彂甯冩椂 Private=false 鍙堜笉鎷峰畠锛岀粨鏋滆繍琛屾椂瑕佷箞鍔犺浇澶辫触銆佽涔堜笌
+         PresentationFramework 鐨勪緷璧栨爲鎵撴灦
+       - 鐥囩姸涓嶅浐瀹氾細鎵樼洏鍥炬爣涓嶅嚭鐜般€侀儴鍒?WPF 鍔熻兘闈欓粯澶辨晥
 
-       ⚠ **不要**把这里改回 <Reference Include="UIAutomationClient" HintPath="...Framework64\v4.0.30319\WPF\...">。
-       v0.4.1 最初就是这么写的，在 .NET 10 上是个**静默的运行时炸弹**：
-       - 编译能过（引用程序集能解析到类型，所以 `using System.Windows.Automation` 不报错）
-       - 但那份 DLL 是 .NET Framework 4.0 的，程序集身份（PublicKeyToken/版本）与
-         .NET 10 的 WindowsDesktop 运行时里自带的那份不一致
-       - 单文件发布时 Private=false 又不拷它，结果运行时要么加载失败、要么与
-         PresentationFramework 的依赖树打架
-       - 症状不固定：托盘图标不出现、部分 WPF 功能静默失效
-
-       .NET 10 的 Microsoft.WindowsDesktop.App 自带 UIAutomationClient / UIAutomationTypes，
-       UseWPF=true 时会自动解析到正确的版本，**不需要任何手动引用**。
-       下面这段注释就是这件事的墓碑，别重犯。 -->
+       .NET 10 鐨?Microsoft.WindowsDesktop.App 鑷甫 UIAutomationClient / UIAutomationTypes锛?       UseWPF=true 鏃朵細鑷姩瑙ｆ瀽鍒版纭殑鐗堟湰锛?*涓嶉渶瑕佷换浣曟墜鍔ㄥ紩鐢?*銆?       涓嬮潰杩欐娉ㄩ噴灏辨槸杩欎欢浜嬬殑澧撶锛屽埆閲嶇姱銆?-->
+  <ItemGroup>
+    <!-- 鎺㈤拡锛坱ools/Probe锛夎璇?internal 璇婃柇鍙ｏ紙TranslationService.DescribeTokenization锛夈€?-->
+    <InternalsVisibleTo Include="SillshotProbe" />
+  </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\Sillshot.Core\Sillshot.Core.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <!-- v1.2.2 离线 OCR 语言包：随构建复制到输出目录 tessdata\，安装程序整目录打包。
+         CopyToOutputDirectory 而不是 EmbeddedResource——Tesseract 按路径读文件。 -->
+    <None Include="Assets\tessdata\*.traineddata" CopyToOutputDirectory="PreserveNewest" LinkBase="tessdata\" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.ML.OnnxRuntime" Version="1.20.1" />
+    <PackageReference Include="Tesseract" Version="5.2.0" />
   </ItemGroup>
 </Project>
 
