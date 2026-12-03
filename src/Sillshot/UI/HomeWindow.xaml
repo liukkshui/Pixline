@@ -233,6 +233,8 @@
             </Grid>
 
             <!-- ── 设置（内容由 SettingsPanel 填充，复用原设置窗口的控件） ── -->
+            <!-- v1.2.3：移除「保存设置」按钮，设置改动即时自动保存（见 SettingsPanel 的
+                 auto-save 布线），底部只留居中版本号。 -->
             <Grid x:Name="PageSettings" Visibility="Collapsed">
                 <Grid.RowDefinitions>
                     <RowDefinition Height="*"/>
@@ -244,21 +246,8 @@
                     <StackPanel x:Name="SettingsHost" Margin="26,22,26,16"/>
                 </ScrollViewer>
 
-                <!-- 底部：保存按钮 + 居中版本号 -->
-                <Grid Grid.Row="1" Margin="26,0,26,14">
-                    <Grid.RowDefinitions>
-                        <RowDefinition Height="Auto"/>
-                        <RowDefinition Height="Auto"/>
-                    </Grid.RowDefinitions>
-
-                    <StackPanel Grid.Row="0" Orientation="Horizontal" HorizontalAlignment="Right">
-                        <Button x:Name="BtnSaveSettings" Content="保存设置" Padding="20,8"
-                                FontSize="13" Click="OnSaveSettings"/>
-                    </StackPanel>
-
-                    <TextBlock Grid.Row="1" x:Name="VersionText" HorizontalAlignment="Center"
-                               FontSize="11" Foreground="#A8A8B8" Margin="0,10,0,0"/>
-                </Grid>
+                <TextBlock Grid.Row="1" x:Name="VersionText" HorizontalAlignment="Center"
+                           FontSize="11" Foreground="#A8A8B8" Margin="0,10,0,14"/>
             </Grid>
         </Grid>
     </Grid>

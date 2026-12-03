@@ -30,6 +30,12 @@ public static class Program
             return 0;
         }
 
+        // 诊断模式：--panprobe 复现手型拖动事件链（SendInput 真拖）。
+        if (args.Length >= 1 && args[0] == "--panprobe")
+        {
+            return SillshotProbe.PanProbe.Run();
+        }
+
         var pass = 0;
         var fail = 0;
 

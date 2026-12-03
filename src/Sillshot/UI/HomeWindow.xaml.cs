@@ -56,6 +56,8 @@ public partial class HomeWindow : Window
         // 设置面板复用原窗口的全部校验与回滚逻辑
         _settingsPanel = new SettingsPanel(settings, applyHotkeys, probeAvailable, suspendHotkeys);
         _settingsPanel.SaveRequested += OnSettingsSaved;
+        // v1.2.3：自动保存——面板任何设置项改动即触发保存（替代已移除的「保存设置」按钮）。
+        _settingsPanel.SettingChanged += OnSettingAutoSave;
         SettingsHost.Children.Add(_settingsPanel);
 
         // 版本号放底部居中（用户要求）。取程序集版本，避免手写不一致。
@@ -464,13 +466,44 @@ public partial class HomeWindow : Window
         GuideHotkeys.Text =
             $"截图：{next.HotkeyCapture}　　显示/隐藏绳子：{next.HotkeyToggleLine}　　" +
             $"长截图：{next.HotkeyScrollCapture}";
-
-        MessageBox.Show("设置已保存。", "窗拍", MessageBoxButton.OK, MessageBoxImage.Information);
     }
 
-    private void OnSaveSettings(object sender, RoutedEventArgs e)
+    // ---------------- 设置自动保存（v1.2.3） ----------------
+
+    /// <summary>防抖计时器：控件连续改动（滑块拖动、文本逐键）只在停顿 600ms 后保存一次。</summary>
+    private System.Windows.Threading.DispatcherTimer? _autoSaveTimer;
+
+    /// <summary>
+    /// 任何设置项改动（开关拨动、下拉选择、滑块停顿、文本框停顿）后触发。
+    /// 600ms 防抖：滑块一次拖动会连发几十个 ValueChanged，逐次落盘毫无意义。
+    /// 保存失败（热键被占等）时面板自己弹提示并回滚，这里不必处理。
+    /// </summary>
+    private void OnSettingAutoSave()
     {
-        // 校验失败时面板自己弹提示并回滚，这里不必再处理
+        _autoSaveTimer ??= CreateAutoSaveTimer();
+        _autoSaveTimer.Stop();
+        _autoSaveTimer.Start();
+    }
+
+    private System.Windows.Threading.DispatcherTimer CreateAutoSaveTimer()
+    {
+        var t = new System.Windows.Threading.DispatcherTimer
+        {
+            Interval = TimeSpan.FromMilliseconds(600),
+        };
+        t.Tick += (_, _) =>
+        {
+            t.Stop();
+            _settingsPanel.TrySave();
+        };
+        return t;
+    }
+
+    /// <summary>把防抖窗口里还没落盘的改动立刻保存（关窗前调用，避免丢最后一下修改）。</summary>
+    private void FlushAutoSave()
+    {
+        if (_autoSaveTimer is not { IsEnabled: true }) return;
+        _autoSaveTimer.Stop();
         _settingsPanel.TrySave();
     }
 
@@ -482,6 +515,10 @@ public partial class HomeWindow : Window
     private void OnClosing(object? sender, System.ComponentModel.CancelEventArgs e)
     {
         if (_forceQuit) return;
+
+        // v1.2.3：用户改完设置 600ms 内就关窗时，防抖计时器还没到点——
+        // 关窗这一下就是最后机会，先把待保存改动落盘再走关闭流程。
+        FlushAutoSave();
 
         var action = CloseActionValue.Normalize(_settings.CloseAction);
 

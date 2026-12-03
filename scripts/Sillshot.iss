@@ -1,5 +1,5 @@
-; ============================================================================
-; Sillshot 窗拍 v1.2.2 安装程序（Inno Setup 6）
+﻿; ============================================================================
+; Sillshot 窗拍 v1.2.3 安装程序（Inno Setup 6）
 ;
 ; 功能：
 ;   - 安装：主程序 + 离线 OCR 语言包（tessdata）+ 可选离线翻译模型（约 220MB）
@@ -9,7 +9,7 @@
 
 #define MyAppName "Sillshot 窗拍"
 #define MyAppNameEn "Sillshot"
-#define MyAppVersion "1.2.2"
+#define MyAppVersion "1.2.3"
 #define MyAppPublisher "Sillshot"
 #define MyAppExeName "Sillshot.exe"
 

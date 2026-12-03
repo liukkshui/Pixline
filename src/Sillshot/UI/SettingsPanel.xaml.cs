@@ -78,6 +78,16 @@ public partial class SettingsPanel : UserControl
     /// </summary>
     public event Action<AppSettings>? SaveRequested;
 
+    /// <summary>
+    /// 任何设置项发生改动（v1.2.3 自动保存）：宿主据此启动防抖保存。
+    /// **构造期初始化不会触发**——只挂用户交互路径（开关 IsOn 变化、
+    /// 下拉 SelectionChanged、滑块 ValueChanged 的用户分支、文本框 TextChanged）。
+    /// </summary>
+    public event Action? SettingChanged;
+
+    /// <summary>子类内部发"有改动"信号（构造期初始化不调用）。</summary>
+    private void NotifyChanged() => SettingChanged?.Invoke();
+
     public SettingsPanel(
         AppSettings settings,
         Func<AppSettings, bool> applyHotkeys,
@@ -157,6 +167,9 @@ public partial class SettingsPanel : UserControl
         TranslateThreads.Value = Math.Clamp(threadLimit, 1, (int)TranslateThreads.Maximum);
         TranslateThreads.ValueChanged += (_, _) => UpdateTranslateThreadLabel();
         UpdateTranslateThreadLabel();
+
+        // v1.2.3 自动保存：全部控件布线（构造完成后，初始化赋值不再触发）。
+        WireAutoSave();
     }
 
     /// <summary>线程滑块标签：当前值 + 推荐值提示。</summary>
@@ -174,6 +187,50 @@ public partial class SettingsPanel : UserControl
         TranslationPerformance.SetThreadLimit((int)TranslateThreads.Value);
         TranslationService.ReloadEngines();   // 会话级参数，重建后才生效
     }
+
+    // ---------------- 自动保存布线（v1.2.3） ----------------
+
+    /// <summary>
+    /// 给全部设置控件挂「有改动」信号。只在构造完成后调用一次；
+    /// 构造期的 SetInitial / Text 赋值不经过这些处理器，所以不会误触发首保存。
+    /// </summary>
+    private void WireAutoSave()
+    {
+        // 9 个苹果开关：用户点击才走 CheckedChanged（SetInitial 不发事件）。
+        _launchAtLogin.CheckedChanged += (_, _) => NotifyChanged();
+        _autoShowShot.CheckedChanged += (_, _) => NotifyChanged();
+        _autoShowCopy.CheckedChanged += (_, _) => NotifyChanged();
+        _textToLine.CheckedChanged += (_, _) => NotifyChanged();
+        _copyAfterCapture.CheckedChanged += (_, _) => NotifyChanged();
+        _overwriteOnEdit.CheckedChanged += (_, _) => NotifyChanged();
+        _noteBold.CheckedChanged += (_, _) => NotifyChanged();
+        _noteItalic.CheckedChanged += (_, _) => NotifyChanged();
+        _autoCopyAfterOcr.CheckedChanged += (_, _) => NotifyChanged();
+
+        // 下拉框
+        CloseAction.SelectionChanged += (_, _) => NotifyChanged();
+        LineColor.SelectionChanged += (_, _) => NotifyChanged();
+        NoteFont.SelectionChanged += (_, _) => NotifyChanged();
+
+        // 滑块：交互分支才发（构造期赋值走 SetSilently）
+        DwellSlider.ValueChanged += OnSliderChanged;
+        MaxShots.ValueChanged += OnSliderChanged;
+        VisibleCount.ValueChanged += OnSliderChanged;
+        HeightLimit.ValueChanged += OnSliderChanged;
+        NoteFontSize.ValueChanged += OnSliderChanged;
+        TranslateThreads.ValueChanged += OnSliderChanged;
+
+        // 文本框：热键三兄弟 + 数值两兄弟，停顿由宿主防抖处理
+        CaptureKey.TextChanged += (_, _) => NotifyChanged();
+        ToggleKey.TextChanged += (_, _) => NotifyChanged();
+        ScrollKey.TextChanged += (_, _) => NotifyChanged();
+        ClearHours.TextChanged += (_, _) => NotifyChanged();
+        Ttl.TextChanged += (_, _) => NotifyChanged();
+    }
+
+    /// <summary>滑块改动统一入口。</summary>
+    private void OnSliderChanged(object sender, System.Windows.RoutedPropertyChangedEventArgs<double> e)
+        => NotifyChanged();
 
     // ---------------- 离线翻译模型管理（v1.2.2） ----------------
 
