@@ -27,6 +27,12 @@ public sealed class Spring
         Velocity = 0;
     }
 
+    /// <summary>在不清空当前速度的前提下叠加位移（用于视口翻页后无缝衔接连续滚动）。</summary>
+    public void ShiftBy(double delta, double maxAbs = double.PositiveInfinity)
+    {
+        Value = Math.Clamp(Value + delta, -maxAbs, maxAbs);
+    }
+
     /// <summary>给弹簧一个外部冲量，位置和 Target 保持不变。</summary>
     public void Kick(double velocity)
     {

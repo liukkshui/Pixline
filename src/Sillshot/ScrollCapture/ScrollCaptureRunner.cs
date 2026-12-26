@@ -15,10 +15,11 @@ public enum AutoEnd { ReachedEnd, NotScrollable, Aborted, Failed }
 ///
 /// 这是**异步**流程：Start 铺开覆盖层就返回，成品图经 onShot 回来，取消经 onCancel。
 /// </summary>
-public sealed class ScrollCaptureRunner
+public sealed class ScrollCaptureRunner : IDisposable
 {
     private readonly ScrollOverlay _overlay = new();
     private readonly ScrollCaptureOptions _options = new();
+    private readonly int _defaultMaxCanvasHeight;
 
     /// <summary>最近一次 Append 的滑动平均耗时（毫秒）；-1 表示还没有样本。</summary>
     private double _appendCostMs = -1;
@@ -115,10 +116,41 @@ public sealed class ScrollCaptureRunner
     /// 用户必然会把光标移到下面的窗口去滚动，那时工具条就失去焦点——
     /// 只靠窗口焦点的话，按 A 会被下面那个程序当成文本输入（实测敲进了记事本）。
     /// </summary>
+    /// <summary>实时缩略预览节流状态：避免 30ms 抓帧循环频繁生成位图拖慢滚动。</summary>
+    private long _lastPreviewTick;
+    private int _lastPreviewHeight;
+    private const long PreviewIntervalMs = 260;
+
+    private void RefreshPreview(bool force = false)
+    {
+        if (_stitcher is null || _stitcher.ContentHeight <= 0) return;
+        var h = _stitcher.ContentHeight;
+        if (!force && h == _lastPreviewHeight) return;
+        var now = Environment.TickCount64;
+        if (!force && now - _lastPreviewTick < PreviewIntervalMs) return;
+
+        try
+        {
+            var bmp = _stitcher.ToBitmap();
+            if (bmp is null) return;
+            _lastPreviewTick = now;
+            _lastPreviewHeight = h;
+            _overlay.UpdatePreview(bmp);
+        }
+        catch (Exception ex)
+        {
+            Log.Debug($"刷新长截图实时预览失败：{ex.GetType().Name}");
+        }
+    }
+
     private readonly ScrollKeyboardHook _keyboard = new();
 
     public ScrollCaptureRunner()
     {
+        _defaultIgnoreTopRatio = _options.IgnoreTopRatio;
+        _defaultIgnoreBottomRatio = _options.IgnoreBottomRatio;
+        _defaultMaxCanvasHeight = _options.MaxCanvasHeight;
+
         _overlay.Confirmed += OnConfirmed;
         _overlay.Cancelled += OnCancelled;
         _overlay.AutoRequested += OnAutoRequested;
@@ -128,6 +160,12 @@ public sealed class ScrollCaptureRunner
         _keyboard.AutoRequested += OnAutoRequested;
         _keyboard.Confirmed += OnConfirmed;
         _keyboard.Cancelled += OnCancelled;
+    }
+
+    public void Dispose()
+    {
+        Stop(invokeCancel: false);
+        _keyboard.Dispose();
     }
 
     public void Start(Int32Rect rectPx, double scale, Action onShot, Action? onCancel)
@@ -149,12 +187,7 @@ public sealed class ScrollCaptureRunner
 
         _onShot = BitmapHandler(onShot);
         _onCancel = onCancel;
-        _options.MaxCanvasHeight = ScrollGeometry.MaxCanvasHeight(rectPx.Width, _options.MaxCanvasHeight);
-
-        // 记下本次会话的初始固定区比例，结束时复位用
-        // （否则上个窗口学到的布局会带到下个窗口）。
-        _defaultIgnoreTopRatio = _options.IgnoreTopRatio;
-        _defaultIgnoreBottomRatio = _options.IgnoreBottomRatio;
+        _options.MaxCanvasHeight = ScrollGeometry.MaxCanvasHeight(rectPx.Width, _defaultMaxCanvasHeight);
 
         try
         {
@@ -639,16 +672,22 @@ public sealed class ScrollCaptureRunner
             switch (result.Status)
             {
                 case StitchStatus.FirstFrame:
+                    _overlay.SetVisualState(ScrollVisualState.Normal);
                     _overlay.UpdateStatus($"已抓首帧（{_stitcher.ContentHeight} px）");
+                    RefreshPreview(force: true);
                     break;
 
                 case StitchStatus.Ok:
+                    _overlay.SetVisualState(_autoRunning ? ScrollVisualState.AutoScrolling : ScrollVisualState.Normal);
                     _overlay.UpdateStatus($"已拼 {_stitcher.ContentHeight} px");
-                    _overlay.UpdateHint("A 一键到底 · Enter 完成 · Esc 取消");
+                    _overlay.UpdateHint("滚动页面拼接 · A 自动滚 · Enter 完成");
+                    RefreshPreview();
                     break;
 
                 case StitchStatus.HeightLimit:
-                    _overlay.UpdateStatus($"已达上限 {_stitcher.ContentHeight} px，请按 Enter 完成");
+                    _overlay.SetVisualState(ScrollVisualState.Warning);
+                    _overlay.UpdateStatus($"已达上限 {_stitcher.ContentHeight} px，请点「完成」");
+                    RefreshPreview(force: true);
                     break;
 
                 case StitchStatus.NoOverlap:
@@ -686,8 +725,9 @@ public sealed class ScrollCaptureRunner
                     // （否则重叠充足、不会失败），所以按半屏估算。
                     AdaptTickIntervalForScrollSpeed(_grabber.Height / 2, _grabber.Height);
 
+                    _overlay.SetVisualState(ScrollVisualState.Warning);
                     _overlay.UpdateStatus($"已拼 {_stitcher.ContentHeight} px");
-                    _overlay.UpdateHint("滚太快了，慢一点更容易拼上");
+                    _overlay.UpdateHint("滚太快了，稍微回滚一点即可接上");
                     break;
             }
         }
@@ -702,40 +742,65 @@ public sealed class ScrollCaptureRunner
 
     private void OnAutoRequested()
     {
-        Log.Info($"自动滚动请求：running={_autoRunning} grabber={_grabber is not null} stitcher={_stitcher is not null}");
-        if (_autoRunning || _grabber is null || _stitcher is null) return;
+        Log.Info($"自动滚动请求：running={_autoRunning} pending={_autoDelay is not null} grabber={_grabber is not null} stitcher={_stitcher is not null}");
+        if (_grabber is null || _stitcher is null) return;
 
-        _overlay.UpdateHint("即将自动滚动，请不要动鼠标键盘（按 Esc 可中止）");
+        // 正在自动滚动时再按 A（或点「暂停」）：立即暂停并保留当前已拼好的长图，切回手动模式。
+        if (_autoRunning)
+        {
+            FinishAuto(AutoEnd.Aborted, "已暂停自动滚动 · 可手动微调或点「完成」");
+            return;
+        }
+
+        // 800ms 倒计时期间再按 A：取消本次启动并恢复手动抓帧。
+        if (_autoDelay is not null)
+        {
+            _autoDelay.Stop();
+            _autoDelay = null;
+            _overlay.SetVisualState(ScrollVisualState.Normal);
+            _overlay.UpdateHint("已取消自动滚动 · 可继续手动滚动");
+            if (_manualTimer is not null && !_manualTimer.IsEnabled) _manualTimer.Start();
+            return;
+        }
+
+        _overlay.SetVisualState(ScrollVisualState.AutoScrolling);
+        _overlay.UpdateHint("即将自动滚动 · 再按 A 可随时暂停保留当前长图");
 
         // **先停掉手动模式的抓帧定时器**：它每 30ms 抓一次全帧并算指纹，
         // 持续占满 UI 线程，下面那个 800ms 的启动定时器根本排不上队（实测永不触发）。
         // 自动模式自己按需抓帧，不需要它。
         _manualTimer?.Stop();
 
-        _autoDelay = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(800) };
-        _autoDelay.Tick += (_, _) =>
+        var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(800) };
+        _autoDelay = timer;
+        timer.Tick += (_, _) =>
         {
-            _autoDelay?.Stop();
-            _autoDelay = null;
+            timer.Stop();
+            if (ReferenceEquals(_autoDelay, timer)) _autoDelay = null;
             StartAuto();
         };
-        _autoDelay.Start();
+        timer.Start();
     }
 
     private void StartAuto()
     {
-        if (_grabber is null || _stitcher is null) return;
+        if (_autoRunning || _grabber is null || _stitcher is null) return;
 
         var cx = _grabber.ScreenX + _grabber.Width / 2;
         var cy = _grabber.ScreenY + _grabber.Height / 2;
 
         if (!PrepareForeground(cx, cy))
         {
+            _overlay.SetVisualState(ScrollVisualState.Warning);
             _overlay.UpdateHint("无法接管前台窗口，请手动滚动");
+            // OnAutoRequested 曾暂停手动定时器，接管失败必须恢复，否则手动滚动无法抓帧。
+            _manualTimer?.Start();
             return;
         }
 
         _autoRunning = true;
+        _overlay.SetVisualState(ScrollVisualState.AutoScrolling);
+        _overlay.UpdateHint("自动滚动中 · 按 A 暂停保留 · 按 Esc 取消");
         _step = Math.Max(4, (int)(_grabber.Height * _options.InitialStepRatio));
         _endRounds = 0;
         _autoRounds = 0;
@@ -912,6 +977,7 @@ public sealed class ScrollCaptureRunner
                 }
 
                 _overlay.UpdateStatus($"自动滚动…已拼 {stitcher.ContentHeight} px");
+            RefreshPreview();
                 return;
             }
 
@@ -938,6 +1004,7 @@ public sealed class ScrollCaptureRunner
                 else
                 {
                     _overlay.UpdateStatus($"自动滚动…已拼 {stitcher.ContentHeight} px");
+            RefreshPreview();
                 }
                 return;
             }
@@ -964,6 +1031,7 @@ public sealed class ScrollCaptureRunner
                 grabber.Height * 0.60);
 
             _overlay.UpdateStatus($"自动滚动…已拼 {stitcher.ContentHeight} px");
+            RefreshPreview();
         }
         catch (Exception ex)
         {
@@ -1019,8 +1087,10 @@ public sealed class ScrollCaptureRunner
         // 用户很可能还想自己继续滚几行，或者在降级后手动滚完。
         if (_manualTimer is not null && !_manualTimer.IsEnabled) _manualTimer.Start();
 
-        _overlay.UpdateHint(end == AutoEnd.ReachedEnd ? "Enter 完成 · Esc 取消" : hint);
+        _overlay.SetVisualState(ScrollVisualState.Normal);
+        _overlay.UpdateHint(end == AutoEnd.ReachedEnd ? "已滚到底 · 点「完成」或按 Enter 保存" : hint);
         _overlay.UpdateStatus($"已拼 {_stitcher?.ContentHeight ?? 0} px");
+        RefreshPreview(force: true);
     }
 
     private void SendWheel(int notches)
@@ -1153,6 +1223,8 @@ public sealed class ScrollCaptureRunner
         _frameBuffer = null;
         _lastFingerprints = null;
         _fixedRegionLocked = false;   // 下次长截图重新学习固定区
+        _lastPreviewTick = 0;
+        _lastPreviewHeight = 0;
 
         // 固定区比例同样要复位：它是本会话学到的东西，
         // 留着会把上一个窗口（比如微信）的布局套到下一个窗口（比如浏览器）上。

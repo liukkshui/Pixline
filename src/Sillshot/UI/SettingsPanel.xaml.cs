@@ -1,5 +1,6 @@
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Threading;
 using Sillshot.Core;
 using Sillshot.Diagnostics;
 using Sillshot.Services;
@@ -45,12 +46,23 @@ public partial class SettingsPanel : UserControl
         CloseActionValue.Exit,
     };
 
-    /// <summary>高度上限滑块的合法区间。上限 70 是实测出来的：再往上相框会压到绳带。</summary>
+    /// <summary>高度上限的合法区间。上限 70 是实测出来的：再往上相框会压到绳带。</summary>
     private const int HeightLimitMin = 20;
     private const int HeightLimitMax = 70;
 
-    private readonly AppSettings _settings;
+    // 6 组离散下拉选项（替代旧滑块）
+    private static readonly double[] DwellOptions = { 0.5, 1.0, 1.5, 2.0, 3.0, 5.0, 8.0, 10.0 };
+    private static readonly int[] HeightLimitOptions = { 20, 30, 40, 50, 60, 70 };
+    private static readonly int[] NoteFontSizeOptions = { 9, 10, 11, 12, 13, 14, 15, 16 };
+    private static readonly int[] MaxShotsOptions = { 5, 10, 15, 20, 25, 30 };
+    private static readonly int[] VisibleCountOptions = { 4, 5, 6, 8, 10, 12, 16, 20 };
+    private static readonly int[] StackExpandOptions = { 2, 3, 4, 5, 6 };
+
+    private AppSettings _settings;
     private readonly Func<AppSettings, bool> _applyHotkeys;
+
+    /// <summary>页内提示条的自动收起计时器；重复提示时重置，避免旧计时器提前收掉新提示。</summary>
+    private DispatcherTimer? _warnTimer;
 
     /// <summary>嗅探时的可用性探测（组合键文本 → 是否没被别的程序占用）；null 表示不探测。</summary>
     private readonly Func<string, bool>? _probeAvailable;
@@ -65,11 +77,11 @@ public partial class SettingsPanel : UserControl
     private readonly GlassToggle _autoShowShot = new();
     private readonly GlassToggle _autoShowCopy = new();
     private readonly GlassToggle _textToLine = new();
+    private readonly GlassToggle _imageToLine = new();
     private readonly GlassToggle _copyAfterCapture = new();
     private readonly GlassToggle _overwriteOnEdit = new();
     private readonly GlassToggle _noteBold = new();
     private readonly GlassToggle _noteItalic = new();
-    private readonly GlassToggle _autoCopyAfterOcr = new();
 
     /// <summary>
     /// 保存请求：宿主收到后自行落盘并执行后续动作（重绑热键、应用队列上限等）。
@@ -100,8 +112,17 @@ public partial class SettingsPanel : UserControl
         _probeAvailable = probeAvailable;
         _suspendHotkeys = suspendHotkeys;
 
+        WarnClose.Click += (_, _) => HideWarn();
+
         // ---- v1.1：把苹果开关装进各自的占位宿主 ----
         MountToggles();
+
+        // ---- v1.2.7 修复：三个下拉补回项目源 ----
+        // v1.2.4 令牌化时把 XAML 里的 ComboBoxItem 静态项删了，却没在代码里补 ItemsSource，
+        // 结果下拉框是个空白灰块：SelectedIndex 设得进、界面上什么都看不见。
+        // 标签顺序必须与 CloseActions / Modes 数组严格一致，索引就是它们的下标。
+        CloseAction.ItemsSource = new[] { "每次询问", "最小化到托盘", "直接退出" };
+        LineColor.ItemsSource = new[] { "跟随桌面亮度", "灰白双色", "始终白色", "始终黑色" };
 
         // ---- 热键 ----
         CaptureKey.Text = settings.HotkeyCapture;
@@ -119,32 +140,35 @@ public partial class SettingsPanel : UserControl
         _autoShowShot.SetInitial(settings.AutoShowOnScreenshot);
         _autoShowCopy.SetInitial(settings.AutoShowOnCopy);
         _textToLine.SetInitial(settings.TextToLine);
+        _imageToLine.SetInitial(settings.ImageToLine);
         _copyAfterCapture.SetInitial(settings.CopyAfterCapture);
         _overwriteOnEdit.SetInitial(settings.OverwriteOnEdit);
-        _autoCopyAfterOcr.SetInitial(settings.AutoCopyAfterOcr);
 
-        DwellSlider.Value = DwellTime.ClampSeconds(settings.LineDwellSeconds);
-        DwellSlider.ValueChanged += (_, _) => UpdateDwellLabel();
-        UpdateDwellLabel();
+        DwellSelect.ItemsSource = DwellOptions.Select(s =>
+            Math.Abs(s - DwellTime.DefaultSeconds) < 0.01 ? $"{s:0.0} 秒（默认）" : $"{s:0.0} 秒").ToArray();
+        DwellSelect.SelectedIndex = NearestIndex(DwellOptions, DwellTime.ClampSeconds(settings.LineDwellSeconds));
 
         // ---- 队列 ----
-        // v1.0：滑块上限收到 30，越界的旧配置会被 Slider 自己夹回范围内。
-        MaxShots.Value = CloseActionValue.ClampCapacity(settings.LineCapacity);
-        VisibleCount.Value = settings.VisibleCount;
+        MaxShotsSelect.ItemsSource = MaxShotsOptions.Select(n =>
+            n == 30 ? $"{n} 张（默认）" : $"{n} 张").ToArray();
+        MaxShotsSelect.SelectedIndex = NearestIndex(MaxShotsOptions, CloseActionValue.ClampCapacity(settings.LineCapacity));
+
+        VisibleCountSelect.ItemsSource = VisibleCountOptions.Select(n =>
+            n == 6 ? $"{n} 张（默认）" : $"{n} 张").ToArray();
+        VisibleCountSelect.SelectedIndex = NearestIndex(VisibleCountOptions, settings.VisibleCount);
+
+        StackExpandSelect.ItemsSource = StackExpandOptions.Select(n =>
+            n == StackExpandLimit.Default ? $"{n} 张（默认）" : $"{n} 张").ToArray();
+        StackExpandSelect.SelectedIndex = NearestIndex(StackExpandOptions, StackExpandLimit.Clamp(settings.StackExpandVisibleMax));
+
         ClearHours.Text = settings.ClearHours.ToString();
         Ttl.Text = settings.TtlMinutes.ToString();
-        MaxShots.ValueChanged += (_, _) =>
-            MaxShotsLabel.Text = $"绳上最多挂：{(int)MaxShots.Value} 张";
-        MaxShotsLabel.Text = $"绳上最多挂：{CloseActionValue.ClampCapacity(settings.LineCapacity)} 张";
-        VisibleCount.ValueChanged += (_, _) =>
-            VisibleCountLabel.Text = $"绳上同时显示：{(int)VisibleCount.Value} 张";
-        VisibleCountLabel.Text = $"绳上同时显示：{settings.VisibleCount} 张";
 
         // ---- 便笺字体/字号/加粗/倾斜 ----
         FillNoteFonts(settings.NoteFontFamily);
-        NoteFontSize.Value = settings.NoteFontSize;
-        NoteFontSize.ValueChanged += (_, _) => UpdateNoteFontSizeLabel();
-        UpdateNoteFontSizeLabel();
+        NoteFontSizeSelect.ItemsSource = NoteFontSizeOptions.Select(n =>
+            n == 11 ? $"{n} pt（默认）" : $"{n} pt").ToArray();
+        NoteFontSizeSelect.SelectedIndex = NearestIndex(NoteFontSizeOptions, PegLayout.NoteFontSize(settings.NoteFontSize));
         _noteBold.SetInitial(settings.NoteBold);
         _noteItalic.SetInitial(settings.NoteItalic);
 
@@ -152,40 +176,37 @@ public partial class SettingsPanel : UserControl
         LineColor.SelectedIndex = IndexOf(settings.LineColorMode);
         UpdateLineColorHint();
         LineColor.SelectionChanged += (_, _) => UpdateLineColorHint();
-        HeightLimit.Value = Math.Clamp(settings.HeightLimitPercent, HeightLimitMin, HeightLimitMax);
-        HeightLimit.ValueChanged += (_, _) => UpdateHeightLimitLabel();
-        UpdateHeightLimitLabel();
 
-        // ---- 离线翻译模型（v1.2.2）----
-        RefreshTranslateModelState();
-
-        // v1.2.2 性能：翻译线程上限滑块（0 语义在 UI 层显示为"自动"，滑块从 1 起步）。
-        var threadLimit = settings.TranslateThreadLimit > 0
-            ? settings.TranslateThreadLimit
-            : TranslationPerformance.RecommendedThreadLimit;
-        TranslateThreads.Maximum = Math.Max(2, Environment.ProcessorCount);
-        TranslateThreads.Value = Math.Clamp(threadLimit, 1, (int)TranslateThreads.Maximum);
-        TranslateThreads.ValueChanged += (_, _) => UpdateTranslateThreadLabel();
-        UpdateTranslateThreadLabel();
+        HeightLimitSelect.ItemsSource = HeightLimitOptions.Select(p =>
+            p == 40 ? $"{p}%（默认）" : $"{p}%（≈{PegLayout.MaxFrameHeight(p):0} DIP）").ToArray();
+        HeightLimitSelect.SelectedIndex = NearestIndex(HeightLimitOptions, Math.Clamp(settings.HeightLimitPercent, HeightLimitMin, HeightLimitMax));
 
         // v1.2.3 自动保存：全部控件布线（构造完成后，初始化赋值不再触发）。
         WireAutoSave();
     }
 
-    /// <summary>线程滑块标签：当前值 + 推荐值提示。</summary>
-    private void UpdateTranslateThreadLabel()
+    private static int NearestIndex(int[] options, int value)
     {
-        var v = (int)TranslateThreads.Value;
-        var rec = TranslationPerformance.RecommendedThreadLimit;
-        TranslateThreadLabel.Text = $"翻译推理线程：{v} 核"
-            + (v > rec ? $"（推荐 ≤ {rec}，太大翻译时可能卡顿）" : "");
+        var best = 0;
+        var bestDiff = int.MaxValue;
+        for (var i = 0; i < options.Length; i++)
+        {
+            var diff = Math.Abs(options[i] - value);
+            if (diff < bestDiff) { bestDiff = diff; best = i; }
+        }
+        return best;
     }
 
-    /// <summary>把线程上限与开关的变更应用到运行时（保存成功后由宿主调 TrySave 链路触发）。</summary>
-    private void ApplyTranslationPerformance()
+    private static int NearestIndex(double[] options, double value)
     {
-        TranslationPerformance.SetThreadLimit((int)TranslateThreads.Value);
-        TranslationService.ReloadEngines();   // 会话级参数，重建后才生效
+        var best = 0;
+        var bestDiff = double.MaxValue;
+        for (var i = 0; i < options.Length; i++)
+        {
+            var diff = Math.Abs(options[i] - value);
+            if (diff < bestDiff) { bestDiff = diff; best = i; }
+        }
+        return best;
     }
 
     // ---------------- 自动保存布线（v1.2.3） ----------------
@@ -201,24 +222,22 @@ public partial class SettingsPanel : UserControl
         _autoShowShot.CheckedChanged += (_, _) => NotifyChanged();
         _autoShowCopy.CheckedChanged += (_, _) => NotifyChanged();
         _textToLine.CheckedChanged += (_, _) => NotifyChanged();
+        _imageToLine.CheckedChanged += (_, _) => NotifyChanged();
         _copyAfterCapture.CheckedChanged += (_, _) => NotifyChanged();
         _overwriteOnEdit.CheckedChanged += (_, _) => NotifyChanged();
         _noteBold.CheckedChanged += (_, _) => NotifyChanged();
         _noteItalic.CheckedChanged += (_, _) => NotifyChanged();
-        _autoCopyAfterOcr.CheckedChanged += (_, _) => NotifyChanged();
 
-        // 下拉框
+        // 下拉框（全部选项类控件统一监听 SelectionChanged）
         CloseAction.SelectionChanged += (_, _) => NotifyChanged();
         LineColor.SelectionChanged += (_, _) => NotifyChanged();
         NoteFont.SelectionChanged += (_, _) => NotifyChanged();
-
-        // 滑块：交互分支才发（构造期赋值走 SetSilently）
-        DwellSlider.ValueChanged += OnSliderChanged;
-        MaxShots.ValueChanged += OnSliderChanged;
-        VisibleCount.ValueChanged += OnSliderChanged;
-        HeightLimit.ValueChanged += OnSliderChanged;
-        NoteFontSize.ValueChanged += OnSliderChanged;
-        TranslateThreads.ValueChanged += OnSliderChanged;
+        DwellSelect.SelectionChanged += (_, _) => NotifyChanged();
+        HeightLimitSelect.SelectionChanged += (_, _) => NotifyChanged();
+        NoteFontSizeSelect.SelectionChanged += (_, _) => NotifyChanged();
+        MaxShotsSelect.SelectionChanged += (_, _) => NotifyChanged();
+        VisibleCountSelect.SelectionChanged += (_, _) => NotifyChanged();
+        StackExpandSelect.SelectionChanged += (_, _) => NotifyChanged();
 
         // 文本框：热键三兄弟 + 数值两兄弟，停顿由宿主防抖处理
         CaptureKey.TextChanged += (_, _) => NotifyChanged();
@@ -226,91 +245,6 @@ public partial class SettingsPanel : UserControl
         ScrollKey.TextChanged += (_, _) => NotifyChanged();
         ClearHours.TextChanged += (_, _) => NotifyChanged();
         Ttl.TextChanged += (_, _) => NotifyChanged();
-    }
-
-    /// <summary>滑块改动统一入口。</summary>
-    private void OnSliderChanged(object sender, System.Windows.RoutedPropertyChangedEventArgs<double> e)
-        => NotifyChanged();
-
-    // ---------------- 离线翻译模型管理（v1.2.2） ----------------
-
-    /// <summary>刷新模型状态行与按钮可用性。</summary>
-    private void RefreshTranslateModelState()
-    {
-        var enzh = TranslationService.IsDirectionReady(true);
-        var zhen = TranslationService.IsDirectionReady(false);
-        TranslateModelStatus.Text = (enzh, zhen) switch
-        {
-            (true, true) => $"已就绪（中英双向，占用 {ModelDownloadService.UsedSpaceMb():F0} MB）",
-            (true, false) => $"仅英→中（占用 {ModelDownloadService.UsedSpaceMb():F0} MB，可继续补齐中→英）",
-            (false, true) => $"仅中→英（占用 {ModelDownloadService.UsedSpaceMb():F0} MB，可继续补齐英→中）",
-            _ => "未下载（翻译按钮在编辑器中为灰）",
-        };
-        BtnDownloadModels.IsEnabled = !(enzh && zhen) && !_downloadingModels;
-        BtnRemoveModels.IsEnabled = (enzh || zhen) && !_downloadingModels;
-    }
-
-    private bool _downloadingModels;
-
-    /// <summary>下载两个方向的离线翻译模型（已就绪的方向自动跳过）。</summary>
-    private async void OnDownloadModels(object sender, RoutedEventArgs e)
-    {
-        if (_downloadingModels) return;
-        _downloadingModels = true;
-        BtnDownloadModels.IsEnabled = false;
-        BtnRemoveModels.IsEnabled = false;
-        ModelProgress.Visibility = Visibility.Visible;
-        ModelProgressText.Visibility = Visibility.Visible;
-
-        try
-        {
-            var directions = new (bool ToChinese, string Name)[]
-            {
-                (true, "英→中"),
-                (false, "中→英"),
-            };
-
-            var ready = directions.Count(d => TranslationService.IsDirectionReady(d.ToChinese));
-            foreach (var (toChinese, name) in directions)
-            {
-                if (TranslationService.IsDirectionReady(toChinese)) continue;
-
-                ModelProgressText.Text = $"正在下载 {name} 模型…";
-                var before = ready / (double)directions.Length;
-                var span = 1.0 / directions.Length;
-                await ModelDownloadService.DownloadDirectionAsync(
-                    toChinese,
-                    p => Dispatcher.Invoke(() =>
-                        ModelProgress.Value = before + p * span));
-                ready++;
-            }
-
-            ModelProgress.Value = 1;
-            ModelProgressText.Text = "下载完成，翻译已离线可用。";
-        }
-        catch (OperationCanceledException)
-        {
-            ModelProgressText.Text = "下载已取消。";
-        }
-        catch (Exception ex)
-        {
-            Log.Error("下载翻译模型失败", ex);
-            ModelProgressText.Text = $"下载失败：{ex.Message}";
-        }
-        finally
-        {
-            _downloadingModels = false;
-            RefreshTranslateModelState();
-        }
-    }
-
-    /// <summary>删除已下载的模型，释放磁盘空间。</summary>
-    private void OnRemoveModels(object sender, RoutedEventArgs e)
-    {
-        ModelDownloadService.RemoveDirection(true);
-        ModelDownloadService.RemoveDirection(false);
-        ModelProgressText.Text = "已删除全部离线翻译模型。";
-        RefreshTranslateModelState();
     }
 
     /// <summary>
@@ -325,11 +259,11 @@ public partial class SettingsPanel : UserControl
         Mount(AutoShowShotHost, _autoShowShot);
         Mount(AutoShowCopyHost, _autoShowCopy);
         Mount(TextToLineHost, _textToLine);
+        Mount(ImageToLineHost, _imageToLine);
         Mount(CopyAfterCaptureHost, _copyAfterCapture);
         Mount(OverwriteOnEditHost, _overwriteOnEdit);
         Mount(NoteBoldHost, _noteBold);
         Mount(NoteItalicHost, _noteItalic);
-        Mount(AutoCopyAfterOcrHost, _autoCopyAfterOcr);
 
         static void Mount(ContentControl host, GlassToggle toggle)
         {
@@ -365,34 +299,6 @@ public partial class SettingsPanel : UserControl
             string.Equals(name, preferred, StringComparison.OrdinalIgnoreCase));
         NoteFont.SelectedItem = match ?? installed.FirstOrDefault();
     }
-
-    private void UpdateNoteFontSizeLabel()
-    {
-        var size = (int)NoteFontSize.Value;
-        NoteFontSizeLabel.Text = $"便笺字号：{size}（9~16，越大字越多但越挤）";
-    }
-
-    /// <summary>滑块标签：同时给出百分比和换算后的 DIP，用户不用自己算。</summary>
-    private void UpdateHeightLimitLabel()
-    {
-        var percent = (int)HeightLimit.Value;
-        // 换算规则只在 PegLayout 定义一份，标签必须用它，否则标签和实际尺寸会漂移。
-        HeightLimitLabel.Text = $"图片最大高度：{percent}%（≈{PegLayout.MaxFrameHeight(percent):0} DIP）";
-    }
-
-    /// <summary>弹出停留时间的标签：秒 + 换算后的毫秒，与引擎实际用的值一致。</summary>
-    private void UpdateDwellLabel()
-    {
-        var seconds = DwellTime.ClampSeconds(DwellSlider.Value);
-        DwellLabel.Text = $"弹出停留时间：{seconds:0.0} 秒（{DwellTime.DwellMs(seconds)} ms）";
-    }
-
-    /// <summary>
-    /// 一键恢复默认：只把滑块拨回默认值，**不自动保存**（保持"改完要点保存"的一致流程，
-    /// 避免绕过保存时的热键/注册表校验与回滚）。
-    /// </summary>
-    private void OnResetDwell(object sender, RoutedEventArgs e) =>
-        DwellSlider.Value = DwellTime.DefaultSeconds;
 
     private void UpdateLineColorHint()
     {
@@ -452,13 +358,19 @@ public partial class SettingsPanel : UserControl
             AutoShowOnScreenshot = _autoShowShot.IsOn,
             AutoShowOnCopy = _autoShowCopy.IsOn,
             TextToLine = _textToLine.IsOn,
+            ImageToLine = _imageToLine.IsOn,
             CopyAfterCapture = _copyAfterCapture.IsOn,
             OverwriteOnEdit = _overwriteOnEdit.IsOn,
 
-            LineCapacity = CloseActionValue.ClampCapacity((int)MaxShots.Value),
+            LineCapacity = CloseActionValue.ClampCapacity(
+                MaxShotsOptions[Math.Clamp(MaxShotsSelect.SelectedIndex, 0, MaxShotsOptions.Length - 1)]),
             // MaxShots 保留为 LineCapacity 的别名，两者写同一个值，避免旧代码读到默认 100
-            MaxShots = CloseActionValue.ClampCapacity((int)MaxShots.Value),
-            VisibleCount = (int)VisibleCount.Value,
+            MaxShots = CloseActionValue.ClampCapacity(
+                MaxShotsOptions[Math.Clamp(MaxShotsSelect.SelectedIndex, 0, MaxShotsOptions.Length - 1)]),
+            VisibleCount = VisibleCountOptions[Math.Clamp(VisibleCountSelect.SelectedIndex, 0, VisibleCountOptions.Length - 1)],
+            // v1.2.5：叠放展开纵向上限（2–6，Clamp 兜底）
+            StackExpandVisibleMax = StackExpandLimit.Clamp(
+                StackExpandOptions[Math.Clamp(StackExpandSelect.SelectedIndex, 0, StackExpandOptions.Length - 1)]),
             ClearHours = int.TryParse(ClearHours.Text.Trim(), out var ch)
                 ? Math.Clamp(ch, 0, 24 * 365) : _settings.ClearHours,
             TtlMinutes = int.TryParse(Ttl.Text.Trim(), out var t)
@@ -466,17 +378,17 @@ public partial class SettingsPanel : UserControl
             WriteTempFiles = _settings.WriteTempFiles,
             Language = _settings.Language,
 
-            HeightLimitPercent = Math.Clamp((int)HeightLimit.Value, HeightLimitMin, HeightLimitMax),
+            HeightLimitPercent = Math.Clamp(
+                HeightLimitOptions[Math.Clamp(HeightLimitSelect.SelectedIndex, 0, HeightLimitOptions.Length - 1)],
+                HeightLimitMin, HeightLimitMax),
             NoteFontFamily = (NoteFont.SelectedItem as string) ?? _settings.NoteFontFamily,
-            NoteFontSize = PegLayout.NoteFontSize((int)NoteFontSize.Value),
+            NoteFontSize = PegLayout.NoteFontSize(
+                NoteFontSizeOptions[Math.Clamp(NoteFontSizeSelect.SelectedIndex, 0, NoteFontSizeOptions.Length - 1)]),
             NoteBold = _noteBold.IsOn,
             NoteItalic = _noteItalic.IsOn,
             LineColorMode = Modes[Math.Clamp(LineColor.SelectedIndex, 0, Modes.Length - 1)],
-            LineDwellSeconds = DwellTime.ClampSeconds(DwellSlider.Value),
-
-            // v1.2.2
-            AutoCopyAfterOcr = _autoCopyAfterOcr.IsOn,
-            TranslateThreadLimit = (int)TranslateThreads.Value,
+            LineDwellSeconds = DwellTime.ClampSeconds(
+                DwellOptions[Math.Clamp(DwellSelect.SelectedIndex, 0, DwellOptions.Length - 1)]),
         };
     }
 
@@ -521,9 +433,7 @@ public partial class SettingsPanel : UserControl
             return false;
         }
 
-        // v1.2.2：翻译线程上限是会话级运行参数，保存成功即生效（重建推理会话）。
-        ApplyTranslationPerformance();
-
+        _settings = next;
         SaveRequested?.Invoke(next);
         return true;
     }
@@ -547,6 +457,54 @@ public partial class SettingsPanel : UserControl
         _launchAtLogin.SetInitial(_settings.LaunchAtLogin);
     }
 
-    private static void Warn(string message) =>
-        MessageBox.Show(message, "窗拍", MessageBoxButton.OK, MessageBoxImage.Warning);
+    /// <summary>
+    /// 保存失败的提示走页内横条，不再用 MessageBox。
+    /// 横条不抢焦点、不阻塞，6 秒后自己收起，也可以点 ✕ 立刻关掉。
+    /// </summary>
+    private void Warn(string message)
+    {
+        WarnText.Text = message;
+        WarnBar.Visibility = Visibility.Visible;
+
+        _warnTimer?.Stop();
+        _warnTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(6) };
+        _warnTimer.Tick += (_, _) =>
+        {
+            _warnTimer?.Stop();
+            WarnBar.Visibility = Visibility.Collapsed;
+        };
+        _warnTimer.Start();
+    }
+
+    private void HideWarn()
+    {
+        _warnTimer?.Stop();
+        _warnTimer = null;
+        WarnBar.Visibility = Visibility.Collapsed;
+    }
+
+    /// <summary>
+    /// 未展开的下拉框不该被滚轮改值：设置页是整页可滚动的长列表，滚轮经过下拉框
+    /// 会把选项滚掉并立刻落盘（实测把「每次询问」滚成了「最小化到托盘」，顺手触发了保存）。
+    /// 这里吞掉这次滚轮，转交给外层滚动容器，保持「滚轮只滚页面」这一条直觉。
+    /// </summary>
+    private void OnComboBoxPreviewWheel(object sender, System.Windows.Input.MouseWheelEventArgs e)
+    {
+        if (sender is ComboBox { IsDropDownOpen: true }) return;
+
+        e.Handled = true;
+
+        DependencyObject? node = sender as DependencyObject;
+        while (node is not null)
+        {
+            if (node is ScrollViewer viewer)
+            {
+                // 一档滚轮（Delta=120）对应 120 DIP，和直接滚页面手感一致。
+                viewer.ScrollToVerticalOffset(viewer.VerticalOffset - e.Delta);
+                return;
+            }
+
+            node = System.Windows.Media.VisualTreeHelper.GetParent(node);
+        }
+    }
 }

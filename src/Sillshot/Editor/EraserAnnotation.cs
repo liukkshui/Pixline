@@ -130,23 +130,28 @@ public abstract class EraserAnnotation : Annotation
     /// <param name="canvasRect">擦除区在画布上的矩形（未裁剪到图边界的原始请求）。</param>
     /// <param name="pxPerDip">原图像素 / 画布 DIP 的缩放比（= 1/scale）。</param>
     internal static void DrawRevealRect(
-        Canvas layer, Rect canvasRect, double pxPerDip, SourceFrame? source)
+        Canvas layer, Rect sourceRect, double ox, double oy, double scale, SourceFrame? source)
     {
         // 退化框（0 宽 / NaN）画出来会是 NaN 矩形，WPF 布局会抛。
-        if (!(canvasRect.Width > 0) || !(canvasRect.Height > 0)) return;
-        if (!(pxPerDip > 0)) return;   // NaN / 0 缩放：整个坐标系不可信，什么都不画
+        if (!(sourceRect.Width > 0) || !(sourceRect.Height > 0)) return;
+        if (!(scale > 0)) return;   // NaN / 0 缩放：整个坐标系不可信，什么都不画
+
+        var canvasRect = new Rect(
+            ox + sourceRect.X * scale,
+            oy + sourceRect.Y * scale,
+            sourceRect.Width * scale,
+            sourceRect.Height * scale);
 
         // ① 铺原图：这块露出它真正的像素。
         //
-        //    裁剪用**原图像素**坐标算，再用裁剪后**实际**落点（PixelCrop.X/Y）反推画布位置：
+        //    裁剪用**原图像素**坐标算，再用裁剪后**实际**落点（PixelCrop.X/Y）加回画布原点 (ox, oy)：
         //    擦除框拖到图外（黑边上）时，请求矩形会被夹，落点会平移。
-        //    若仍按原始 canvasRect 定位，那块原图会被拉伸着铺到错的位置上。
         if (source is not null)
         {
-            var reqX = (int)Math.Floor(canvasRect.X * pxPerDip);
-            var reqY = (int)Math.Floor(canvasRect.Y * pxPerDip);
-            var reqW = (int)Math.Ceiling(canvasRect.Width * pxPerDip);
-            var reqH = (int)Math.Ceiling(canvasRect.Height * pxPerDip);
+            var reqX = (int)Math.Floor(sourceRect.X);
+            var reqY = (int)Math.Floor(sourceRect.Y);
+            var reqW = (int)Math.Ceiling(sourceRect.Width);
+            var reqH = (int)Math.Ceiling(sourceRect.Height);
 
             var crop = MosaicSampler.Crop(source.Pixels, source.Width, source.Height,
                 reqX, reqY, Math.Max(1, reqW), Math.Max(1, reqH));
@@ -163,14 +168,14 @@ public abstract class EraserAnnotation : Annotation
                     var img = new Image
                     {
                         Source = bmp,
-                        // Fill：裁剪块正好是这块的像素，拉伸到 canvasRect 才是像素级 1:1。
+                        // Fill：裁剪块正好是这块的像素，拉伸到对应画布尺寸才是像素级 1:1。
                         Stretch = Stretch.Fill,
                         IsHitTestVisible = false,
                     };
-                    Canvas.SetLeft(img, crop.X / pxPerDip);
-                    Canvas.SetTop(img, crop.Y / pxPerDip);
-                    img.Width = crop.Width / pxPerDip;
-                    img.Height = crop.Height / pxPerDip;
+                    Canvas.SetLeft(img, ox + crop.X * scale);
+                    Canvas.SetTop(img, oy + crop.Y * scale);
+                    img.Width = crop.Width * scale;
+                    img.Height = crop.Height * scale;
                     layer.Children.Add(img);
                 }
                 catch (Exception ex)
@@ -371,12 +376,7 @@ public sealed class RectEraserAnnotation : EraserAnnotation
         // !(s > 0) 而不是 s <= 0——NaN 参与比较恒为 false，只有取反才拦得住。
         if (!(s > 0)) return;
 
-        DrawRevealRect(
-            layer,
-            new Rect(ox + _rect.X * s, oy + _rect.Y * s, _rect.Width * s, _rect.Height * s),
-            // pxPerDip = 原图像素 / 画布 DIP。s 是 "DIP / 像素"，取倒数即得。
-            1.0 / s,
-            Source);
+        DrawRevealRect(layer, _rect, ox, oy, s, Source);
     }
 
     /// <summary>只画淡虚线边（已提交状态下用，见 <see cref="RenderHint"/> 的说明）。</summary>

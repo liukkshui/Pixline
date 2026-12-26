@@ -2,6 +2,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Media.Animation;
 using Sillshot.Core;
 using Sillshot.Diagnostics;
 using Sillshot.Services;
@@ -23,7 +24,7 @@ namespace Sillshot.UI;
 /// </summary>
 public partial class HomeWindow : Window
 {
-    private readonly AppSettings _settings;
+    private AppSettings _settings;
     private readonly SettingsPanel _settingsPanel;
     private readonly HistoryStore _history;
     private readonly EditedStore _editedStore;
@@ -112,6 +113,35 @@ public partial class HomeWindow : Window
         }
     }
 
+    // ---------------- 顶部一体化顶栏窗口控制 ----------------
+
+    private void OnMinimizeClick(object sender, RoutedEventArgs e) =>
+        WindowState = WindowState.Minimized;
+
+    private void OnMaximizeClick(object sender, RoutedEventArgs e) =>
+        WindowState = WindowState == WindowState.Maximized ? WindowState.Normal : WindowState.Maximized;
+
+    private void OnCloseClick(object sender, RoutedEventArgs e) => Close();
+
+    protected override void OnStateChanged(EventArgs e)
+    {
+        base.OnStateChanged(e);
+        if (WindowState == WindowState.Maximized)
+        {
+            OuterFrame.CornerRadius = new CornerRadius(0);
+            OuterFrame.Margin = new Thickness(7);
+            OuterFrame.BorderThickness = new Thickness(0);
+            OuterFrame.Effect = null;
+        }
+        else
+        {
+            OuterFrame.CornerRadius = new CornerRadius(26);
+            OuterFrame.Margin = new Thickness(14);
+            OuterFrame.BorderThickness = new Thickness(1);
+            OuterFrame.Effect = OuterShadow;
+        }
+    }
+
     // ---------------- 导航 ----------------
 
     private void OnNavChanged(object sender, RoutedEventArgs e)
@@ -136,6 +166,44 @@ public partial class HomeWindow : Window
     }
 
     /// <summary>
+    /// 设置页的滚轮只滚页面，不改控件值。
+    /// 下拉框默认会被滚轮改选项并立刻落盘（实测把「每次询问」滚成了「最小化到托盘」还要弹提示），
+    /// 所以在滚动容器这一层先拦下来：源在未展开的下拉框里就把滚轮换算成滚动距离。
+    /// </summary>
+    private void OnSettingsPreviewWheel(object sender, MouseWheelEventArgs e)
+    {
+        if (sender is not ScrollViewer viewer) return;
+        if (FindAncestor<ComboBox>(e.OriginalSource as DependencyObject) is not { IsDropDownOpen: false }) return;
+
+        e.Handled = true;
+        viewer.ScrollToVerticalOffset(viewer.VerticalOffset - e.Delta);
+    }
+
+    /// <summary>设置页上下边缘滚动渐入渐出遮罩：按距顶/距底距离动态过渡不透明度。</summary>
+    private void OnSettingsScrollChanged(object sender, ScrollChangedEventArgs e)
+    {
+        if (sender is not ScrollViewer viewer) return;
+        const double fadeRange = 28.0;
+
+        var topOpacity = Math.Clamp(viewer.VerticalOffset / fadeRange, 0.0, 1.0);
+        var remaining = Math.Max(0.0, viewer.ScrollableHeight - viewer.VerticalOffset);
+        var bottomOpacity = Math.Clamp(remaining / fadeRange, 0.0, 1.0);
+
+        if (SettingsTopFade is not null) SettingsTopFade.Opacity = topOpacity;
+        if (SettingsBottomFade is not null) SettingsBottomFade.Opacity = bottomOpacity;
+    }
+
+    private static T? FindAncestor<T>(DependencyObject? node) where T : DependencyObject
+    {
+        while (node is not null)
+        {
+            if (node is T hit) return hit;
+            node = System.Windows.Media.VisualTreeHelper.GetParent(node);
+        }
+        return null;
+    }
+
+    /// <summary>
     /// 切换显示的页（v1.0）。从导航按钮事件和构造末尾各调一次。
     ///
     /// 单独抽出来的理由：构造时控件还没全部就绪，不能靠 RadioButton 的
@@ -143,6 +211,8 @@ public partial class HomeWindow : Window
     /// </summary>
     private void ShowPage(string page)
     {
+        // 只有真的换页才播淡入：同页刷新（历史/编辑成品）时重播会闪一下。
+        var changed = !string.Equals(_currentPage, page, StringComparison.Ordinal);
         _currentPage = page;
 
         PageHistory.Visibility = page == "history" ? Visibility.Visible : Visibility.Collapsed;
@@ -150,13 +220,60 @@ public partial class HomeWindow : Window
         PageEdited.Visibility = page == "edited" ? Visibility.Visible : Visibility.Collapsed;
         PageSettings.Visibility = page == "settings" ? Visibility.Visible : Visibility.Collapsed;
 
+        // 切页回到顶部：滚动位置是上一页的浏览状态，留着会让新页一进来就停在中段
+        // （设置页尤其明显——进去先看到半截滑块）。
+        HistoryScroll?.ScrollToTop();
+        PageGuide?.ScrollToTop();
+        EditedScroll?.ScrollToTop();
+        SettingsScroll?.ScrollToTop();
+
         // 记住选择：窗口隐藏再显示时（收起到托盘后回来）要回到原来那页
         if (page == "history") HistoryPageSeen = true;
 
         // 切回列表页时刷新：数据可能在别的页面期间变过（比如刚编辑完一张图）
         if (page == "history") RefreshHistory();
         else if (page == "edited") RefreshEdited();
+
+        if (changed) PlayPageFadeIn(PageElement(page));
     }
+
+    /// <summary>页名 → 页面根元素（淡入的目标）。</summary>
+    private UIElement? PageElement(string page) => page switch
+    {
+        "guide" => PageGuide,
+        "edited" => PageEdited,
+        "settings" => PageSettings,
+        _ => PageHistory,
+    };
+
+    /// <summary>
+    /// 切页淡入：只驱动 Opacity，不碰布局与尺寸，所以不会引起抖动或重排。
+    /// 180ms + CubicEase(EaseOut) —— 起步快、收尾缓，是 Apple 页面切换的通用节奏；
+    /// 比 120ms 更容易被看见，又短到不会让人觉得在等动画。
+    ///
+    /// 每次先 BeginAnimation(null) 清掉上一轮的 HoldEnd，再从头播：
+    /// 否则连续切页时第二次会被上一次的动画钉在 1 上，看不出淡入。
+    /// </summary>
+    private static void PlayPageFadeIn(UIElement? target)
+    {
+        if (target is null) return;
+
+        target.BeginAnimation(UIElement.OpacityProperty, null);
+        target.Opacity = 0;
+
+        var fade = new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(180))
+        {
+            EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut },
+        };
+
+        target.BeginAnimation(UIElement.OpacityProperty, fade);
+    }
+
+    /// <summary>
+    /// 自检专用入口：直接对指定页面播一次淡入。
+    /// UiDiag 需要在动画未结束时采样，所以必须能单独触发，不依赖切页导航。
+    /// </summary>
+    public void BeginPageFadeInForDiag(UIElement page) => PlayPageFadeIn(page);
 
     /// <summary>是否已经打开过历史页（构造期标记，用于判断首次显示）。</summary>
     private bool HistoryPageSeen { get; set; }
@@ -278,14 +395,14 @@ public partial class HomeWindow : Window
                 Foreground = new SolidColorBrush(Color.FromRgb(0x3A, 0x3A, 0x44)),
                 Margin = new Thickness(2, 2, 2, 6),
             };
-            // 文字卡片可双击编辑（用户要求：历史记录里的文字双击编辑）
-            tb.MouseLeftButtonDown += (_, ev) =>
-            {
-                if (ev.ClickCount == 2) EditHistoryText(entry);
-            };
+            // 文字卡片可双击编辑：只挂在 card 上并设 Handled=true，避免 TextBlock→card 冒泡连弹两次。
             card.MouseLeftButtonDown += (_, ev) =>
             {
-                if (ev.ClickCount == 2 && entry.Kind == HistoryKind.Text) EditHistoryText(entry);
+                if (ev.ClickCount == 2 && entry.Kind == HistoryKind.Text)
+                {
+                    ev.Handled = true;
+                    EditHistoryText(entry);
+                }
             };
             stack.Children.Add(tb);
         }
@@ -390,58 +507,185 @@ public partial class HomeWindow : Window
     /// 「移除旧的 + 追加新的」：新条目会出现在列表最前面，
     /// 这符合「刚改过的东西应该最容易被找到」的直觉。
     /// </summary>
+    private bool _editingHistoryText;
+
     private void EditHistoryText(HistoryEntry entry)
     {
-        if (entry.Kind != HistoryKind.Text) return;
+        if (_editingHistoryText || entry.Kind != HistoryKind.Text) return;
+        _editingHistoryText = true;
+        try
+        {
+            EditHistoryTextCore(entry);
+        }
+        finally
+        {
+            _editingHistoryText = false;
+        }
+    }
 
+    private void EditHistoryTextCore(HistoryEntry entry)
+    {
         var dialog = new Window
         {
             Title = "编辑文字",
-            Width = 460,
-            Height = 300,
-            WindowStartupLocation = WindowStartupLocation.CenterOwner,
             Owner = this,
-            ResizeMode = ResizeMode.CanResize,
+            WindowStyle = WindowStyle.None,
+            AllowsTransparency = true,
+            Background = Brushes.Transparent,
+            ResizeMode = ResizeMode.NoResize,
+            ShowInTaskbar = false,
+            FontFamily = new FontFamily("Microsoft YaHei UI, Segoe UI"),
+            WindowStartupLocation = WindowStartupLocation.Manual,
+            Left = Left,
+            Top = Top,
+            Width = ActualWidth > 0 ? ActualWidth : Width,
+            Height = ActualHeight > 0 ? ActualHeight : Height,
         };
 
-        var grid = new Grid { Margin = new Thickness(16) };
-        grid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
-        grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        var cardScale = new ScaleTransform(0.96, 0.96);
+        var card = new Border
+        {
+            Width = 480,
+            Height = 340,
+            Background = (Brush)Application.Current.FindResource("GlassPopoverSolidBrush"),
+            BorderBrush = new SolidColorBrush(Color.FromArgb(0x22, 0x00, 0x00, 0x00)),
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(20),
+            Padding = new Thickness(26, 22, 26, 20),
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center,
+            RenderTransform = cardScale,
+            RenderTransformOrigin = new Point(0.5, 0.5),
+            Effect = (System.Windows.Media.Effects.Effect)Application.Current.FindResource("WindowShadow"),
+            Opacity = 0,
+        };
 
+        var root = new Grid();
+        root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+        root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+
+        // 标题
+        root.Children.Add(new TextBlock
+        {
+            Text = "编辑文字",
+            FontSize = 17,
+            FontWeight = FontWeights.SemiBold,
+            Foreground = Tokens.TextPrimary,
+        });
+
+        // 副标题说明
+        var hint = new TextBlock
+        {
+            Text = "修改后保存会同步更新到历史记录顶部（Ctrl+Enter 快速保存）",
+            FontSize = 12.5,
+            Foreground = Tokens.TextSecondary,
+            Margin = new Thickness(0, 6, 0, 14),
+        };
+        Grid.SetRow(hint, 1);
+        root.Children.Add(hint);
+
+        // 圆角浅灰输入容器（取代默认直角蓝框）
         var box = new TextBox
         {
             Text = entry.Text ?? "",
             AcceptsReturn = true,
             TextWrapping = TextWrapping.Wrap,
             VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
-            FontSize = 14,
-            Padding = new Thickness(8),
+            FontSize = 13.5,
+            Foreground = Tokens.TextPrimary,
+            Background = Brushes.Transparent,
+            BorderThickness = new Thickness(0),
+            Padding = new Thickness(2),
+            VerticalContentAlignment = VerticalAlignment.Top,
         };
-        grid.Children.Add(box);
 
-        var buttons = new StackPanel
+        var inputShell = new Border
         {
-            Orientation = Orientation.Horizontal,
-            HorizontalAlignment = HorizontalAlignment.Right,
-            Margin = new Thickness(0, 12, 0, 0),
+            Background = new SolidColorBrush(Color.FromRgb(0xF5, 0xF5, 0xF7)),
+            BorderBrush = new SolidColorBrush(Color.FromRgb(0xE5, 0xE5, 0xEA)),
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(12),
+            Padding = new Thickness(12, 10, 10, 10),
+            Child = box,
         };
+        Grid.SetRow(inputShell, 2);
+        root.Children.Add(inputShell);
 
-        var ok = new Button { Content = "保存", Width = 88, Height = 30, IsDefault = true };
+        // 底部：左侧字数统计 + 右侧保存/取消按钮
+        var footer = new Grid { Margin = new Thickness(0, 16, 0, 0) };
+        footer.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        footer.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+        var countText = new TextBlock
+        {
+            Text = $"共 {box.Text.Length} 字",
+            FontSize = 12,
+            Foreground = Tokens.TextSecondary,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        box.TextChanged += (_, _) => countText.Text = $"共 {box.Text.Length} 字";
+        footer.Children.Add(countText);
+
+        var buttons = new StackPanel { Orientation = Orientation.Horizontal };
+        var ok = new Button
+        {
+            Content = "保存", Width = 88, Height = 32,
+            Style = Tokens.PrimaryButtonStyle,
+        };
         var cancel = new Button
         {
-            Content = "取消", Width = 88, Height = 30,
-            Margin = new Thickness(8, 0, 0, 0), IsCancel = true,
+            Content = "取消", Width = 88, Height = 32,
+            Margin = new Thickness(10, 0, 0, 0), IsCancel = true,
+            Style = Tokens.SecondaryButtonStyle,
         };
         buttons.Children.Add(ok);
         buttons.Children.Add(cancel);
-        Grid.SetRow(buttons, 1);
-        grid.Children.Add(buttons);
+        Grid.SetColumn(buttons, 1);
+        footer.Children.Add(buttons);
 
-        dialog.Content = grid;
-        box.Focus();
-        box.SelectAll();
+        Grid.SetRow(footer, 3);
+        root.Children.Add(footer);
+        card.Child = root;
 
-        ok.Click += (_, _) =>
+        // 暗色遮罩严格贴合主窗口圆角外框（不溢出阴影透明边距）
+        var scrim = new Border
+        {
+            Margin = OuterFrame.Margin,
+            CornerRadius = OuterFrame.CornerRadius,
+            Background = (Brush)Application.Current.FindResource("ScrimBrush"),
+            Child = card,
+        };
+        dialog.Content = scrim;
+
+        // 弹簧入场动效（与关闭窗拍同一套手感）
+        Sillshot.UI.Apple.AppleSpring? enterSpring = null;
+        dialog.Loaded += (_, _) =>
+        {
+            var spring = Sillshot.UI.Apple.Springs.Make(0.78, 0.28);
+            enterSpring = spring;
+            spring.Retarget(1);
+            Sillshot.UI.Apple.SpringLoop.Drive(spring, v =>
+            {
+                var scale = 0.96 + (0.04 * v);
+                cardScale.ScaleX = scale;
+                cardScale.ScaleY = scale;
+                card.Opacity = Math.Clamp(v, 0, 1);
+            });
+            box.Focus();
+            box.CaretIndex = box.Text.Length;
+        };
+        dialog.Closed += (_, _) =>
+        {
+            if (enterSpring is not null)
+            {
+                Sillshot.UI.Apple.SpringLoop.Stop(enterSpring);
+                enterSpring = null;
+            }
+        };
+
+        void SaveAndClose()
         {
             var text = box.Text.Trim();
             if (text.Length > 0)
@@ -450,6 +694,22 @@ public partial class HomeWindow : Window
                 _history.AddText(text);
             }
             dialog.DialogResult = true;
+        }
+
+        ok.Click += (_, _) => SaveAndClose();
+        cancel.Click += (_, _) => dialog.DialogResult = false;
+        dialog.PreviewKeyDown += (_, ev) =>
+        {
+            if (ev.Key == Key.Enter && (Keyboard.Modifiers & ModifierKeys.Control) != 0)
+            {
+                ev.Handled = true;
+                SaveAndClose();
+            }
+            else if (ev.Key == Key.Escape)
+            {
+                ev.Handled = true;
+                dialog.DialogResult = false;
+            }
         };
 
         dialog.ShowDialog();
@@ -459,6 +719,7 @@ public partial class HomeWindow : Window
 
     private void OnSettingsSaved(AppSettings next)
     {
+        _settings = next;
         // 面板只负责校验与外部副作用；落盘与应用交给宿主（App）
         _onSettingsSaved?.Invoke(next);
 
@@ -548,7 +809,8 @@ public partial class HomeWindow : Window
             case CloseChoice.Exit:
                 if (remember) PersistCloseAction(CloseActionValue.Exit);
                 Log.Info("首页关闭：退出程序");
-                // 让 App 走完整退出流程（释放托盘、热键等）
+                // 让 App 走完整退出流程（释放托盘、热键等）；置 _forceQuit 防止 Shutdown 再次触发 OnClosing。
+                _forceQuit = true;
                 Application.Current.Shutdown();
                 e.Cancel = true;
                 return;
@@ -560,6 +822,7 @@ public partial class HomeWindow : Window
         if (action == CloseActionValue.Exit)
         {
             Log.Info("首页关闭：按设置直接退出程序");
+            _forceQuit = true;
             Application.Current.Shutdown();
             e.Cancel = true;
             return;
@@ -580,6 +843,7 @@ public partial class HomeWindow : Window
     private void PersistCloseAction(string action)
     {
         var next = SettingsStore.CloneWith(_settings, s => s.CloseAction = action);
+        _settings = next;
         _onSettingsSaved?.Invoke(next);
         Log.Info($"关闭行为已记住：{CloseActionValue.Describe(action)}");
     }

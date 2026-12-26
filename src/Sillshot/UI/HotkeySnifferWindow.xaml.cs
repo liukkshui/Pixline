@@ -36,6 +36,8 @@ public partial class HotkeySnifferWindow : Window
             Activate();
             RootBox.Focus();
             Keyboard.Focus(RootBox);
+            // v1.2.4：浮层材质化入场（blur 面板淡入），与编辑器工具条同语言
+            Sillshot.UI.Apple.Motion.FadeIn(RootBox, Sillshot.UI.Apple.Motion.Settle);
         };
     }
 

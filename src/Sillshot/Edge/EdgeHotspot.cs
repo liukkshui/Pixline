@@ -97,8 +97,8 @@ public sealed class EdgeHotspot : IDisposable
                     Log.Debug($"hotspot 命中 device={DeviceName}");
                     Triggered?.Invoke();
                 }
-
-                _insideTop = false;   // 本次已处理，离开再进来才能重新计
+                // 保持 _insideTop = true，依靠 DwellTimer._fired 阻止停在顶边时反复触发，
+                // 直到光标离开顶边（else 分支）才复位重新计。
             }
         }
         else
@@ -118,6 +118,7 @@ public sealed class EdgeHotspot : IDisposable
     {
         if (_closed) return;
         _timer.Stop();
+        _insideTop = false;
         _dwell.Leave();
     }
 

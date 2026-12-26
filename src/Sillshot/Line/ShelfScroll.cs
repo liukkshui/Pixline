@@ -46,22 +46,31 @@ public sealed class ShelfScroll
     {
         if (!_dragging) return;
 
-        // 向右拖（x 增大）→ 往更早的内容走（视口减小）。
+        // 向右拖（x 增大）→ 内容向右滑、往更早的内容走（ViewOffset 减小）。
         _dragAccum += p.X - _lastDragPos.X;
         _lastDragPos = p;
 
-        if (_dragAccum > 20 || _dragAccum < -20)
+        var stepPx = Math.Max(80, _owner.SlotSpacing);
+        while (_dragAccum >= stepPx)
         {
-            // 每 40 DIP 翻一个条目；整数除法回落，方向保留。
-            _owner.ScrollBy(-(int)Math.Round(_dragAccum / 40));
-            _dragAccum = 0;
+            _dragAccum -= stepPx;
+            _owner.ScrollBy(-1);
         }
+        while (_dragAccum <= -stepPx)
+        {
+            _dragAccum += stepPx;
+            _owner.ScrollBy(1);
+        }
+
+        _owner.SetDragPreviewOffset(_dragAccum);
     }
 
     public void OnDragEnd()
     {
+        if (!_dragging) return;
         _dragging = false;
         _dragAccum = 0;
+        _owner.EndDragPreview();
     }
 
     /// <summary>
@@ -71,10 +80,16 @@ public sealed class ShelfScroll
     public void OnManipulationDelta(double translateX, ManipulationDeltaEventArgs? e)
     {
         _dragAccum += translateX;
-        if (_dragAccum > 20 || _dragAccum < -20)
+        var stepPx = Math.Max(60, _owner.SlotSpacing * 0.65);
+        while (_dragAccum >= stepPx)
         {
-            _owner.ScrollBy(-(int)Math.Round(_dragAccum / 40));
-            _dragAccum = 0;
+            _dragAccum -= stepPx;
+            _owner.ScrollBy(-1);
+        }
+        while (_dragAccum <= -stepPx)
+        {
+            _dragAccum += stepPx;
+            _owner.ScrollBy(1);
         }
         if (e is not null)
         {

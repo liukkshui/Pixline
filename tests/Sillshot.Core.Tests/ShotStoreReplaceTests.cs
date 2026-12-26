@@ -110,4 +110,47 @@ public class ShotStoreReplaceTests
         Assert.Contains(store.Shots, s => s.Id == extra.Id);
         Assert.DoesNotContain(store.Shots, s => s.Id == small.Id);
     }
+
+    [Fact]
+    public void ReplaceClearsStaleTempPath()
+    {
+        var store = new ShotStore(10, TimeSpan.Zero, long.MaxValue, new FakeClock());
+        var shot = store.Add(Image(8, 8));
+        shot.TempPath = @"C:\temp\old.png";
+
+        Assert.True(store.ReplaceImage(shot.Id, Image(16, 16)));
+        Assert.Null(shot.TempPath);
+    }
+
+    [Fact]
+    public void RemoveAllInvalidatesGroupIndex()
+    {
+        var store = new ShotStore(10, TimeSpan.Zero, long.MaxValue, new FakeClock());
+        var a = store.Add(Image());
+        var b = store.Add(Image());
+        var gid = store.Stack(new[] { a.Id, b.Id })!.Value;
+        Assert.Equal(2, store.GetGroup(gid).Count);
+
+        store.RemoveAll();
+
+        Assert.Equal(0, store.GroupCount);
+        Assert.Empty(store.GetGroup(gid));
+    }
+
+    [Fact]
+    public void RemoveFromTwoCardGroupDissolvesSurvivorAndInvalidatesIndex()
+    {
+        var store = new ShotStore(10, TimeSpan.Zero, long.MaxValue, new FakeClock());
+        var a = store.Add(Image());
+        var b = store.Add(Image());
+        var gid = store.Stack(new[] { a.Id, b.Id })!.Value;
+        Assert.Equal(2, store.GetGroup(gid).Count);
+
+        Assert.True(store.Remove(a.Id));
+
+        Assert.Null(b.GroupId);
+        Assert.Equal(0, b.GroupOrder);
+        Assert.Equal(0, store.GroupCount);
+        Assert.Empty(store.GetGroup(gid));
+    }
 }

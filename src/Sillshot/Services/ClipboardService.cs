@@ -24,8 +24,23 @@ public static class ClipboardService
     /// </summary>
     public static DateTime SuppressTextUntil { get; private set; } = DateTime.MinValue;
 
+    /// <summary>
+    /// 本程序最后一次主动把图片写进剪贴板的抑制截止时刻（v1.2.6）。
+    ///
+    /// v1.2.6 起 <see cref="ClipboardWatcher"/> 会把「外部复制的照片」挂上绳子，
+    /// 所以本程序自己复制出去的图必须先登记，否则它会被当成外部图再挂一遍——
+    /// 用户看到的就是复制一张图、绳子上冒出两张一样的。
+    ///
+    /// 与 <see cref="SuppressTextUntil"/> 分开：文本和图片是两条独立通道，
+    /// 复制文字不该让图片通道静默，反之亦然。
+    /// </summary>
+    public static DateTime SuppressImageUntil { get; private set; } = DateTime.MinValue;
+
     private static void MarkSelfProduced() =>
         SuppressTextUntil = DateTime.Now + SuppressWindow;
+
+    private static void MarkSelfProducedImage() =>
+        SuppressImageUntil = DateTime.Now + SuppressWindow;
 
     public static bool TrySetImage(BitmapSource image)
     {
@@ -46,6 +61,7 @@ public static class ClipboardService
             try
             {
                 Clipboard.SetImage(image);
+                MarkSelfProducedImage();
                 return true;
             }
             catch (ExternalException ex)

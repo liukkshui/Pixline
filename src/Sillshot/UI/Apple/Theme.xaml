@@ -1,0 +1,797 @@
+<ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+
+    <!--
+        ════════════════════════════════════════════════════════════════
+        Sillshot 设计令牌 · v1.2.4（Apple HIG 校准）
+
+        本字典是全应用视觉语言的唯一出处。分五段：
+          1. 颜色令牌（中性阶 + 语义色 + 功能色）
+          2. 版式令牌（字号/字重/行高，大字负字距）
+          3. 形状令牌（圆角 / 阴影材质）
+          4. 动效令牌（时长 / 缓动；WPF 没有 spring，用三次贝塞尔近似）
+          5. 组件样式（AppleButton / AppleSecondaryButton / AppleGhostButton
+             / AppleIconButton / AppleNavButton / AppleCard / AppleTogglePill
+             / AppleTextField / AppleComboBox / AppleGroupTitle / AppleHint
+             / AppleSwatch）
+
+        字号/间距/圆角只用 px 令牌值；颜色一律 {StaticResource} 引用，
+        界面内不再出现裸色值。
+        ════════════════════════════════════════════════════════════════
+    -->
+
+    <!-- ═══ 1. 颜色令牌（iOS 系统中性阶 + 系统蓝） ═══ -->
+
+    <!-- 系统蓝：iOS 17 dark/light 通用主色 -->
+    <SolidColorBrush x:Key="AccentBrush" Color="#0A84FF"/>
+
+    <!-- 中性文本阶：primary / secondary / tertiary / quaternary -->
+    <SolidColorBrush x:Key="TextPrimaryBrush" Color="#1D1D1F"/>
+    <SolidColorBrush x:Key="TextSecondaryBrush" Color="#6E6E73"/>
+    <SolidColorBrush x:Key="TextTertiaryBrush" Color="#AEAEB2"/>
+    <SolidColorBrush x:Key="TextQuaternaryBrush" Color="#C7C7CC"/>
+
+    <!-- 表面阶：page / sidebar / card / inset（卡片内的次级面） -->
+    <SolidColorBrush x:Key="SurfacePageBrush" Color="#F5F5F7"/>
+    <SolidColorBrush x:Key="SurfaceSidebarBrush" Color="#F2F2F7"/>
+    <SolidColorBrush x:Key="SurfaceCardBrush" Color="#FFFFFF"/>
+    <SolidColorBrush x:Key="SurfaceInsetBrush" Color="#F2F2F7"/>
+    <SolidColorBrush x:Key="SurfaceHoverBrush" Color="#E5E5EA"/>
+
+    <!-- 分隔线：apple Gray5/Gray4 两档 -->
+    <SolidColorBrush x:Key="SeparatorBrush" Color="#E5E5EA"/>
+    <SolidColorBrush x:Key="SeparatorStrongBrush" Color="#D1D1D6"/>
+
+    <!-- 危险红（iOS systemRed）：破坏性操作用 -->
+    <SolidColorBrush x:Key="DangerBrush" Color="#FF3B30"/>
+
+    <!-- ═══ 2. 版式令牌 ═══
+         尺寸令牌只能用在 FontSize；字重靠 FontWeight 设置器。
+         大字号走负字距（Apple 排版规则），见 AppleTitle 等样式。 -->
+    <sys:Double x:Key="FontSizeTitle" xmlns:sys="clr-namespace:System;assembly=mscorlib">20</sys:Double>
+    <sys:Double x:Key="FontSizeBody" xmlns:sys="clr-namespace:System;assembly=mscorlib">13</sys:Double>
+    <sys:Double x:Key="FontSizeFootnote" xmlns:sys="clr-namespace:System;assembly=mscorlib">11</sys:Double>
+
+    <!-- ═══ 3. 形状与材质令牌 ═══ -->
+
+    <!-- 卡片阴影：克制单层，y+2 / blur 10 / 6% 黑。
+         WPF 的 DropShadowEffect 用 Direction 270 = 向下。 -->
+    <DropShadowEffect x:Key="CardShadow"
+                      BlurRadius="10" ShadowDepth="2" Direction="270"
+                      Opacity="0.06" Color="#000000"/>
+
+    <!-- 浮层阴影：工具条/弹窗等悬浮件 -->
+    <DropShadowEffect x:Key="FloatingShadow"
+                      BlurRadius="24" ShadowDepth="6" Direction="270"
+                      Opacity="0.24" Color="#000000"/>
+
+    <!-- ═══ 4. 动效令牌（三次贝塞尔近似 spring 观感） ═══
+         Fast = 即时反馈（按下/悬停）；Settle = 进入/切换（对应 spring response 0.3s
+         临界阻尼）；Dismiss = 退出（同路径退出，比进入略快 —— §7 空间一致性）。 -->
+    <Duration x:Key="AnimFast">0:0:0.10</Duration>
+    <Duration x:Key="AnimSettle">0:0:0.30</Duration>
+    <Duration x:Key="AnimDismiss">0:0:0.20</Duration>
+
+    <!-- 进入：急出缓停（近似 damping 1.0 spring 的前半程）；退出：匀出慢收 -->
+    <KeySpline x:Key="EaseSettle" ControlPoint1="0.2,0.8" ControlPoint2="0.2,1"/>
+    <KeySpline x:Key="EaseDismiss" ControlPoint1="0.4,0" ControlPoint2="1,1"/>
+
+    <!-- ═══ 5. 组件样式 ═══ -->
+
+    <!-- 主按钮：系统蓝实底，白字。悬停 8% 提亮，按下即时回缩 0.97（响应在 down，§1）。 -->
+    <Style x:Key="AppleButton" TargetType="Button">
+        <Setter Property="Background" Value="{StaticResource AccentBrush}"/>
+        <Setter Property="Foreground" Value="White"/>
+        <Setter Property="FontSize" Value="{StaticResource FontSizeBody}"/>
+        <Setter Property="Padding" Value="14,0"/>
+        <Setter Property="Height" Value="30"/>
+        <Setter Property="Cursor" Value="Hand"/>
+        <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="Button">
+                    <Grid>
+                        <Border x:Name="Bg" Background="{TemplateBinding Background}" CornerRadius="7"/>
+                        <ContentPresenter Margin="{TemplateBinding Padding}"
+                                          HorizontalAlignment="Center" VerticalAlignment="Center"
+                                          RecognizesAccessKey="True"/>
+                    </Grid>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsMouseOver" Value="True">
+                            <Setter TargetName="Bg" Property="Opacity" Value="0.92"/>
+                        </Trigger>
+                        <Trigger Property="IsPressed" Value="True">
+                            <Setter TargetName="Bg" Property="Opacity" Value="0.85"/>
+                            <Setter Property="RenderTransform">
+                                <Setter.Value>
+                                    <ScaleTransform ScaleX="0.97" ScaleY="0.97"/>
+                                </Setter.Value>
+                            </Setter>
+                            <Setter Property="RenderTransformOrigin" Value="0.5,0.5"/>
+                        </Trigger>
+                        <Trigger Property="IsEnabled" Value="False">
+                            <Setter TargetName="Bg" Property="Opacity" Value="0.4"/>
+                        </Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
+    <!-- 次级按钮：浅灰面 + 主文本，用于「嗅探 / 恢复默认」 -->
+    <Style x:Key="AppleSecondaryButton" TargetType="Button" BasedOn="{StaticResource AppleButton}">
+        <Setter Property="Background" Value="{StaticResource SurfaceInsetBrush}"/>
+        <Setter Property="Foreground" Value="{StaticResource TextPrimaryBrush}"/>
+        <Setter Property="Padding" Value="12,0"/>
+    </Style>
+
+    <!-- 分组卡片：设置页与使用指南用的柔和圆角分组底托 -->
+    <Style x:Key="AppleSectionCard" TargetType="Border">
+        <Setter Property="Background" Value="#F7F7FA"/>
+        <Setter Property="BorderBrush" Value="#ECECF0"/>
+        <Setter Property="BorderThickness" Value="1"/>
+        <Setter Property="CornerRadius" Value="12"/>
+        <Setter Property="Padding" Value="18,14"/>
+        <Setter Property="Margin" Value="0,0,0,14"/>
+    </Style>
+
+    <!-- 幽灵按钮：透明底，悬停显面 —— 卡片内「移除」等低重量操作 -->
+    <Style x:Key="AppleGhostButton" TargetType="Button" BasedOn="{StaticResource AppleButton}">
+        <Setter Property="Background" Value="Transparent"/>
+        <Setter Property="Foreground" Value="{StaticResource TextTertiaryBrush}"/>
+        <Setter Property="FontSize" Value="{StaticResource FontSizeFootnote}"/>
+        <Setter Property="Padding" Value="8,0"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="Button">
+                    <Grid>
+                        <Border x:Name="Bg" Background="{TemplateBinding Background}" CornerRadius="6"/>
+                        <ContentPresenter Margin="{TemplateBinding Padding}"
+                                          HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                    </Grid>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsMouseOver" Value="True">
+                            <Setter TargetName="Bg" Property="Background" Value="{StaticResource SurfaceHoverBrush}"/>
+                            <Setter Property="Foreground" Value="{StaticResource DangerBrush}"/>
+                        </Trigger>
+                        <Trigger Property="IsPressed" Value="True">
+                            <Setter TargetName="Bg" Property="Background" Value="{StaticResource SeparatorBrush}"/>
+                            <Setter Property="Foreground" Value="{StaticResource DangerBrush}"/>
+                            <Setter Property="RenderTransform">
+                                <Setter.Value>
+                                    <ScaleTransform ScaleX="0.97" ScaleY="0.97"/>
+                                </Setter.Value>
+                            </Setter>
+                            <Setter Property="RenderTransformOrigin" Value="0.5,0.5"/>
+                        </Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
+    <!-- 图标按钮：编辑器工具条（暗色浮层上用）。选中态用 Opacity 区分，
+         动效走 AnimFast；未选中 0.72，悬停 1.0。选中底色由模板触发器给。 -->
+    <Style x:Key="AppleIconButton" TargetType="Button">
+        <Setter Property="Width" Value="32"/>
+        <Setter Property="Height" Value="30"/>
+        <Setter Property="Foreground" Value="#E8E8F0"/>
+        <Setter Property="Background" Value="Transparent"/>
+        <Setter Property="Cursor" Value="Hand"/>
+        <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="Button">
+                    <Border x:Name="Chrome" Background="{TemplateBinding Background}" CornerRadius="6">
+                        <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                    </Border>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsMouseOver" Value="True">
+                            <Setter TargetName="Chrome" Property="Background" Value="#2EFFFFFF"/>
+                        </Trigger>
+                        <Trigger Property="IsPressed" Value="True">
+                            <Setter TargetName="Chrome" Property="Background" Value="#3CFFFFFF"/>
+                            <Setter Property="RenderTransform">
+                                <Setter.Value>
+                                    <ScaleTransform ScaleX="0.94" ScaleY="0.94"/>
+                                </Setter.Value>
+                            </Setter>
+                            <Setter Property="RenderTransformOrigin" Value="0.5,0.5"/>
+                        </Trigger>
+                        <Trigger Property="IsEnabled" Value="False">
+                            <Setter Property="Opacity" Value="0.35"/>
+                        </Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
+    <!-- 侧边导航：整行可点，选中 = 左侧胶囊指示条 + 浅蓝面（iOS 侧栏语义）。 -->
+    <Style x:Key="AppleNavButton" TargetType="RadioButton">
+        <Setter Property="Height" Value="40"/>
+        <Setter Property="Margin" Value="10,2"/>
+        <Setter Property="Foreground" Value="{StaticResource TextPrimaryBrush}"/>
+        <Setter Property="FontSize" Value="{StaticResource FontSizeBody}"/>
+        <Setter Property="HorizontalContentAlignment" Value="Left"/>
+        <Setter Property="Cursor" Value="Hand"/>
+        <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="RadioButton">
+                    <Grid>
+                        <Border x:Name="Bg" Background="Transparent" CornerRadius="8"/>
+                        <!-- 指示条默认 X=-4（藏进边内），选中时滑入 —— 位置也走动画 -->
+                        <Border x:Name="Bar" Width="3.5" HorizontalAlignment="Left" CornerRadius="2"
+                                Background="Transparent" Margin="-4,10,0,10"
+                                RenderTransformOrigin="0,0.5">
+                            <Border.RenderTransform>
+                                <TranslateTransform x:Name="BarSlide" X="0"/>
+                            </Border.RenderTransform>
+                        </Border>
+                        <ContentPresenter Margin="18,0,12,0" VerticalAlignment="Center"/>
+                    </Grid>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsMouseOver" Value="True">
+                            <Setter TargetName="Bg" Property="Background" Value="{StaticResource SurfaceHoverBrush}"/>
+                        </Trigger>
+                        <Trigger Property="IsChecked" Value="True">
+                            <Setter TargetName="Bg" Property="Background" Value="#E1E9FF"/>
+                            <Setter TargetName="Bar" Property="Background" Value="{StaticResource AccentBrush}"/>
+                            <Setter Property="Foreground" Value="#0A5AC8"/>
+                            <Setter Property="FontWeight" Value="SemiBold"/>
+                            <!-- 指示条滑入/滑出：Storyboard 才能指向命名的 Transform -->
+                            <Trigger.EnterActions>
+                                <BeginStoryboard>
+                                    <Storyboard>
+                                        <DoubleAnimation Storyboard.TargetName="BarSlide"
+                                                         Storyboard.TargetProperty="X"
+                                                         To="4" Duration="0:0:0.2"/>
+                                    </Storyboard>
+                                </BeginStoryboard>
+                            </Trigger.EnterActions>
+                            <Trigger.ExitActions>
+                                <BeginStoryboard>
+                                    <Storyboard>
+                                        <DoubleAnimation Storyboard.TargetName="BarSlide"
+                                                         Storyboard.TargetProperty="X"
+                                                         To="0" Duration="0:0:0.2"/>
+                                    </Storyboard>
+                                </BeginStoryboard>
+                            </Trigger.ExitActions>
+                        </Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
+    <!-- 卡片：白面 + 细边 + 克制阴影，悬停 1.5% 下沉 -->
+    <Style x:Key="AppleCard" TargetType="Border">
+        <Setter Property="Background" Value="{StaticResource SurfaceCardBrush}"/>
+        <Setter Property="CornerRadius" Value="12"/>
+        <Setter Property="BorderBrush" Value="{StaticResource SeparatorBrush}"/>
+        <Setter Property="BorderThickness" Value="1"/>
+        <Setter Property="Padding" Value="8"/>
+        <Setter Property="Effect" Value="{StaticResource CardShadow}"/>
+    </Style>
+
+    <!-- 分段筛选（iOS Segmented）：容器胶囊 + 三段互斥。
+         悬停只亮文字面，选中段用白浮块；由 Triggers 直接画在段内。 -->
+    <Style x:Key="AppleTogglePill" TargetType="RadioButton">
+        <Setter Property="Foreground" Value="{StaticResource TextPrimaryBrush}"/>
+        <Setter Property="FontSize" Value="{StaticResource FontSizeBody}"/>
+        <Setter Property="Cursor" Value="Hand"/>
+        <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="RadioButton">
+                    <Border x:Name="B" Background="Transparent" CornerRadius="7"
+                            BorderBrush="Transparent" BorderThickness="1">
+                        <ContentPresenter Margin="16,5" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                    </Border>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsMouseOver" Value="True">
+                            <Setter TargetName="B" Property="Background" Value="{StaticResource SurfaceHoverBrush}"/>
+                        </Trigger>
+                        <Trigger Property="IsChecked" Value="True">
+                            <Setter TargetName="B" Property="Background" Value="White"/>
+                            <Setter TargetName="B" Property="BorderBrush" Value="{StaticResource SeparatorStrongBrush}"/>
+                            <Setter TargetName="B" Property="Effect" Value="{StaticResource CardShadow}"/>
+                        </Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
+    <!-- 输入框：白面细边，聚焦系统蓝 2px。 -->
+    <Style x:Key="AppleTextField" TargetType="TextBox">
+        <Setter Property="Background" Value="{StaticResource SurfaceCardBrush}"/>
+        <Setter Property="Foreground" Value="{StaticResource TextPrimaryBrush}"/>
+        <Setter Property="BorderBrush" Value="{StaticResource SeparatorStrongBrush}"/>
+        <Setter Property="BorderThickness" Value="1"/>
+        <Setter Property="Padding" Value="8,5"/>
+        <Setter Property="FontSize" Value="{StaticResource FontSizeBody}"/>
+        <Setter Property="SelectionBrush" Value="{StaticResource AccentBrush}"/>
+        <Setter Property="CaretBrush" Value="{StaticResource TextPrimaryBrush}"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="TextBox">
+                    <Border x:Name="Bd" Background="{TemplateBinding Background}"
+                            BorderBrush="{TemplateBinding BorderBrush}"
+                            BorderThickness="{TemplateBinding BorderThickness}"
+                            CornerRadius="7">
+                        <ScrollViewer x:Name="PART_ContentHost" Margin="{TemplateBinding Padding}"
+                                      VerticalAlignment="Center"/>
+                    </Border>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsKeyboardFocused" Value="True">
+                            <Setter TargetName="Bd" Property="BorderBrush" Value="{StaticResource AccentBrush}"/>
+                            <Setter TargetName="Bd" Property="BorderThickness" Value="2"/>
+                        </Trigger>
+                        <Trigger Property="IsEnabled" Value="False">
+                            <Setter TargetName="Bd" Property="Opacity" Value="0.5"/>
+                        </Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
+    <!-- 下拉：胶囊灰面，悬停提亮 -->
+    <Style x:Key="AppleComboBox" TargetType="ComboBox">
+        <Setter Property="Background" Value="{StaticResource SurfaceInsetBrush}"/>
+        <Setter Property="Foreground" Value="{StaticResource TextPrimaryBrush}"/>
+        <Setter Property="FontSize" Value="{StaticResource FontSizeBody}"/>
+        <Setter Property="Padding" Value="10,5"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="ComboBox">
+                    <Grid>
+                        <ToggleButton x:Name="Toggle" Focusable="False" ClickMode="Press"
+                                      IsChecked="{Binding IsDropDownOpen, Mode=TwoWay, RelativeSource={RelativeSource TemplatedParent}}">
+                            <ToggleButton.Template>
+                                <ControlTemplate TargetType="ToggleButton">
+                                    <Border x:Name="Bd" Background="{StaticResource SurfaceInsetBrush}"
+                                            CornerRadius="7"/>
+                                    <ControlTemplate.Triggers>
+                                        <Trigger Property="IsMouseOver" Value="True">
+                                            <Setter TargetName="Bd" Property="Background" Value="{StaticResource SurfaceHoverBrush}"/>
+                                        </Trigger>
+                                        <Trigger Property="IsChecked" Value="True">
+                                            <Setter TargetName="Bd" Property="Background" Value="{StaticResource SeparatorBrush}"/>
+                                        </Trigger>
+                                    </ControlTemplate.Triggers>
+                                </ControlTemplate>
+                            </ToggleButton.Template>
+                        </ToggleButton>
+                        <ContentPresenter Margin="10,5,24,5" IsHitTestVisible="False"
+                                          VerticalAlignment="Center"
+                                          TextElement.Foreground="{StaticResource TextPrimaryBrush}"
+                                          TextElement.FontSize="{StaticResource FontSizeBody}"
+                                          Content="{TemplateBinding SelectionBoxItem}"/>
+                        <!-- 下拉箭头：干净折角，替代默认带框三角 -->
+                        <Path HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,10,0"
+                              Data="M 0,0 L 4,4 L 8,0" Stroke="{StaticResource TextSecondaryBrush}"
+                              StrokeThickness="1.5" StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+                              StrokeLineJoin="Round" IsHitTestVisible="False"/>
+                        <Popup x:Name="PART_Popup" IsOpen="{TemplateBinding IsDropDownOpen}"
+                               Placement="Bottom" AllowsTransparency="True" Focusable="False"
+                               PopupAnimation="None">
+                            <Border Background="{StaticResource SurfaceCardBrush}" CornerRadius="10"
+                                    BorderBrush="{StaticResource SeparatorBrush}" BorderThickness="1"
+                                    Margin="8" Padding="4" MinWidth="{TemplateBinding ActualWidth}"
+                                    MaxHeight="{TemplateBinding MaxDropDownHeight}">
+                                <Border.Effect>
+                                    <StaticResource ResourceKey="FloatingShadow"/>
+                                </Border.Effect>
+                                <ScrollViewer VerticalScrollBarVisibility="Auto" Margin="0,2">
+                                    <ItemsPresenter/>
+                                </ScrollViewer>
+                            </Border>
+                        </Popup>
+                    </Grid>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsEnabled" Value="False">
+                            <Setter Property="Opacity" Value="0.5"/>
+                        </Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
+    <!-- ComboBox / 菜单下拉项 -->
+    <Style x:Key="AppleComboBoxItem" TargetType="ComboBoxItem">
+        <Setter Property="Foreground" Value="{StaticResource TextPrimaryBrush}"/>
+        <Setter Property="FontSize" Value="{StaticResource FontSizeBody}"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="ComboBoxItem">
+                    <Border x:Name="Bd" Background="Transparent" CornerRadius="6" Padding="10,6" Margin="0">
+                        <ContentPresenter/>
+                    </Border>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsHighlighted" Value="True">
+                            <Setter TargetName="Bd" Property="Background" Value="{StaticResource AccentBrush}"/>
+                            <Setter Property="Foreground" Value="White"/>
+                        </Trigger>
+                        <Trigger Property="IsSelected" Value="True">
+                            <Setter Property="Foreground" Value="{StaticResource AccentBrush}"/>
+                            <Setter Property="FontWeight" Value="SemiBold"/>
+                        </Trigger>
+                        <!-- v1.2.6：蓝框（IsHighlighted）落在已选中项上时，上面两条会撞车——
+                             蓝底 + 蓝字 = 字看不见（实测就是这样）。MultiTrigger 排在最后才能赢：
+                             蓝框在选中项上 → 白字；蓝框不在选中项上 → 蓝字（IsSelected 那条）。 -->
+                        <MultiTrigger>
+                            <MultiTrigger.Conditions>
+                                <Condition Property="IsSelected" Value="True"/>
+                                <Condition Property="IsHighlighted" Value="True"/>
+                            </MultiTrigger.Conditions>
+                            <Setter Property="Foreground" Value="White"/>
+                        </MultiTrigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
+    <!-- 组标题：大写间距感用中文直接加字距模拟（letter-spacing 的 WPF 近似） -->
+    <Style x:Key="AppleGroupTitle" TargetType="TextBlock">
+        <Setter Property="FontWeight" Value="SemiBold"/>
+        <Setter Property="FontSize" Value="14"/>
+        <Setter Property="Foreground" Value="{StaticResource TextPrimaryBrush}"/>
+        <Setter Property="Margin" Value="0,0,0,10"/>
+    </Style>
+
+    <!-- 行标题（组内左列小标题） -->
+    <Style x:Key="AppleRowTitle" TargetType="TextBlock">
+        <Setter Property="FontSize" Value="{StaticResource FontSizeBody}"/>
+        <Setter Property="Foreground" Value="{StaticResource TextPrimaryBrush}"/>
+    </Style>
+
+    <!-- 说明文字 -->
+    <Style x:Key="AppleHint" TargetType="TextBlock">
+        <Setter Property="Foreground" Value="{StaticResource TextSecondaryBrush}"/>
+        <Setter Property="FontSize" Value="{StaticResource FontSizeFootnote}"/>
+        <Setter Property="TextWrapping" Value="Wrap"/>
+        <Setter Property="LineHeight" Value="17"/>
+    </Style>
+
+    <!-- 色板圆点（编辑器颜色行） -->
+    <Style x:Key="AppleSwatch" TargetType="Border">
+        <Setter Property="Width" Value="20"/>
+        <Setter Property="Height" Value="20"/>
+        <Setter Property="CornerRadius" Value="10"/>
+        <Setter Property="BorderBrush" Value="#59FFFFFF"/>
+        <Setter Property="BorderThickness" Value="1"/>
+        <Setter Property="Cursor" Value="Hand"/>
+    </Style>
+
+    <!-- ════════════════════════════════════════════════════════════════
+         v1.2.7 · 液态玻璃材质 / 滑块 / 滚动条 / 勾选框 / 标题栏按钮
+
+         圆角只用 6 个值（本文件内允许写数值，界面其它文件必须引用样式）：
+           6 小控件 · 9 输入框与选项行 · 12 卡片内子面 · 16 卡片
+           20 提示页浮层 · 22 主窗口外框（DWM 圆角目标值）
+         ════════════════════════════════════════════════════════════════ -->
+
+    <!-- ═══ 液态玻璃三档：重量编码层级，浅层绝不压浅层 ═══
+         Mica 取的是壁纸色调，壁纸偏深时半透明浅色层会糊成一块脏灰（实测 80% 仍然脏）。
+         所以透明度的余量只用来留一点色温，不承担"看得见桌面"的职责：
+         结构层 96%、内容层 99.6%，深色壁纸下也是干净的浅色界面。 -->
+    <!-- 结构层（侧边栏/标题栏）：透一点桌面色温，明度自己说了算 -->
+    <SolidColorBrush x:Key="GlassChromeBrush" Color="#F5F2F2F7"/>
+    <!-- 内容层（主内容区）：接近纯白，文本与卡片必须有稳定底 -->
+    <SolidColorBrush x:Key="GlassContentBrush" Color="#FEFFFFFF"/>
+    <!-- 浮层（提示页/菜单）：最轻最亮 -->
+    <SolidColorBrush x:Key="GlassPopoverBrush" Color="#FFFFFFFF"/>
+    <!-- 玻璃边缘：顶部亮边 = 光打在材质上，替代硬分割线 -->
+    <SolidColorBrush x:Key="GlassRimBrush" Color="#66FFFFFF"/>
+    <!-- 结构分隔线：玻璃上白线基本看不见，层级靠它落地 -->
+    <SolidColorBrush x:Key="HairlineBrush" Color="#1A000000"/>
+
+    <!-- 材质不可用时的实底近似：保持层级与圆角，只丢掉模糊 -->
+    <SolidColorBrush x:Key="GlassChromeSolidBrush" Color="#F2F2F7"/>
+    <SolidColorBrush x:Key="GlassContentSolidBrush" Color="#F5F5F7"/>
+    <SolidColorBrush x:Key="GlassPopoverSolidBrush" Color="#FFFFFF"/>
+
+    <!-- 遮罩：弹窗压暗背景，让焦点落到卡片上 -->
+    <SolidColorBrush x:Key="ScrimBrush" Color="#59000000"/>
+
+    <!-- 大面阴影：窗口/提示页（面积越大越厚） -->
+    <DropShadowEffect x:Key="WindowShadow"
+                      BlurRadius="40" ShadowDepth="10" Direction="270"
+                      Opacity="0.28" Color="#000000"/>
+
+    <!-- 滑块拇指：微量，别让 20px 的圆点显得悬空 -->
+    <DropShadowEffect x:Key="ThumbShadow"
+                      BlurRadius="6" ShadowDepth="1" Direction="270"
+                      Opacity="0.18" Color="#000000"/>
+
+    <!-- ═══ 滑块（Apple 形态：4px 轨道 + 20px 白圆拇指 + 按下放大） ═══ -->
+    <SolidColorBrush x:Key="SliderTrackBrush" Color="#E5E5EA"/>
+    <SolidColorBrush x:Key="SliderFillBrush" Color="#34C759"/>
+
+    <!-- 已填充段：只画 4px 胶囊（绿，与开关同色），但控件本体撑满 28px 保证点击命中 -->
+    <Style x:Key="SliderFillRepeat" TargetType="RepeatButton">
+        <Setter Property="Focusable" Value="False"/>
+        <Setter Property="IsTabStop" Value="False"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="RepeatButton">
+                    <Border Background="{StaticResource SliderFillBrush}"
+                            Height="6" CornerRadius="3" VerticalAlignment="Center"/>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
+    <!-- 未填充段：透明但撑满，点轨道可以跳数值 -->
+    <Style x:Key="SliderTrackRepeat" TargetType="RepeatButton">
+        <Setter Property="Focusable" Value="False"/>
+        <Setter Property="IsTabStop" Value="False"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="RepeatButton">
+                    <Border Background="Transparent" Height="28" VerticalAlignment="Center"/>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
+    <Style x:Key="AppleSliderThumb" TargetType="Thumb">
+        <Setter Property="Cursor" Value="Hand"/>
+        <Setter Property="Focusable" Value="False"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="Thumb">
+                    <Grid Width="34" Height="28" Background="Transparent">
+                        <!-- v1.2.6：横向胶囊。宽 26 高 14、圆角取半高（7），
+                             与开关 GlassToggle 的胶囊语言统一；按住时轻微放大。 -->
+                        <Border x:Name="Dot" Width="26" Height="14" CornerRadius="7"
+                                Background="White" BorderBrush="#33000000" BorderThickness="0.5"
+                                Effect="{StaticResource ThumbShadow}"
+                                RenderTransformOrigin="0.5,0.5">
+                            <Border.RenderTransform>
+                                <ScaleTransform x:Name="DotScale" ScaleX="1" ScaleY="1"/>
+                            </Border.RenderTransform>
+                        </Border>
+                    </Grid>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsMouseOver" Value="True">
+                            <Setter TargetName="Dot" Property="BorderBrush" Value="#4D000000"/>
+                        </Trigger>
+                        <Trigger Property="IsDragging" Value="True">
+                            <Setter TargetName="Dot" Property="BorderBrush" Value="#66000000"/>
+                            <Trigger.EnterActions>
+                                <BeginStoryboard>
+                                    <Storyboard>
+                                        <DoubleAnimation Storyboard.TargetName="DotScale"
+                                                         Storyboard.TargetProperty="ScaleX"
+                                                         To="1.08" Duration="0:0:0.10"/>
+                                        <DoubleAnimation Storyboard.TargetName="DotScale"
+                                                         Storyboard.TargetProperty="ScaleY"
+                                                         To="1.08" Duration="0:0:0.10"/>
+                                    </Storyboard>
+                                </BeginStoryboard>
+                            </Trigger.EnterActions>
+                            <Trigger.ExitActions>
+                                <BeginStoryboard>
+                                    <Storyboard>
+                                        <DoubleAnimation Storyboard.TargetName="DotScale"
+                                                         Storyboard.TargetProperty="ScaleX"
+                                                         To="1" Duration="0:0:0.10"/>
+                                        <DoubleAnimation Storyboard.TargetName="DotScale"
+                                                         Storyboard.TargetProperty="ScaleY"
+                                                         To="1" Duration="0:0:0.10"/>
+                                    </Storyboard>
+                                </BeginStoryboard>
+                            </Trigger.ExitActions>
+                        </Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
+    <Style x:Key="AppleSlider" TargetType="Slider">
+        <Setter Property="Height" Value="28"/>
+        <Setter Property="IsMoveToPointEnabled" Value="True"/>
+        <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+        <Setter Property="Cursor" Value="Hand"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="Slider">
+                    <Grid Background="Transparent" VerticalAlignment="Center">
+                        <!-- 底轨：整条灰色，被 DecreaseRepeatButton 的绿色胶囊从左覆盖 -->
+                        <Border Height="6" CornerRadius="3" VerticalAlignment="Center"
+                                Background="{StaticResource SliderTrackBrush}"/>
+                        <Track x:Name="PART_Track" VerticalAlignment="Center">
+                            <Track.DecreaseRepeatButton>
+                                <RepeatButton Command="Slider.DecreaseLarge"
+                                              Style="{StaticResource SliderFillRepeat}"/>
+                            </Track.DecreaseRepeatButton>
+                            <Track.IncreaseRepeatButton>
+                                <RepeatButton Command="Slider.IncreaseLarge"
+                                              Style="{StaticResource SliderTrackRepeat}"/>
+                            </Track.IncreaseRepeatButton>
+                            <Track.Thumb>
+                                <Thumb Style="{StaticResource AppleSliderThumb}"/>
+                            </Track.Thumb>
+                        </Track>
+                    </Grid>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
+    <!-- ═══ 滚动条（8px 透明槽 + 圆角胶囊拇指，无箭头按钮） ═══ -->
+    <Style x:Key="AppleScrollThumb" TargetType="Thumb">
+        <Setter Property="Focusable" Value="False"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="Thumb">
+                    <Border x:Name="Bar" Background="#66000000" CornerRadius="3" Margin="2"/>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsMouseOver" Value="True">
+                            <Setter TargetName="Bar" Property="Background" Value="#8C000000"/>
+                        </Trigger>
+                        <Trigger Property="IsDragging" Value="True">
+                            <Setter TargetName="Bar" Property="Background" Value="#A6000000"/>
+                        </Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
+    <Style x:Key="AppleScrollPageButton" TargetType="RepeatButton">
+        <Setter Property="Focusable" Value="False"/>
+        <Setter Property="IsTabStop" Value="False"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="RepeatButton">
+                    <Border Background="Transparent"/>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
+    <ControlTemplate x:Key="AppleScrollBarVerticalTemplate" TargetType="ScrollBar">
+        <Grid Background="Transparent" Width="10">
+            <Track x:Name="PART_Track" IsDirectionReversed="True">
+                <Track.DecreaseRepeatButton>
+                    <RepeatButton Command="ScrollBar.PageUpCommand"
+                                  Style="{StaticResource AppleScrollPageButton}"/>
+                </Track.DecreaseRepeatButton>
+                <Track.Thumb>
+                    <Thumb Style="{StaticResource AppleScrollThumb}" MinHeight="28"/>
+                </Track.Thumb>
+                <Track.IncreaseRepeatButton>
+                    <RepeatButton Command="ScrollBar.PageDownCommand"
+                                  Style="{StaticResource AppleScrollPageButton}"/>
+                </Track.IncreaseRepeatButton>
+            </Track>
+        </Grid>
+    </ControlTemplate>
+
+    <ControlTemplate x:Key="AppleScrollBarHorizontalTemplate" TargetType="ScrollBar">
+        <Grid Background="Transparent" Height="10">
+            <Track x:Name="PART_Track" IsDirectionReversed="False">
+                <Track.DecreaseRepeatButton>
+                    <RepeatButton Command="ScrollBar.PageLeftCommand"
+                                  Style="{StaticResource AppleScrollPageButton}"/>
+                </Track.DecreaseRepeatButton>
+                <Track.Thumb>
+                    <Thumb Style="{StaticResource AppleScrollThumb}" MinWidth="28"/>
+                </Track.Thumb>
+                <Track.IncreaseRepeatButton>
+                    <RepeatButton Command="ScrollBar.PageRightCommand"
+                                  Style="{StaticResource AppleScrollPageButton}"/>
+                </Track.IncreaseRepeatButton>
+            </Track>
+        </Grid>
+    </ControlTemplate>
+
+    <!-- 隐式样式：全应用滚动条统一（WPF 默认灰槽方块是 Windows 观感的主要来源之一） -->
+    <Style TargetType="ScrollBar">
+        <Setter Property="Background" Value="Transparent"/>
+        <Setter Property="Width" Value="10"/>
+        <Setter Property="Template" Value="{StaticResource AppleScrollBarVerticalTemplate}"/>
+        <Style.Triggers>
+            <Trigger Property="Orientation" Value="Horizontal">
+                <Setter Property="Width" Value="Auto"/>
+                <Setter Property="Height" Value="10"/>
+                <Setter Property="Template" Value="{StaticResource AppleScrollBarHorizontalTemplate}"/>
+            </Trigger>
+        </Style.Triggers>
+    </Style>
+
+    <!-- ═══ 勾选框（关闭提示页「下次不再提示」等） ═══ -->
+    <Style TargetType="CheckBox">
+        <Setter Property="Foreground" Value="{StaticResource TextSecondaryBrush}"/>
+        <Setter Property="FontSize" Value="{StaticResource FontSizeFootnote}"/>
+        <Setter Property="Cursor" Value="Hand"/>
+        <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="CheckBox">
+                    <StackPanel Orientation="Horizontal" Background="Transparent">
+                        <Border x:Name="Box" Width="16" Height="16" CornerRadius="4"
+                                Background="White"
+                                BorderBrush="{StaticResource SeparatorStrongBrush}" BorderThickness="1"
+                                VerticalAlignment="Center" Margin="0,0,8,0">
+                            <Path x:Name="Tick" Data="M2,6 L5.5,9.5 L11,3"
+                                  Stroke="White" StrokeThickness="1.8"
+                                  StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+                                  Visibility="Collapsed"
+                                  HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <ContentPresenter VerticalAlignment="Center"/>
+                    </StackPanel>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsChecked" Value="True">
+                            <Setter TargetName="Box" Property="Background" Value="{StaticResource AccentBrush}"/>
+                            <Setter TargetName="Box" Property="BorderBrush" Value="{StaticResource AccentBrush}"/>
+                            <Setter TargetName="Tick" Property="Visibility" Value="Visible"/>
+                        </Trigger>
+                        <Trigger Property="IsMouseOver" Value="True">
+                            <Setter TargetName="Box" Property="BorderBrush" Value="{StaticResource AccentBrush}"/>
+                        </Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
+    <!-- ═══ 标题栏按钮（右侧最小化/最大化/关闭，非 macOS 交通灯） ═══ -->
+    <Style x:Key="AppleCaptionButton" TargetType="Button">
+        <Setter Property="Width" Value="34"/>
+        <Setter Property="Height" Value="26"/>
+        <Setter Property="Foreground" Value="{StaticResource TextSecondaryBrush}"/>
+        <Setter Property="Cursor" Value="Hand"/>
+        <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="Button">
+                    <Border x:Name="Bg" Background="Transparent" CornerRadius="6">
+                        <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                    </Border>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsMouseOver" Value="True">
+                            <Setter TargetName="Bg" Property="Background" Value="{StaticResource SurfaceHoverBrush}"/>
+                        </Trigger>
+                        <Trigger Property="IsPressed" Value="True">
+                            <Setter TargetName="Bg" Property="Opacity" Value="0.7"/>
+                        </Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
+    <!-- 关闭按钮：悬停染红，破坏性操作必须有独立视觉 -->
+    <Style x:Key="AppleCaptionCloseButton" TargetType="Button" BasedOn="{StaticResource AppleCaptionButton}">
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="Button">
+                    <Border x:Name="Bg" Background="Transparent" CornerRadius="6">
+                        <ContentPresenter x:Name="Content" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                    </Border>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsMouseOver" Value="True">
+                            <Setter TargetName="Bg" Property="Background" Value="{StaticResource DangerBrush}"/>
+                            <Setter Property="Foreground" Value="White"/>
+                        </Trigger>
+                        <Trigger Property="IsPressed" Value="True">
+                            <Setter TargetName="Bg" Property="Opacity" Value="0.85"/>
+                        </Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
+</ResourceDictionary>

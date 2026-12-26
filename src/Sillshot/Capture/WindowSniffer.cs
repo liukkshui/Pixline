@@ -176,9 +176,22 @@ public static class WindowSniffer
                     "任务栏");
             }
 
-            // b) 桌面：框整个屏幕（物理像素，与覆盖层坐标系一致）
+            // b) 桌面：按光标坐标查所在显示器物理边界（多屏下不再硬编码主屏 0,0）
             if (IsDesktop(className))
             {
+                if (TryGetMonitorBoundsAt(x, y, out var monRect))
+                {
+                    var monW = monRect.Right - monRect.Left;
+                    var monH = monRect.Bottom - monRect.Top;
+                    LastRejectReason = null;
+                    Log.Debug($"嗅探：光标在桌面（{className}），框所在屏幕 ({monRect.Left},{monRect.Top}) {monW}x{monH}");
+                    return new SniffedRegion(
+                        monRect.Left, monRect.Top, monW, monH,
+                        (int)pid,
+                        "desktop:" + className,
+                        "整个屏幕");
+                }
+
                 var (screenW, screenH) = GetPhysicalScreenSize();
                 if (screenW <= 0 || screenH <= 0)
                 {
@@ -401,15 +414,13 @@ public static class WindowSniffer
             return true;
         }
 
-        // 路径 2：GetWindowRect + DPI 换算。
-        // 子窗口（如 Chromium 的 Chrome_RenderWidgetHostHWND）DWM 不管，路径 1 会失败；
-        // 而 GetWindowRect 对子窗口可能返回**逻辑像素**，必须换算回物理像素，
-        // 否则框会小一圈、位置偏（125% 机器上肉眼可见）。
+        // 路径 2：GetWindowRect 回退。本进程已声明 PerMonitorV2，GetWindowRect 返回的已是物理像素，
+        // 不能再乘 GetDpiForWindow/96 做二次缩放。
         if (!GetWindowRect(hwnd, out var raw)) return false;
         if (raw.Right <= raw.Left || raw.Bottom <= raw.Top) return false;
 
-        rect = ScaleRectToPhysical(hwnd, raw);
-        return rect.Right > rect.Left && rect.Bottom > rect.Top;
+        rect = raw;
+        return true;
     }
 
     /// <summary>
@@ -609,6 +620,35 @@ public static class WindowSniffer
     [DllImport("dwmapi.dll")]
     private static extern int DwmGetWindowAttribute(
         IntPtr hwnd, int attribute, out RECT value, int size);
+
+    private const uint MONITOR_DEFAULTTONEAREST = 2;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MONITORINFO
+    {
+        public int cbSize;
+        public RECT rcMonitor;
+        public RECT rcWork;
+        public uint dwFlags;
+    }
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr MonitorFromPoint(POINT pt, uint dwFlags);
+
+    [DllImport("user32.dll")]
+    private static extern bool GetMonitorInfo(IntPtr hMonitor, ref MONITORINFO lpmi);
+
+    private static bool TryGetMonitorBoundsAt(int x, int y, out RECT bounds)
+    {
+        bounds = default;
+        var hMon = MonitorFromPoint(new POINT { X = x, Y = y }, MONITOR_DEFAULTTONEAREST);
+        if (hMon == IntPtr.Zero) return false;
+        var mi = new MONITORINFO { cbSize = Marshal.SizeOf<MONITORINFO>() };
+        if (!GetMonitorInfo(hMon, ref mi)) return false;
+        if (mi.rcMonitor.Right <= mi.rcMonitor.Left || mi.rcMonitor.Bottom <= mi.rcMonitor.Top) return false;
+        bounds = mi.rcMonitor;
+        return true;
+    }
 
     /// <summary>同一个导出的 int 版本，用于 <c>DWMWA_CLOAKED</c>。</summary>
     [DllImport("dwmapi.dll", EntryPoint = "DwmGetWindowAttribute")]

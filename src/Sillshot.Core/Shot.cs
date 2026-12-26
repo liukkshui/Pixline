@@ -21,7 +21,12 @@ public sealed class Shot
     /// 就地换掉这张图的位图（v0.3.5「编辑标注」用）。
     /// 只允许 <see cref="ShotStore"/> 调用：它负责同步修正内存记账与通知观察者。
     /// </summary>
-    internal void SwapImageInternal(BitmapSource image) => _image = image;
+    internal void SwapImageInternal(BitmapSource image)
+    {
+        _image = image;
+        // 位图已换，旧临时拖拽 PNG 已过时，下次拖出需按新图重新落盘。
+        TempPath = null;
+    }
 
     public DateTime CreatedAt { get; init; }
     public bool Pinned { get; set; }
@@ -43,4 +48,15 @@ public sealed class Shot
 
     // 入队序号，仅用于撤销时按 (CreatedAt, Seq) 稳定恢复队龄；时钟精度不足时靠它区分先后。
     internal long Seq { get; init; }
+
+    // ---- v1.2.5 批量叠放 ----
+
+    /// <summary>
+    /// 所属叠放组（v1.2.5）。null = 独立条目；非 null = 该条目已与组内成员折叠成一个
+    /// 扑克牌叠位。组关系只改这个字段，条目本体仍在队列原位（时间序/撤销序不乱）。
+    /// </summary>
+    public Guid? GroupId { get; set; }
+
+    /// <summary>组内顺序（0 = 组顶）。与 GroupId 配套，展开时按它纵向排布。</summary>
+    public int GroupOrder { get; set; }
 }

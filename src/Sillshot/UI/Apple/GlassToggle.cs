@@ -20,8 +20,9 @@ using System.Windows.Media.Effects;
 /// 不用 CheckBox 的勾选图形是因为它做不出"轨道染色 + 圆钮滑动"这套语义。
 ///
 /// ── 动画 ──
-/// 圆钮位移 220ms、轨道变色 200ms，都用 CubicEase(EaseOut)。
-/// 苹果的手感是"滑过去再轻轻刹住"，EaseOut 正好；线性会显得机械。
+/// v1.2.4：圆钮位移 110ms、轨道变色 100ms —— 与全局动效令牌（Motion.Fast）对齐。
+/// 苹果开关的"滑过去再轻轻刹住"用 EaseOut 表达；原 220ms 是 iOS 系统值，
+/// 桌面鼠标点按节奏更快，100ms 级反馈让开关"跟上手"。
 ///
 /// ── 交互 ──
 /// 点轨道任意位置都能切换（不是只有圆钮能点）；回车/空格键盘可操作；
@@ -148,9 +149,10 @@ public sealed class GlassToggle : Grid
 
     private void AnimateKnob(bool on)
     {
-        var slide = new DoubleAnimation(OffsetFor(on), TimeSpan.FromMilliseconds(220))
+        // v1.2.4：与全局动效令牌对齐（Fast 100ms，EaseOut 近似临界阻尼 spring）
+        var slide = new DoubleAnimation(OffsetFor(on), Motion.Fast)
         {
-            EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut },
+            EasingFunction = Motion.SettleEase,
         };
         _knobShift.BeginAnimation(TranslateTransform.XProperty, slide);
     }
@@ -166,9 +168,9 @@ public sealed class GlassToggle : Grid
         if (animate)
         {
             var from = (_track.Background as SolidColorBrush)?.Color ?? target;
-            var fade = new ColorAnimation(from, target, TimeSpan.FromMilliseconds(200))
+            var fade = new ColorAnimation(from, target, Motion.Fast)
             {
-                EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut },
+                EasingFunction = Motion.SettleEase,
             };
             brush.BeginAnimation(SolidColorBrush.ColorProperty, fade);
         }

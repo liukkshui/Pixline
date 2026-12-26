@@ -14,26 +14,38 @@
         UseLayoutRounding="True"
         SnapsToDevicePixels="True">
     <Window.Resources>
-        <Style x:Key="ToolButton" TargetType="Button">
-            <Setter Property="Width" Value="32"/>
-            <Setter Property="Height" Value="30"/>
-            <Setter Property="Margin" Value="0,0"/>
-            <Setter Property="FontSize" Value="16"/>
-            <Setter Property="Foreground" Value="#FFE8E8F0"/>
-            <Setter Property="Background" Value="Transparent"/>
-            <Setter Property="Cursor" Value="Hand"/>
+        <!-- v1.2.4：工具按钮换 AppleIconButton（App 级样式）——按下即时回缩 0.94、
+             悬停 #2EFFFFFF 面。选中态底色仍由 code-behind 控制按钮 Background
+             （SetToolButton），模板的 Background 绑定保证了两者兼容。
+             色板用 AppleSwatch（20×20 胶囊 + 半透明白边）。 -->
+        <Style x:Key="ToolButton" TargetType="Button" BasedOn="{StaticResource AppleIconButton}"/>
+
+        <!-- 工具栏组间细竖线 -->
+        <Style x:Key="ToolDivider" TargetType="Border">
+            <Setter Property="Width" Value="1"/>
+            <Setter Property="Height" Value="18"/>
+            <Setter Property="Background" Value="#26FFFFFF"/>
+            <Setter Property="VerticalAlignment" Value="Center"/>
+            <Setter Property="Margin" Value="4,0,6,0"/>
+        </Style>
+
+        <!-- 完成确认按钮：系统蓝强调，与普通工具图标区分 -->
+        <Style x:Key="ConfirmToolButton" TargetType="Button" BasedOn="{StaticResource AppleIconButton}">
+            <Setter Property="Background" Value="#FF0A84FF"/>
+            <Setter Property="Foreground" Value="White"/>
+            <Setter Property="Margin" Value="4,0,0,0"/>
             <Setter Property="Template">
                 <Setter.Value>
                     <ControlTemplate TargetType="Button">
-                        <Border x:Name="Chrome" Background="{TemplateBinding Background}" CornerRadius="6">
+                        <Border x:Name="Chrome" Background="{TemplateBinding Background}" CornerRadius="7">
                             <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
                         </Border>
                         <ControlTemplate.Triggers>
                             <Trigger Property="IsMouseOver" Value="True">
-                                <Setter TargetName="Chrome" Property="Background" Value="#33FFFFFF"/>
+                                <Setter TargetName="Chrome" Property="Background" Value="#FF2494FF"/>
                             </Trigger>
-                            <Trigger Property="IsEnabled" Value="False">
-                                <Setter Property="Opacity" Value="0.35"/>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="Chrome" Property="Background" Value="#FF006EE6"/>
                             </Trigger>
                         </ControlTemplate.Triggers>
                     </ControlTemplate>
@@ -180,20 +192,38 @@
              InkLayer 承载标注（RedrawInk 全量重绘）；OverlayLayer 承载译文覆盖层
              （独立于标注重绘，不会被 RedrawInk 的 Children.Clear 清掉）。 -->
         <Grid x:Name="CanvasHost" ClipToBounds="True" Background="#FF101014">
-            <Image x:Name="Preview" Stretch="Uniform"
-                   RenderOptions.BitmapScalingMode="HighQuality"/>
+            <Canvas x:Name="PreviewLayer" IsHitTestVisible="False">
+                <Image x:Name="Preview" Stretch="Uniform"
+                       RenderOptions.BitmapScalingMode="HighQuality"/>
+            </Canvas>
             <Canvas x:Name="InkLayer" Background="Transparent"/>
-            <Canvas x:Name="OverlayLayer" IsHitTestVisible="False"/>
         </Grid>
 
         <!-- v1.2.1 dock 工具条：绝对定位在 Root 内底部居中，浮于图片之上；
              CanvasHost 不再给工具条让位，窗口缩放/工具条折行都不会再挤压图片区域。
              尺寸/位置全部由布局系统（Bottom + Center + Margin）决定，没有代码参与，
-             从根上消除「窗口缩放后工具移位」。 -->
+             从根上消除「窗口缩放后工具移位」。
+             v1.2.4：材质升级 —— 顶部亮边（光落在材质上沿）+ 更深圆角 14 + 浮层阴影，
+             浮层语义与 iOS 工具条一致。 -->
         <Border x:Name="Toolbar" VerticalAlignment="Bottom" HorizontalAlignment="Center"
-                Margin="0,0,0,16" Background="#F21C1C22" CornerRadius="10"
-                Padding="10,8" BorderBrush="#33FFFFFF" BorderThickness="1">
+                Margin="0,0,0,36" Background="#F01C1C22" CornerRadius="15"
+                Padding="14,10" BorderBrush="#38FFFFFF" BorderThickness="1">
+            <Border.Effect>
+                <DropShadowEffect BlurRadius="20" ShadowDepth="5" Direction="270"
+                                  Opacity="0.35" Color="#000000"/>
+            </Border.Effect>
             <StackPanel>
+                <!-- 顶部亮边：半透明白 1px 压在圆角内上沿，模拟玻璃材质的受光边 -->
+                <Border Height="1" VerticalAlignment="Top" Margin="-12,-11,-12,0"
+                        HorizontalAlignment="Stretch" Opacity="0.35">
+                    <Border.Background>
+                        <LinearGradientBrush StartPoint="0,0" EndPoint="1,0">
+                            <GradientStop Color="#00FFFFFF" Offset="0"/>
+                            <GradientStop Color="#FFFFFFFF" Offset="0.5"/>
+                            <GradientStop Color="#00FFFFFF" Offset="1"/>
+                        </LinearGradientBrush>
+                    </Border.Background>
+                </Border>
                 <!-- 工具按钮行（v0.4.1 Task 4/5）：WrapPanel 在宽度不够时自动折行。
                      每个工具**组**是一个原子 StackPanel —— 这样折行时整组一起走，
                      不会把某个按钮或分隔条孤立地甩到下一行开头。
@@ -201,23 +231,25 @@
                 <WrapPanel x:Name="ToolRow" Orientation="Horizontal" HorizontalAlignment="Center">
                     <!-- 0. 手型（v1.2.1）：按住左键平移视图，滚轮缩放 -->
                     <StackPanel Orientation="Horizontal" Margin="0,0,4,0">
-                        <Button x:Name="ToolHand" ToolTip="手型（按住左键拖动平移视图；滚轮缩放）"
+                        <Button x:Name="ToolHand" ToolTip="手型 (H / 按住空格或中键平移；滚轮缩放)"
                                 Style="{StaticResource ToolButton}" Click="OnToolHand">
                             <Path Style="{StaticResource IconPath}" Data="{StaticResource IcoHand}" />
                         </Button>
                     </StackPanel>
 
                     <!-- 0b. 选择：不产生标注，只操作已有标注 -->
-                    <StackPanel Orientation="Horizontal" Margin="0,0,4,0">
-                        <Button x:Name="ToolSelect" ToolTip="选择（点击选中标注，拖动移动，Delete 删除，Shift 加选）"
+                    <StackPanel Orientation="Horizontal" Margin="0,0,2,0">
+                        <Button x:Name="ToolSelect" ToolTip="选择 (V · 拖动/方向键微调，Shift 加选，Del 删除)"
                                 Style="{StaticResource ToolButton}" Click="OnToolSelect">
                             <Path Style="{StaticResource IconPath}" Data="{StaticResource IcoSelect}" />
                         </Button>
                     </StackPanel>
 
+                    <Border Style="{StaticResource ToolDivider}"/>
+
                     <!-- 1. 形状：矩形 / 椭圆 / 菱形（v1.2.1 移除思考/对话气泡） -->
                     <StackPanel Orientation="Horizontal" Margin="0,0,4,0">
-                        <Button x:Name="ToolShapeMenu" ToolTip="形状（点击选择：矩形 / 椭圆 / 菱形）"
+                        <Button x:Name="ToolShapeMenu" ToolTip="形状 (R 矩形 / E 椭圆 · 再次点击或右键切子形状，Shift 正形)"
                                 Style="{StaticResource ToolButton}" Click="OnOpenShapeMenu">
                             <Button.ContextMenu>
                                 <ContextMenu x:Name="ShapeMenu" />
@@ -228,7 +260,7 @@
 
                     <!-- 2. 箭头：画箭头本身；头型 / 线型 / 形态在该按钮的二级菜单里 -->
                     <StackPanel Orientation="Horizontal" Margin="0,0,4,0">
-                        <Button x:Name="ToolArrow" ToolTip="箭头（右键或长按选头型 / 线型 / 形态）"
+                        <Button x:Name="ToolArrow" ToolTip="箭头 (A · 再次点击或右键选头型/线型，Shift 0°/45°/90°)"
                                 Style="{StaticResource ToolButton}" Click="OnOpenArrowMenu">
                             <Button.ContextMenu>
                                 <ContextMenu x:Name="ArrowMenu" />
@@ -250,7 +282,7 @@
 
                     <!-- 3. 画笔：普通画笔 + 荧光笔（v1.2.1 改名） -->
                     <StackPanel Orientation="Horizontal" Margin="0,0,4,0">
-                        <Button x:Name="ToolPen" ToolTip="画笔（右键或长按：普通画笔 / 荧光笔）"
+                        <Button x:Name="ToolPen" ToolTip="画笔 (P · 再次点击或右键切普通画笔 / 荧光笔)"
                                 Style="{StaticResource ToolButton}" Click="OnOpenPenMenu">
                             <Button.ContextMenu>
                                 <ContextMenu x:Name="PenMenu" />
@@ -264,7 +296,7 @@
 
                     <!-- 4. 遮罩（v1.2.1 收敛）：只留马赛克 + 两种擦除 -->
                     <StackPanel Orientation="Horizontal" Margin="0,0,4,0">
-                        <Button x:Name="ToolMosaic" ToolTip="马赛克（涂抹）"
+                        <Button x:Name="ToolMosaic" ToolTip="马赛克 (M · 涂抹打码)"
                                 Style="{StaticResource ToolButton}" Click="OnToolMosaic">
                             <Path Style="{StaticResource IconPath}" Data="{StaticResource IcoMosaic}" />
                         </Button>
@@ -277,7 +309,7 @@
 
                     <!-- 5. 文字：文字 / 序号 / 字号 -->
                     <StackPanel Orientation="Horizontal" Margin="0,0,4,0">
-                        <Button x:Name="ToolText" ToolTip="文字与序号（点击选择：文字 / 序号 / 字号增减）"
+                        <Button x:Name="ToolText" ToolTip="文字与序号 (T 文字 / N 序号 · 再次点击或右键切换，[/] 调字号)"
                                 Style="{StaticResource ToolButton}" Click="OnOpenTextMenu">
                             <Button.ContextMenu>
                                 <ContextMenu x:Name="TextMenu" />
@@ -309,7 +341,7 @@
                     </StackPanel>
 
                     <!-- 7. 测量：测距 / 测角 / 单位 / 放大镜 -->
-                    <StackPanel Orientation="Horizontal" Margin="0,0,4,0">
+                    <StackPanel Orientation="Horizontal" Margin="0,0,2,0">
                         <Button x:Name="ToolMeasureMenu" ToolTip="测量与查看（点击选择：测距 / 测角 / 单位切换 / 放大镜）"
                                 Style="{StaticResource ToolButton}" Click="OnOpenMeasureMenu">
                             <Button.ContextMenu>
@@ -323,67 +355,67 @@
                         <Button x:Name="ToolMagnifier" Visibility="Collapsed" Click="OnToolMagnifier" />
                     </StackPanel>
 
+                    <Border Style="{StaticResource ToolDivider}"/>
+
                     <!-- 8. 撤销 / 重做 -->
-                    <StackPanel Orientation="Horizontal" Margin="0,0,4,0">
+                    <StackPanel Orientation="Horizontal" Margin="0,0,2,0">
                         <Button x:Name="BtnUndo" ToolTip="撤销 (Ctrl+Z)" Style="{StaticResource ToolButton}" Click="OnUndo">
                             <Path Style="{StaticResource IconPath}" Data="{StaticResource IcoUndo}" />
                         </Button>
-                        <Button x:Name="BtnRedo" ToolTip="重做 (Ctrl+Y)" Style="{StaticResource ToolButton}" Click="OnRedo">
+                        <Button x:Name="BtnRedo" ToolTip="重做 (Ctrl+Y / Ctrl+Shift+Z)" Style="{StaticResource ToolButton}" Click="OnRedo">
                             <Path Style="{StaticResource IconPath}" Data="{StaticResource IcoRedo}" />
                         </Button>
                     </StackPanel>
 
-                    <!-- 9. OCR + 翻译（v1.2.1） -->
-                    <StackPanel Orientation="Horizontal" Margin="0,0,4,0">
-                        <Button x:Name="BtnOcr" ToolTip="识别图中文字" Style="{StaticResource ToolButton}" Click="OnOcr">
-                            <Path Style="{StaticResource IconPath}" Data="{StaticResource IcoOcr}" />
-                        </Button>
-                        <Button x:Name="BtnTranslate" ToolTip="翻译图中文字（识别后调用系统翻译）"
-                                Style="{StaticResource ToolButton}" Click="OnTranslate">
-                            <Path Style="{StaticResource IconPath}" Data="{StaticResource IcoTranslate}" />
-                        </Button>
-                    </StackPanel>
+                    <Border Style="{StaticResource ToolDivider}"/>
 
-                    <!-- 10. 取消 / 完成 -->
+                    <!-- 9. 取消 / 完成 -->
                     <StackPanel Orientation="Horizontal">
                         <Button x:Name="BtnCancel" ToolTip="取消 (Esc)" Style="{StaticResource ToolButton}" Click="OnCancel">
                             <Path Style="{StaticResource IconPath}" Data="{StaticResource IcoCancel}" />
                         </Button>
-                        <Button x:Name="BtnOk" ToolTip="完成 (Enter)" Style="{StaticResource ToolButton}" Click="OnConfirm">
+                        <Button x:Name="BtnOk" ToolTip="完成 (Enter)" Style="{StaticResource ConfirmToolButton}" Click="OnConfirm">
                             <Path Style="{StaticResource IconPath}" Data="{StaticResource IcoOk}" />
                         </Button>
                     </StackPanel>
                 </WrapPanel>
 
-                <!-- 颜色行：选中哪个，新画的标注就用哪个颜色 -->
-                <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" Margin="0,8,0,0">
-                    <Border x:Name="ColorRed" Width="20" Height="20" CornerRadius="10" Background="#FFED4B4B"
-                            Margin="0,0,8,0" Cursor="Hand" MouseLeftButtonDown="OnPickColorRed"
-                            BorderBrush="#66FFFFFF" BorderThickness="1"/>
-                    <Border x:Name="ColorOrange" Width="20" Height="20" CornerRadius="10" Background="#FFF5A623"
-                            Margin="0,0,8,0" Cursor="Hand" MouseLeftButtonDown="OnPickColorOrange"
-                            BorderBrush="#66FFFFFF" BorderThickness="1"/>
-                    <Border x:Name="ColorYellow" Width="20" Height="20" CornerRadius="10" Background="#FFF7D046"
-                            Margin="0,0,8,0" Cursor="Hand" MouseLeftButtonDown="OnPickColorYellow"
-                            BorderBrush="#66FFFFFF" BorderThickness="1"/>
-                    <Border x:Name="ColorGreen" Width="20" Height="20" CornerRadius="10" Background="#FF45C46A"
-                            Margin="0,0,8,0" Cursor="Hand" MouseLeftButtonDown="OnPickColorGreen"
-                            BorderBrush="#66FFFFFF" BorderThickness="1"/>
-                    <Border x:Name="ColorBlue" Width="20" Height="20" CornerRadius="10" Background="#FF3E9BF0"
-                            Margin="0,0,8,0" Cursor="Hand" MouseLeftButtonDown="OnPickColorBlue"
-                            BorderBrush="#66FFFFFF" BorderThickness="1"/>
-                    <Border x:Name="ColorWhite" Width="20" Height="20" CornerRadius="10" Background="#FFF0F0F0"
-                            Margin="0,0,8,0" Cursor="Hand" MouseLeftButtonDown="OnPickColorWhite"
-                            BorderBrush="#66FFFFFF" BorderThickness="1"/>
-                    <Border x:Name="ColorBlack" Width="20" Height="20" CornerRadius="10" Background="#FF1A1A1A"
-                            Margin="0,0,0,0" Cursor="Hand" MouseLeftButtonDown="OnPickColorBlack"
-                            BorderBrush="#66FFFFFF" BorderThickness="1"/>
+                <!-- 工具行与色板行之间的细腻分隔 -->
+                <Border Height="1" Background="#1CFFFFFF" Margin="4,9,4,0"/>
+
+                <!-- 颜色行：选中哪个，新画的标注就用哪个颜色。 -->
+                <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" Margin="0,9,0,0">
+                    <Border x:Name="ColorRed" Background="#FFED4B4B"
+                            Margin="0,0,10,0" MouseLeftButtonDown="OnPickColorRed"
+                            Style="{StaticResource AppleSwatch}"/>
+                    <Border x:Name="ColorOrange" Background="#FFF5A623"
+                            Margin="0,0,10,0" MouseLeftButtonDown="OnPickColorOrange"
+                            Style="{StaticResource AppleSwatch}"/>
+                    <Border x:Name="ColorYellow" Background="#FFF7D046"
+                            Margin="0,0,10,0" MouseLeftButtonDown="OnPickColorYellow"
+                            Style="{StaticResource AppleSwatch}"/>
+                    <Border x:Name="ColorGreen" Background="#FF45C46A"
+                            Margin="0,0,10,0" MouseLeftButtonDown="OnPickColorGreen"
+                            Style="{StaticResource AppleSwatch}"/>
+                    <Border x:Name="ColorBlue" Background="#FF3E9BF0"
+                            Margin="0,0,10,0" MouseLeftButtonDown="OnPickColorBlue"
+                            Style="{StaticResource AppleSwatch}"/>
+                    <Border x:Name="ColorWhite" Background="#FFF0F0F0"
+                            Margin="0,0,10,0" MouseLeftButtonDown="OnPickColorWhite"
+                            Style="{StaticResource AppleSwatch}"/>
+                    <Border x:Name="ColorBlack" Background="#FF1A1A1A"
+                            MouseLeftButtonDown="OnPickColorBlack"
+                            Style="{StaticResource AppleSwatch}"/>
                 </StackPanel>
             </StackPanel>
         </Border>
 
-        <TextBlock x:Name="Status" Foreground="#FFB0B0BC" FontSize="12"
-                   HorizontalAlignment="Center" VerticalAlignment="Bottom"
-                   Margin="0,0,0,4" IsHitTestVisible="False"/>
+        <!-- 底部半透明悬浮状态胶囊，在亮/暗截图上都清晰可读 -->
+        <Border HorizontalAlignment="Center" VerticalAlignment="Bottom"
+                Margin="0,0,0,8" Padding="12,3" CornerRadius="10"
+                Background="#CC16161C" BorderBrush="#24FFFFFF" BorderThickness="1"
+                IsHitTestVisible="False">
+            <TextBlock x:Name="Status" Foreground="#FFD4D4DC" FontSize="11.5"/>
+        </Border>
     </Grid>
 </Window>

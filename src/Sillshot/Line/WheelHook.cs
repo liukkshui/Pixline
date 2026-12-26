@@ -46,6 +46,7 @@ public sealed class WheelHook : IDisposable
     private static extern IntPtr GetModuleHandle(string? lpModuleName);
 
     // 必须存字段：否则委托被 GC 回收后钩子回调会指向已释放的地址，直接崩进程。
+    private readonly System.Windows.Threading.Dispatcher _dispatcher;
     private readonly HookProc _proc;
     private IntPtr _hook;
     private bool _disposed;
@@ -61,6 +62,7 @@ public sealed class WheelHook : IDisposable
 
     public WheelHook()
     {
+        _dispatcher = System.Windows.Threading.Dispatcher.CurrentDispatcher;
         _proc = OnHook;
         // WH_MOUSE_LL 是全局钩子，不需要把回调注入别的进程，因此 hMod 传 IntPtr.Zero。
         // （MSDN 明确：低级鼠标/键盘钩子的 hMod 应为 NULL。）传 exe 模块句柄在单文件
@@ -87,8 +89,11 @@ public sealed class WheelHook : IDisposable
                 if (WheelHitTest(data.X, data.Y))
                 {
                     // MouseData 高 16 位是滚轮增量（正数向上）。
+                    // 异步派发到 UI 线程，立刻返回 1，防止低级鼠标钩子超时（~300ms）被系统静默摘钩。
                     var delta = (short)(data.MouseData >> 16);
-                    WheelTurned?.Invoke(delta);
+                    var handler = WheelTurned;
+                    if (handler is not null)
+                        _ = _dispatcher.BeginInvoke(() => handler(delta));
                     return new IntPtr(1);   // 非 0 = 吞掉这个滚轮，不再传给前台程序
                 }
             }

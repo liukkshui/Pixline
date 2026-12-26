@@ -23,13 +23,15 @@
             本窗口只画相框/绳子/工具，region 把它们裁出来，剩余全透明。
             这样那条 220 DIP 的底板不会再被窗口 region 裁掉。
         -->
-        <Canvas x:Name="Stage" ClipToBounds="True"/>
+        <Canvas x:Name="Stage" ClipToBounds="False"/>
 
-        <!-- 撤销：没有全局 Ctrl+Z（窗口是 WS_EX_NOACTIVATE，永不拿键盘焦点），所以给一个可点的 ↩。 -->
+        <!-- 撤销：没有全局 Ctrl+Z（窗口是 WS_EX_NOACTIVATE，永不拿键盘焦点），所以给一个可点的 ↩。
+             v1.2.4：胶囊按钮（13 圆角）+ 按下回缩（浮层语义与编辑器一致）。 -->
         <Button x:Name="UndoButton" Width="34" Height="26" Margin="0,16,10,0"
                 HorizontalAlignment="Right" VerticalAlignment="Top"
                 Visibility="Collapsed" Click="OnUndoClick" ToolTip="撤销上一次移除"
-                Foreground="#F2F2F2" FontSize="15" Padding="0" Focusable="False">
+                Foreground="#F2F2F2" FontSize="15" Padding="0" Focusable="False"
+                Cursor="Hand" RenderTransformOrigin="0.5,0.5">
             <Button.Template>
                 <ControlTemplate TargetType="Button">
                     <Border x:Name="Chrome" Background="#40000000"
@@ -42,6 +44,11 @@
                         </Trigger>
                         <Trigger Property="IsPressed" Value="True">
                             <Setter TargetName="Chrome" Property="Background" Value="#99FFFFFF"/>
+                            <Setter Property="RenderTransform">
+                                <Setter.Value>
+                                    <ScaleTransform ScaleX="0.94" ScaleY="0.94"/>
+                                </Setter.Value>
+                            </Setter>
                         </Trigger>
                     </ControlTemplate.Triggers>
                 </ControlTemplate>
@@ -49,11 +56,12 @@
             <TextBlock Text="↺" Margin="0,-2,0,0"/>
         </Button>
 
-        <!-- 垃圾桶：只在拖出进行中出现；闲着的时候不可见也不可点，不占 region、不挡最新相框。 -->
+        <!-- 垃圾桶：只在拖出进行中出现；闲着的时候不可见也不可点，不占 region、不挡最新相框。
+             v1.2.4：危险红描边半透化（拖入时会变色，见 code-behind），圆角与编辑器工具条一致。 -->
         <Border x:Name="TrashZone" Width="132" Height="46" Margin="0,4,10,0"
                 HorizontalAlignment="Right" VerticalAlignment="Top"
-                Background="#D92A0E0E" BorderBrush="#FFEF6B6B" BorderThickness="1.5"
-                CornerRadius="10" Visibility="Collapsed"
+                Background="#D92A0E0E" BorderBrush="#99EF6B6B" BorderThickness="1.5"
+                CornerRadius="14" Visibility="Collapsed"
                 AllowDrop="True" DragOver="OnTrashDragOver" Drop="OnTrashDrop">
             <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" VerticalAlignment="Center">
                 <TextBlock Text="🗑" FontSize="15" Foreground="#FFFFD9D9" Margin="0,0,7,0"/>

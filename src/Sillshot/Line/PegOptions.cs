@@ -30,6 +30,12 @@ public sealed record PegOptions
     /// </summary>
     public int DwellMs { get; init; } = DwellTime.DwellMs(DwellTime.DefaultSeconds);
 
+    /// <summary>
+    /// 叠放组纵向展开时的同时可见上限（v1.2.5）。默认 4、可选 2–6，
+    /// 由 <see cref="StackExpandLimit.Clamp"/> 夹紧；超出上限的成员展开后滚轮纵向预览。
+    /// </summary>
+    public int StackExpandVisibleMax { get; init; } = StackExpandLimit.Default;
+
     public static PegOptions Default { get; } = new();
 
     /// <summary>
@@ -48,5 +54,7 @@ public sealed record PegOptions
         Italic = settings.NoteItalic,
         // 停留时间：秒进、毫秒出，夹紧规则只在 DwellTime 里有一份。
         DwellMs = DwellTime.DwellMs(settings.LineDwellSeconds),
+        // 纵向展开上限：读设置并夹到 2–6（硬性约束：默认 4，可选 2–6）。
+        StackExpandVisibleMax = StackExpandLimit.Clamp(settings.StackExpandVisibleMax),
     };
 }

@@ -68,6 +68,19 @@ public sealed class AppSettings
     public bool TextToLine { get; set; } = true;
 
     /// <summary>
+    /// 复制照片时是否挂到绳子上（v1.2.6，默认开）。
+    ///
+    /// 覆盖「在别的程序里复制的图」：浏览器右键复制图片、文件管理器 Ctrl+C、
+    /// 微信/QQ 复制图片，落到剪贴板后都会被 <see cref="Services.ClipboardWatcher"/>
+    /// 捡起来挂到绳子最左边。默认开是因为复制一张图就是想用它，
+    /// 不该再要求用户回绳子手动粘一次。
+    ///
+    /// 与本程序自己复制出去的图无关：那些图由
+    /// <see cref="Services.ClipboardService.SuppressImageUntil"/> 抑制，不会一图两挂。
+    /// </summary>
+    public bool ImageToLine { get; set; } = true;
+
+    /// <summary>
     /// 编辑标注完成后，是否用编辑结果**覆盖**绳子上那张原图（v1.0，默认开）。
     ///
     /// 开着 = 老行为：原地换图，绳子上仍是同一格。
@@ -103,24 +116,11 @@ public sealed class AppSettings
     /// </summary>
     public int LineCapacity { get; set; } = 30;
 
-    // --- v1.2.2 离线能力 ---
-
     /// <summary>
-    /// 图片识字（OCR）完成后是否自动把识别结果复制进剪贴板（v1.2.2，默认关）。
-    ///
-    /// 默认关：OCR 高频用于"看看图里写了什么"，自动复制会覆盖用户剪贴板里
-    /// 正在用的内容；确认要文本的用户会点结果窗自己复制。
+    /// 叠放组纵向展开时的同时可见上限（v1.2.5）。
+    /// 默认 4 张，可选 2–6 张；超出部分展开后用滚轮纵向预览（ExpandViewport 翻页）。
     /// </summary>
-    public bool AutoCopyAfterOcr { get; set; }
-
-    /// <summary>
-    /// 翻译推理占用的 CPU 线程上限（v1.2.2，0 = 交给 ONNX Runtime 默认）。
-    /// </summary>
-    [JsonIgnore]
-    public int TranslationThreadLimit => TranslateThreadLimit;
-
-    /// <summary>翻译推理线程上限的持久化字段（0 = 自动）。</summary>
-    public int TranslateThreadLimit { get; set; }
+    public int StackExpandVisibleMax { get; set; } = StackExpandLimit.Default;
 }
 
 /// <summary>关闭行为的取值与解析（字符串进 JSON，集中管避免魔法值散落）。</summary>
@@ -161,6 +161,19 @@ public static class CloseActionValue
     /// <summary>把用户输入的张数夹进合法区间 [1, <see cref="MaxLineCapacity"/>]。</summary>
     public static int ClampCapacity(int value) =>
         Math.Clamp(value, 1, MaxLineCapacity);
+}
+
+/// <summary>
+/// 叠放展开纵向上限的取值域（v1.2.5）：默认 4 张、可选 2–6 张（硬性约束）。
+/// </summary>
+public static class StackExpandLimit
+{
+    public const int Default = 4;
+    public const int Min = 2;
+    public const int Max = 6;
+
+    /// <summary>把任意输入夹进 [2,6]；旧配置里的非法值也走这里兜底。</summary>
+    public static int Clamp(int value) => Math.Clamp(value, Min, Max);
 }
 
 /// <summary>配色模式的取值与解析（字符串进 JSON，这里集中管，免得各处散落魔法值）。</summary>

@@ -98,6 +98,22 @@ public partial class App : Application
             return;
         }
 
+        // v1.2.5 叠放组命中/布局自检：不点鼠标也能判定"牌面是否可命中"。
+        if (e.Args.Any(a => string.Equals(a, "--diag-stack", StringComparison.OrdinalIgnoreCase)))
+        {
+            var code = Sillshot.Diagnostics.StackDiag.Run();
+            Shutdown(code);
+            return;
+        }
+
+        // v1.2.7 界面自检：令牌/隐式样式/滑块接入/spring/玻璃/首页/提示页一次跑完。
+        if (e.Args.Any(a => string.Equals(a, "--diag-ui", StringComparison.OrdinalIgnoreCase)))
+        {
+            var code = Sillshot.Diagnostics.UiDiag.Run();
+            Shutdown(code);
+            return;
+        }
+
         _debugRebuild = e.Args.Any(a => string.Equals(a, "--debug-rebuild", StringComparison.OrdinalIgnoreCase));
         _debugFullScreen = e.Args.Any(a => string.Equals(a, "--debug-fullscreen", StringComparison.OrdinalIgnoreCase));
 
@@ -120,8 +136,23 @@ public partial class App : Application
             Log.Error("未捕获异常", args.Exception);
             args.Handled = true;   // 保持托盘存活
         };
+        AppDomain.CurrentDomain.UnhandledException += (_, args) =>
+        {
+            if (args.ExceptionObject is Exception ex)
+                Log.Error($"后台线程未捕获异常（terminating={args.IsTerminating}）", ex);
+            else
+                Log.Info($"后台线程未捕获非异常对象（terminating={args.IsTerminating}）：{args.ExceptionObject}");
+        };
+        TaskScheduler.UnobservedTaskException += (_, args) =>
+        {
+            Log.Error("未观察的后台 Task 异常", args.Exception);
+            args.SetObserved();
+        };
 
         _settings = SettingsStore.Load(_settingsPath);
+
+        // 自启项可能还指着升级前的旧目录（跑老版本 = 用户以为补丁没生效），启动时就地校正。
+        Sillshot.Startup.AutoStart.SyncIfEnabled();
 
         // 启动埋点（v0.5.0 诊断）：托盘/拖放这类 Shell 交互出问题时，日志里必须有
         // "程序起来了、走到哪一步了"的痕迹，否则只能靠猜。这几行是排障基线，不要删。
@@ -134,7 +165,7 @@ public partial class App : Application
         _tray.CaptureMenuText = $"截图  {_settings.HotkeyCapture}";
         _tray.ToggleLineMenuText = $"显示/隐藏  {_settings.HotkeyToggleLine}";
         _tray.CaptureRequested += () => Dispatcher.InvokeAsync(StartCapture);
-        _tray.QuitRequested += Shutdown;
+        _tray.QuitRequested += () => { _home?.ForceQuit(); Shutdown(); };
         // v1.1：托盘「设置…」不再弹独立小窗，直接打开首页并切到设置页。
         // 全程序只有 SettingsPanel 这一份设置实现，避免两套界面各存一份逻辑。
         _tray.OpenSettings = () => Dispatcher.InvokeAsync(ShowSettingsPage);
@@ -316,8 +347,6 @@ public partial class App : Application
                     // 首页保存设置后：落盘 + 就地应用（复用与旧设置窗同一条路径）
                     SettingsStore.Save(next, _settingsPath);
                     _settings = next;
-                    // v1.2.2：编辑器静态镜像同步（识字自动复制）
-                    Editor.EditorOverlay.AutoCopyAfterOcrEnabled = next.AutoCopyAfterOcr;
                 });
 
             _home.Closed += (_, _) => _home = null;
@@ -419,9 +448,6 @@ public partial class App : Application
     {
         if (_store is null) return;
 
-        // v1.2.2：编辑器静态镜像（识字后自动复制），启动与每次保存都同步。
-        Editor.EditorOverlay.AutoCopyAfterOcrEnabled = next.AutoCopyAfterOcr;
-
         // v1.0：上限改用 LineCapacity（1~30）。MaxShots 是它的兼容别名，
         // 两者由设置面板写成同一个值，这里读 LineCapacity 即可。
         var capacity = CloseActionValue.ClampCapacity(next.LineCapacity);
@@ -454,6 +480,8 @@ public partial class App : Application
         if (_clipboardWatcher is not null)
         {
             _clipboardWatcher.HangTextToLine = next.TextToLine;
+            // v1.2.6：照片上绳开关。关掉后外部复制的图不再上绳（已挂上的不动）。
+            _clipboardWatcher.HangImageToLine = next.ImageToLine;
         }
         Sillshot.Line.PegView.OverwriteOnEdit = next.OverwriteOnEdit;
     }
@@ -466,6 +494,7 @@ public partial class App : Application
         before.NoteItalic != after.NoteItalic ||
         // 停留时间也是构造时快照进 LineWindow 的（_options.DwellMs），改了不重建就不生效。
         DwellTime.DwellMs(before.LineDwellSeconds) != DwellTime.DwellMs(after.LineDwellSeconds) ||
+        StackExpandLimit.Clamp(before.StackExpandVisibleMax) != StackExpandLimit.Clamp(after.StackExpandVisibleMax) ||
         !string.Equals(before.NoteFontFamily, after.NoteFontFamily, StringComparison.OrdinalIgnoreCase);
 
     /// <summary>
@@ -716,6 +745,16 @@ public partial class App : Application
             if (!ShouldAutoShowOnCopy()) return;
             Dispatcher.InvokeAsync(() => _screens?.PrimaryLine?.SlideIn());
         };
+
+        // v1.2.6：外部复制的照片也上绳。开关与「复制的照片也挂到绳子上」绑定，
+        // 启动时同步一次，改设置后由 ApplySettings 再同步。
+        watcher.HangImageToLine = _settings.ImageToLine;
+        // 拉不拉出条子沿用「复制文本后自动弹出晾衣绳」——用户不需要记第二个开关。
+        watcher.ImageHung += () =>
+        {
+            if (!ShouldAutoShowOnCopy()) return;
+            Dispatcher.InvokeAsync(() => _screens?.PrimaryLine?.SlideIn());
+        };
     }
 
     /// <summary>
@@ -743,6 +782,11 @@ public partial class App : Application
 
         // 关机/退出时整条绳子（含钉住）全清：隐私——离开即不留下任何截图。
         _store?.RemoveAll();
+
+        // 停掉全局弹簧渲染循环与长截图全局键盘钩子。
+        Sillshot.UI.Apple.SpringLoop.StopAll();
+        _scrollRunner?.Dispose();
+        _scrollRunner = null;
 
         // 卸载全局滚轮钩子：低级钩子必须显式释放，否则进程退出后系统里会留一个
         // 指向已卸载回调的钩子项（输入会变卡）。

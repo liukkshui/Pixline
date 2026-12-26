@@ -1,5 +1,6 @@
 using Sillshot.Diagnostics;
 using Microsoft.Win32;
+using System.IO;
 
 namespace Sillshot.Startup;
 
@@ -34,6 +35,39 @@ public static class AutoStart
         {
             Log.Error("读取开机自启项失败", ex);
             return false;
+        }
+    }
+
+    /// <summary>
+    /// 启动时校正自启项路径：用户把程序从 A 目录升到 B 目录后，注册表里往往还指着 A，
+    /// 于是下次开机跑的是旧版（v1.2.5 用户报"改的还是老样子"就是踩了这个）。
+    /// 只在校验到"已启用且路径不一致"时重写，不做无谓写注册表。
+    /// </summary>
+    public static void SyncIfEnabled()
+    {
+        try
+        {
+            var exe = Environment.ProcessPath;
+            if (string.IsNullOrEmpty(exe)) return;
+
+            using var key = OpenRunKey(writable: false);
+            if (key?.GetValue(ValueName) is not string current || current.Length == 0) return;
+
+            // 值形如 "C:\path\Sillshot.exe" --minimized；只比对引号内的可执行文件路径。
+            var start = current.IndexOf('"');
+            var end = start >= 0 ? current.IndexOf('"', start + 1) : -1;
+            var registered = start >= 0 && end > start ? current.Substring(start + 1, end - start - 1) : current.Split(' ')[0];
+
+            if (string.Equals(Path.GetFullPath(registered), Path.GetFullPath(exe), StringComparison.OrdinalIgnoreCase))
+                return;
+
+            Log.Info($"自启项指向旧路径，就地校正：注册表=\"{registered}\" 当前=\"{exe}\"");
+            if (!SetEnabled(true)) Log.Error("自启项路径校正失败，下次开机仍会启动旧版本");
+        }
+        catch (Exception ex)
+        {
+            // 校正失败不能影响启动主流程。
+            Log.Error("校正开机自启路径失败", ex);
         }
     }
 

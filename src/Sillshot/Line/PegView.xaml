@@ -3,10 +3,11 @@
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              ClipToBounds="False">
     <Grid x:Name="Body">
-        <!-- 先绕夹子旋转（摆动），再整体下移（往下拽）。顺序不能反：
-             平移放在旋转之后，拽的方向才是屏幕竖直方向，不会随摆动歪掉。 -->
+        <!-- 先缩放（hover 预览），再绕夹子旋转（摆动），最后整体下移（往下拽）。
+             缩放放最前面：它是围绕本元素 origin 的整体尺度变化，不该被旋转/平移的次序带偏。 -->
         <Grid.RenderTransform>
             <TransformGroup>
+                <ScaleTransform x:Name="HoverScale" ScaleX="1" ScaleY="1"/>
                 <RotateTransform x:Name="Sway" Angle="0"/>
                 <TranslateTransform x:Name="Pull" Y="0"/>
             </TransformGroup>
@@ -15,8 +16,9 @@
         <!-- 相框：图片就是主体，**完全没有描边**。
              那圈 1px 半透明白边（#2AFFFFFF）在 125% 缩放下会渲染成约 1.5px 的浅色线，
              视觉上就是横贯照片顶部的一条"高光带"——之前误以为是绳子或热区，其实是它。
-             圆角裁剪已经把四角收进框内，不再需要描边来界定边缘。 -->
-        <Border x:Name="Frame" CornerRadius="8" Background="Transparent"
+             圆角裁剪已经把四角收进框内，不再需要描边来界定边缘。
+             v1.2.4：圆角 8 → 10（与卡片令牌一致），阴影由 code-behind 实时调（摆动投影）。 -->
+        <Border x:Name="Frame" CornerRadius="10" Background="Transparent"
                 BorderThickness="0"
                 HorizontalAlignment="Center" VerticalAlignment="Top" Margin="0,18,0,0">
             <Border.Effect>
@@ -28,16 +30,17 @@
                 <!-- 图片铺满相框，并裁成圆角：否则方角图片会压在圆角边框上，
                      在右边/下边露出那圈 1px 白边（截图里那条"高光条"就是它）。
                      Rect 由 code-behind 按实际尺寸设置（XAML 里写死会裁没整张图）。 -->
-                <Border CornerRadius="8" ClipToBounds="True">
+                <Border CornerRadius="10" ClipToBounds="True">
                     <Image x:Name="Preview" Stretch="UniformToFill" Margin="0">
                         <Image.Clip>
-                            <RectangleGeometry x:Name="PreviewClip" RadiusX="8" RadiusY="8"/>
+                            <RectangleGeometry x:Name="PreviewClip" RadiusX="10" RadiusY="10"/>
                         </Image.Clip>
                     </Image>
                 </Border>
-                <Border HorizontalAlignment="Right" VerticalAlignment="Bottom" Margin="0,0,6,6"
-                        Background="#66000000" CornerRadius="5" Padding="4,1,4,1">
-                    <TextBlock x:Name="SizeLabel" Text="0×0" FontFamily="Microsoft YaHei UI"
+                <Border HorizontalAlignment="Right" VerticalAlignment="Bottom" Margin="0,0,7,7"
+                        Background="#73000000" CornerRadius="7" Padding="6,2,6,2"
+                        BorderBrush="#26FFFFFF" BorderThickness="1">
+                    <TextBlock x:Name="SizeLabel" Text="0×0" FontFamily="Segoe UI, Microsoft YaHei UI"
                                FontSize="11" Foreground="#FFFFFF" IsHitTestVisible="False"/>
                 </Border>
             </Grid>
@@ -75,6 +78,23 @@
             <Border.Effect>
                 <DropShadowEffect x:Name="ClipShadow" BlurRadius="6" ShadowDepth="2"
                                   Opacity="0.28" Color="Black" Direction="270"/>
+            </Border.Effect>
+        </Border>
+
+        <!-- 拖入落点预览（v1.2.6 P2-2）：另一张相框拖到本相框上时亮一圈强调色。
+             尺寸跟着 Frame 走，不自己算——换图后相框宽高会重算，绑上去就自动跟上。
+             不参与命中：它盖在最上面，一旦可命中的话会把相框自己的拖动/点击全部吃掉。 -->
+        <Border x:Name="DropHalo" CornerRadius="10" BorderThickness="2"
+                HorizontalAlignment="Center" VerticalAlignment="Top"
+                Margin="0,18,0,0" IsHitTestVisible="False" Visibility="Collapsed"
+                Width="{Binding Width, ElementName=Frame}"
+                Height="{Binding Height, ElementName=Frame}">
+            <Border.BorderBrush>
+                <SolidColorBrush Color="#0A84FF"/>
+            </Border.BorderBrush>
+            <Border.Effect>
+                <DropShadowEffect BlurRadius="18" ShadowDepth="0"
+                                  Opacity="0.55" Color="#0A84FF"/>
             </Border.Effect>
         </Border>
     </Grid>

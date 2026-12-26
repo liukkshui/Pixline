@@ -5,6 +5,7 @@ using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Media.Animation;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using Sillshot.Core;
@@ -116,6 +117,96 @@ public partial class PegView : UserControl
 
     /// <summary>由 LineWindow.LayoutPegs 写入的绳子锚点 X（DIP）。</summary>
     public double CenterX { get; set; }
+
+    // ---- v1.2.5 批量多选 ----
+
+    /// <summary>Ctrl+单击 / 菜单「加入/取消多选」：请求切换该条目的多选状态。
+    /// 参数 = 条目 id。选择集由 LineWindow 统一维护，PegView 只上报意图。</summary>
+    public event Action<Guid>? SelectionToggleRequested;
+
+    /// <summary>
+    /// 本相框被拖出且落点真的接收了数据（DoDragDrop 返回非 None）后触发。
+    /// 叠放组用它判断"成员被用户拿走"，从而把自己从组里摘掉、剩余成员上移补齐。
+    /// </summary>
+    public event Action<Guid, DragDropEffects>? DraggedOut;
+
+    /// <summary>
+    /// 右键时向绳层询问叠放动作（选择集 ≥2 且本条目在选中集内时返回高亮项）。
+    /// 由 LineWindow 用 <see cref="GetStackMenuAction"/> 实现。
+    /// </summary>
+    public Func<Guid, (int Count, string Header, Action Run)?>? StackMenuRequested;
+
+    /// <summary>
+    /// 组内成员专用菜单项（v1.2.6 P1-2）：由 LineWindow 提供「从组中取出这一张」。
+    /// 不在任何有效组里时返回 null，菜单不插这一项。
+    /// </summary>
+    public Func<Guid, (string Header, Action Run)?>? GroupMenuRequested;
+
+    /// <summary>当前多选数量（绳层回填）——用于"混杂类型"禁用提示项的显示判断。</summary>
+    public Func<int>? StackSelectionCount;
+
+    /// <summary>诊断用：本相框绑定的 shot id（构造时就定下，不经过解析）。</summary>
+    internal Guid ShotIdForDiag => _shotId;
+
+    /// <summary>诊断用：走一遍正式解析路径，看双击/复制时到底会落到哪一条。</summary>
+    internal bool TryResolveShotForDiag(out Shot shot) => TryResolveShot(out shot);
+
+    /// <summary>多选状态变化（加入/退出），参数 = 是否选中。由 LineWindow 调用。</summary>
+    public void SetSelected(bool selected)
+    {
+        if (_isSelected == selected) return;
+        _isSelected = selected;
+        PaintSelection();
+    }
+
+    private bool _isSelected;
+
+    /// <summary>是否处于多选状态。</summary>
+    public bool IsSelected => _isSelected;
+
+    /// <summary>多选序号徽章（组内顺序）；未选中时不显示。由 LineWindow 写。</summary>
+    public int SelectionOrder { get; set; }
+
+    /// <summary>给选中视觉留的角标层。SetSelected 时由 PaintSelection 填充。</summary>
+    private readonly System.Windows.Controls.Border _selectionBadge = new()
+    {
+        CornerRadius = new CornerRadius(8),
+        Background = new SolidColorBrush(Color.FromRgb(0x0A, 0x84, 0xFF)),
+        Padding = new Thickness(6, 1, 6, 2),
+        HorizontalAlignment = HorizontalAlignment.Right,
+        VerticalAlignment = VerticalAlignment.Top,
+        Margin = new Thickness(0, 2, 2, 0),
+        Visibility = Visibility.Collapsed,
+        IsHitTestVisible = false,
+    };
+
+    private readonly System.Windows.Controls.TextBlock _selectionBadgeText = new()
+    {
+        Foreground = Brushes.White,
+        FontSize = 11,
+        Text = "1",
+    };
+
+    /// <summary>选中态视觉：右上角蓝底白字序号徽章（规划 3.4）。角标 L 形留待后续细化。</summary>
+    private void PaintSelection()
+    {
+        if (_isSelected)
+        {
+            _selectionBadgeText.Text = SelectionOrder.ToString();
+            _selectionBadge.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            _selectionBadge.Visibility = Visibility.Collapsed;
+        }
+    }
+
+    /// <summary>把多选徽章挂进视觉树（构造后由 LineWindow 调一次即可长期存在）。</summary>
+    public void AttachSelectionBadge()
+    {
+        _selectionBadge.Child = _selectionBadgeText;
+        if (!Body.Children.Contains(_selectionBadge)) Body.Children.Add(_selectionBadge);
+    }
 
     /// <summary>相框本体相对 PegView 的矩形；命中测试/拖拽都以它为准。</summary>
     public Rect FrameBounds
@@ -257,6 +348,60 @@ public partial class PegView : UserControl
 
         ApplyImageGeometry(shot.Image);
         RefreshPinned();
+
+        // 拖入成组的落点（v1.2.6 P2-1/P2-2）：只有图片相框接受"另一张图"落进来。
+        // 便笺拖出的是纯文本，语义上不能成组，所以不挂。
+        AllowDrop = true;
+        DragOver += OnPegDragOver;
+        DragLeave += OnPegDragLeave;
+        Drop += OnPegDrop;
+    }
+
+    /// <summary>本相框被另一张相框拖入并落下：交给绳层去成组（本类不直接改 store）。</summary>
+    /// <remarks>
+    /// 用单播委托而不是 event：PegView 在 RebuildPegs 里可能复用同一个实例，
+    /// 每次挂 event 都会多留一个订阅，几次下来同一次落点会触发多遍成组。
+    /// 与 <see cref="GroupMenuRequested"/> / <see cref="StackMenuRequested"/> 保持同一种写法。
+    /// </remarks>
+    public Action<Guid, Guid>? GroupDropHandler;
+
+    private void OnPegDragOver(object sender, DragEventArgs e)
+    {
+        var src = ShotDragService.ReadShotId(e.Data);
+        var ok = src is { } sid && sid != _shotId;
+        // 源 DoDragDrop 仅允许 Copy（防止资源管理器把缓存目录的临时文件移走），落点必须匹配 Copy。
+        e.Effects = ok ? DragDropEffects.Copy : DragDropEffects.None;
+        ApplyDropTarget(ok);
+        e.Handled = true;
+    }
+
+    private void OnPegDragLeave(object sender, DragEventArgs e) => ApplyDropTarget(false);
+
+    private void OnPegDrop(object sender, DragEventArgs e)
+    {
+        ApplyDropTarget(false);
+        var src = ShotDragService.ReadShotId(e.Data);
+        if (src is not { } sid || sid == _shotId)
+        {
+            e.Effects = DragDropEffects.None;
+            return;
+        }
+
+        e.Effects = DragDropEffects.Copy;
+        Log.Info($"相框落点成组 target={_shotId} source={sid}");
+        GroupDropHandler?.Invoke(_shotId, sid);
+        e.Handled = true;
+    }
+
+    /// <summary>
+    /// 落点预览：亮一圈强调色。
+    /// 只动可见性、不做缩放——悬停已经在改 HoverScale，两个动画叠在同一个属性上会互相打断。
+    /// </summary>
+    private void ApplyDropTarget(bool on)
+    {
+        var vis = on ? Visibility.Visible : Visibility.Collapsed;
+        if (DropHalo.Visibility == vis) return;
+        DropHalo.Visibility = vis;
     }
 
     /// <summary>
@@ -302,7 +447,9 @@ public partial class PegView : UserControl
             ApplyImageGeometry(Shot.Image);
         }
 
-        if (Shot.Pinned)
+        // v1.2.6：组内成员的 Pinned 是内部实现（防容量淘汰把组拆散），不是用户主动表达，
+        // 不该每张都挂一只橙色夹子——组本身已经是一个视觉单位。脱离组后才恢复钉住色。
+        if (Shot.Pinned && Shot.GroupId is null)
         {
             ClipRing.Background = PinnedClip;
             ClipRing.BorderBrush = PinnedClip;
@@ -329,11 +476,63 @@ public partial class PegView : UserControl
 
     // ---------------- 手势 ----------------
 
+    // v1.2.6 悬停预览：进入 140 ms 放大到 1.035，离开 180 ms 回落（进入快、离开从容）。
+    // 按下再乘 0.97 —— 反馈必须在按下当帧，不等抬起。
+    private const double HoverScaleUp = 1.035;
+    private const double PressScaleDown = 0.97;
+    private const int HoverInMs = 140;
+    private const int HoverOutMs = 180;
+    private const int PressMs = 90;
+
+    private bool _hovered;
+    private bool _pressDown;
+
+    /// <summary>
+    /// 按当前 hover / 按下状态重设缩放目标。
+    /// 用 <see cref="DoubleAnimation"/> 不带 From —— 它天然从**当前屏幕值**起算，
+    /// 所以来回扫指针、动画中途被打断都不会跳变（Apple 的可中断要求）。
+    /// </summary>
+    private void ApplyHoverScale(int ms)
+    {
+        var target = (_hovered ? HoverScaleUp : 1.0) * (_pressDown ? PressScaleDown : 1.0);
+        // 减少动画模式下 120ms 以上的过渡压到 60ms（按下/悬停的即时反馈不动）。
+        var anim = new DoubleAnimation(target, UI.Apple.Motion.Dur(ms))
+        {
+            EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut },
+            FillBehavior = FillBehavior.HoldEnd,
+        };
+        HoverScale.BeginAnimation(ScaleTransform.ScaleXProperty, anim);
+        HoverScale.BeginAnimation(ScaleTransform.ScaleYProperty, anim);
+    }
+
+    protected override void OnMouseEnter(MouseEventArgs e)
+    {
+        base.OnMouseEnter(e);
+        _hovered = true;
+        ApplyHoverScale(HoverInMs);
+    }
+
+    protected override void OnMouseLeave(MouseEventArgs e)
+    {
+        base.OnMouseLeave(e);
+        _hovered = false;
+        ApplyHoverScale(HoverOutMs);
+    }
+
     protected override void OnMouseLeftButtonDown(MouseButtonEventArgs e)
     {
         base.OnMouseLeftButtonDown(e);
         try
         {
+            // v1.2.5：Ctrl+单击 = 切换多选。命中即消费，不进入复制/拖拽手势。
+            if (Keyboard.Modifiers.HasFlag(ModifierKeys.Control))
+            {
+                CancelPress();
+                SelectionToggleRequested?.Invoke(Shot.Id);
+                e.Handled = true;
+                return;
+            }
+
             if (e.ClickCount >= 2)
             {
                 // 双击不等松开：本次按下不再参与单击复制或拖拽。
@@ -348,6 +547,9 @@ public partial class PegView : UserControl
             _dragged = false;
             _pressPoint = e.GetPosition(this);
             _pressed = true;
+            _pressDown = true;
+            // 按下当帧就给反馈：在 hover 的 1.035 基础上压掉 3%，90 ms 收完。
+            ApplyHoverScale(90);
             CaptureMouse();
             _longPress.Start();
         }
@@ -399,7 +601,8 @@ public partial class PegView : UserControl
 
             // 按下期间 store 可能已经把它淘汰：按 id 重新取，取不到就安静作罢。
             if (!TryResolveShot(out var shot)) return;
-            ShotDragService.Drag(this, shot.Id, _store, allowTempFile: _allowTempFiles);
+            var effects = ShotDragService.Drag(this, shot.Id, _store, allowTempFile: _allowTempFiles);
+            if (effects != DragDropEffects.None) DraggedOut?.Invoke(shot.Id, effects);
         }
         catch (Exception ex)
         {
@@ -421,6 +624,11 @@ public partial class PegView : UserControl
             _pressed = false;
             _dragged = false;
             _openOnPress = false;
+            if (_pressDown)
+            {
+                _pressDown = false;
+                ApplyHoverScale(_hovered ? HoverInMs : HoverOutMs);
+            }
             _longPress.Stop();
             ClearDragTilt();
             ReleaseMouseCapture();
@@ -465,6 +673,11 @@ public partial class PegView : UserControl
     {
         _longPress.Stop();
         _pressed = false;
+        if (_pressDown)
+        {
+            _pressDown = false;
+            ApplyHoverScale(_hovered ? HoverInMs : HoverOutMs);
+        }
         ClearDragTilt();
         if (IsMouseCaptured) ReleaseMouseCapture();
     }
@@ -660,7 +873,51 @@ public partial class PegView : UserControl
                 Placement = PlacementMode.MousePoint
             };
 
-            // 每次打开都按当前状态造一遍菜单：钉没钉住、还在不在架上都以 store 为准。
+            // ---- v1.2.5 叠放入口（选择集 ≥2 时置顶，规划 2.2）----
+            // LineWindow 持有选择集：有有效叠放动作就给高亮首项；
+            // 混杂类型时给禁用说明项（可见比隐藏更具解释性）。
+            var stackAction = StackMenuRequested?.Invoke(shot.Id);
+            if (stackAction is { } sa)
+            {
+                var stackItem = new MenuItem { Header = sa.Header, FontWeight = FontWeights.SemiBold };
+                stackItem.Click += (_, _) => sa.Run();
+                menu.Items.Add(stackItem);
+            }
+            else if (StackSelectionCount?.Invoke() is { } count && count >= 2)
+            {
+                var disabled = new MenuItem
+                {
+                    Header = "图片与便笺不能混叠",
+                    IsEnabled = false,
+                };
+                menu.Items.Add(disabled);
+            }
+
+            // ---- v1.2.6 组内成员：从组中取出（P1-2 的菜单入口）----
+            // 与「拖出组」同一个存储语义（DetachMember），剩 1 张自动解散，
+            // 所以两条路径不会出现"菜单拆了但组还在"和"拖出拆了但组不在"的分叉。
+            if (GroupMenuRequested?.Invoke(shot.Id) is { } gm)
+            {
+                var groupItem = new MenuItem { Header = gm.Header };
+                groupItem.Click += (_, _) => gm.Run();
+                menu.Items.Add(groupItem);
+            }
+
+            // ---- v1.2.5 多选段（菜单首组）----
+            if (_isSelected)
+            {
+                var unselectItem = new MenuItem { Header = "取消多选" };
+                unselectItem.Click += (_, _) => SelectionToggleRequested?.Invoke(Shot.Id);
+                menu.Items.Add(unselectItem);
+            }
+            else
+            {
+                var selectItem = new MenuItem { Header = "加入多选" };
+                selectItem.Click += (_, _) => SelectionToggleRequested?.Invoke(Shot.Id);
+                menu.Items.Add(selectItem);
+            }
+            menu.Items.Add(new Separator());
+
             var pinItem = new MenuItem { Header = shot.Pinned ? "取消钉住" : "钉住" };
             pinItem.Click += (_, _) => TogglePinned();
 
@@ -983,9 +1240,10 @@ public partial class PegView : UserControl
         var swaySettled = _pendulum.Step(dt);
         var pullSettled = _pullSpring.Step(dt);
 
-        // 滚动期抑制摆动（v0.3.2）：横向连续滚动时，相框的摆角如果照常积分，
-        // 会和滚动位移叠加成"抖成一片"。滚动期间把摆角快衰减到 0，
-        // 滚动停下后再自然恢复（_suppressSway 由 LineWindow 置位）。
+        // 滚动期摆动处理（v1.2.6 改写）：早先是"每帧乘 0.80 硬衰减到 0"，
+        // 结果是滚动时整排相框僵直不动，像被钉住——把"手里被推走"的感觉一起抹掉了。
+        // 现在改成：抑制期摆角 = 滚动倾角 ScrollTilt（由 LineWindow 按滚动速度给出，
+        // 上限 ±6°），单摆状态照常快衰减，等滚动停下再把倾角交还给单摆。
         if (_suppressSway)
         {
             var theta = _pendulum.Theta * 0.80;
@@ -995,13 +1253,21 @@ public partial class PegView : UserControl
             _pendulum.SetState(theta, omega);
         }
 
-        Sway.Angle = _pendulum.Theta * 180 / Math.PI;
+        var swayDeg = _suppressSway ? ScrollTilt : _pendulum.Theta * 180 / Math.PI;
+        Sway.Angle = swayDeg;
         Pull.Y = _pullSpring.Value;
-        UpdateShadowFromSway(_pendulum.Theta * 180 / Math.PI);
+        UpdateShadowFromSway(swayDeg);
 
-        _settled = swaySettled && pullSettled && (!_suppressSway || _pendulum.Theta == 0);
+        _settled = swaySettled && pullSettled &&
+                   (!_suppressSway || (Math.Abs(ScrollTilt) < 0.01 && _pendulum.Theta == 0));
         return _settled;
     }
+
+    /// <summary>
+    /// 滚动期倾角（度，正 = 顺时针）。由 <see cref="LineWindow"/> 每次滚动写入，
+    /// 抑制解除时会被当作单摆初值交还，所以视觉上不会有跳变。
+    /// </summary>
+    public double ScrollTilt { get; set; }
 
     /// <summary>
     /// 滚动进行中时置 true：抑制相框摆动，避免横向位移与 pendulum 互相搅乱。
@@ -1013,6 +1279,9 @@ public partial class PegView : UserControl
         set
         {
             if (_suppressSway == value) return;
+            // v1.2.6：解除抑制时把当前滚动倾角当单摆初值交还。
+            // 少了这一步，±6° 会在一帧内跳回单摆的自然角，看起来像"弹了一下"。
+            if (!value) _pendulum.SetState(ScrollTilt * Math.PI / 180, 0);
             _suppressSway = value;
             if (!value) RequestAnimation();   // 解除抑制后让 ticker 继续推进自然回摆
         }
@@ -1021,6 +1290,25 @@ public partial class PegView : UserControl
     private bool _suppressSway;
 
     /// <summary>摆动静止判定的只读快照，供 LineWindow 布局时参考。</summary>
+    /// <summary>是否在叠放组内（使用轻盈阴影，避免多张叠放时阴影堆成灰框并被硬裁切）。</summary>
+    private bool _isStackedMember;
+
+    /// <summary>由 StackPeg 控制：叠放成员改用轻盈阴影，非顶张隐藏夹子。</summary>
+    internal void SetStackedMemberStyle(bool stacked, bool showClip)
+    {
+        _isStackedMember = stacked;
+        ClipRing.Visibility = showClip ? Visibility.Visible : Visibility.Collapsed;
+        if (stacked)
+        {
+            FrameShadow.BlurRadius = 10;
+            FrameShadow.ShadowDepth = 3;
+            FrameShadow.Opacity = 0.16;
+            NoteShadow.BlurRadius = 10;
+            NoteShadow.ShadowDepth = 3;
+            NoteShadow.Opacity = 0.16;
+        }
+    }
+
     public bool IsSettled => _settled;
 
     /// <summary>
@@ -1053,9 +1341,18 @@ public partial class PegView : UserControl
         FrameShadow.Direction = angle < 0 ? 270 + 22 * ratio : 270 - 22 * ratio;
 
         // 深度/模糊/浓度：摆动是主项，下拽再叠一层"沉下去"的感觉。
-        FrameShadow.ShadowDepth = 5 + 16 * ratio + 8 * pullRatio;
-        FrameShadow.BlurRadius = 22 + 26 * ratio + 18 * pullRatio;
-        FrameShadow.Opacity = 0.42 + 0.18 * ratio - 0.20 * pullRatio;
+        if (_isStackedMember)
+        {
+            FrameShadow.ShadowDepth = 3 + 6 * ratio + 4 * pullRatio;
+            FrameShadow.BlurRadius = 10 + 8 * ratio + 6 * pullRatio;
+            FrameShadow.Opacity = 0.16 + 0.08 * ratio - 0.06 * pullRatio;
+        }
+        else
+        {
+            FrameShadow.ShadowDepth = 5 + 16 * ratio + 8 * pullRatio;
+            FrameShadow.BlurRadius = 22 + 26 * ratio + 18 * pullRatio;
+            FrameShadow.Opacity = 0.42 + 0.18 * ratio - 0.20 * pullRatio;
+        }
 
         // 便笺也要同步阴影：文本模式下相框 Collapsed，只有 NoteFrame 可见，否则便笺没有
         // 摆动/下拽的投影，看着像贴在屏幕上的纸片而不是挂在绳上的便笺。

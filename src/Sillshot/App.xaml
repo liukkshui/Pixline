@@ -2,4 +2,14 @@
              xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              ShutdownMode="OnExplicitShutdown">
+    <Application.Resources>
+        <ResourceDictionary>
+            <ResourceDictionary.MergedDictionaries>
+                <!-- v1.2.4 苹果设计令牌与组件库：全应用视觉/动效的唯一出处。
+                     所有界面的颜色、圆角、阴影、控件样式都从这里取，
+                     不允许界面内私自配色（界面内只允许放布局，不放视觉令牌）。 -->
+                <ResourceDictionary Source="UI/Apple/Theme.xaml"/>
+            </ResourceDictionary.MergedDictionaries>
+        </ResourceDictionary>
+    </Application.Resources>
 </Application>

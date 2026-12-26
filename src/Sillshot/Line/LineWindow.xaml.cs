@@ -46,19 +46,63 @@ public partial class LineWindow : Window
 
     private readonly ShotStore _store;
     private readonly Dictionary<Guid, PegView> _pegById = new();
+    private readonly Dictionary<Guid, StackPeg> _stackById = new();
     private readonly List<PegView> _ordered = new();
+
+    // ---- v1.2.5 批量多选 ----
+
+    /// <summary>多选集合（本屏范围的用户操作）。有序列表保留点选顺序 = 叠放后的组序。</summary>
+    private readonly List<Guid> _selection = new();
     private readonly RopeVisual _rope = new() { IsHitTestVisible = false };
     private readonly Spring _spring = new(-LineHeight) { Target = -LineHeight, Damping = 16 };
 
-    /// <summary>滚动过渡的横向弹簧：与条子滑动互不干扰，只负责相框那一下回弹。</summary>
-    private readonly Spring _scrollSlide = new(0) { Damping = 14, Stiffness = 150 };
-    private long _scrollSlideStart;
+    /// <summary>滚动过渡的横向弹簧：接近临界阻尼（ζ≈0.97），顺滑减速落位、不生硬回弹。</summary>
+    private readonly Spring _scrollSlide = new(0) { Damping = 28, Stiffness = 210 };
+    private double _lastSlotSpacing = 200;
+    private double _dragPreviewOffset;
+    private bool _ropeDragging;
+
+    /// <summary>翻页离场中的幽灵卡片：沿同一滑动弹簧继续滑出边缘并淡出缩放，避免凭空消失。</summary>
+    private sealed class ExitingMount
+    {
+        public required FrameworkElement View;
+        public double BaseLeft;
+    }
+    private readonly List<ExitingMount> _exitingMounts = new();
 
     /// <summary>
     /// 整排相框的过渡位移量（DIP）：越大越"跳"，越小越"滑"。
     /// v3.0 从 46 收到 44：滚一格只挪不到半个相框宽，滚轮切图更跟手。
     /// </summary>
     private const double ScrollSlideDistance = 44;
+
+    // ---- 滚动惯性（v1.2.6）----
+    //
+    // 三件事，全部复用上面那条 _scrollSlide 位移通道，不新开动画计时器：
+    //   1) 速度估算：用相邻两次滚轮的间隔折出"步/秒"，连滚越快位移越远（投影的离散版）。
+    //   2) 滚动倾角：整排相框按速度倾斜（上限 ±6°），替代原先"滚动期把摆角压成 0"的僵直感。
+    //   3) 橡皮筋：已经到边界还要推，位移按 o·D·0.55/(D+0.55|o|) 压缩——越推越硬。
+
+    /// <summary>滚动倾角上限（度）。超过 6° 就像牌被甩出去了，不像"被推着走"。</summary>
+    private const double MaxScrollTilt = 6;
+
+    /// <summary>单次"推到头"的过冲量（DIP），与 ScrollSlideDistance 同量级。</summary>
+    private const double RubberPush = 44;
+
+    /// <summary>过冲累积上限（DIP）：再推也不会更远，只更硬。</summary>
+    private const double RubberMax = 160;
+
+    /// <summary>平滑后的滚动速度（步/秒）；两次滚轮间隔 &gt; 400 ms 视为停顿，从 0 重算。</summary>
+    private double _scrollSpeed;
+
+    /// <summary>上一次滚轮的 TickCount64，用于折速度。</summary>
+    private long _lastScrollTick;
+
+    /// <summary>当前滚动倾角目标（度，正 = 顺时针）。</summary>
+    private double _scrollTilt;
+
+    /// <summary>上次重建时已知的条目 ID 集合：用来精确识别「真正新入队的截图/便笺」。</summary>
+    private readonly HashSet<Guid> _knownShotIds = new();
 
     /// <summary>
     /// 新进视口的相框的入场偏移（DIP）：从一侧轻滑进来，避免凭空闪现。
@@ -176,6 +220,7 @@ public partial class LineWindow : Window
             if (_closed) return;
             _swaySuppressed = false;
             foreach (var peg in _ordered) peg.SuppressSway = false;
+            foreach (var stack in _stackById.Values) stack.SuppressMembersSway(false);
         };
 
         // 「离开收起」：鼠标移出条子后启动 400ms 计时，tick 到点且鼠标确已不在条子上才收起；
@@ -237,6 +282,7 @@ public partial class LineWindow : Window
         // 首帧不是“新图落下”：先把基线种好，避免刚建好的窗口重播落下动画并空转 ticker。
         _lastCount = _store.Shots.Count;
         _lastNewestId = NewestShotId();
+        foreach (var s in _store.Shots) _knownShotIds.Add(s.Id);
         RebuildPegs();
     }
 
@@ -332,83 +378,184 @@ public partial class LineWindow : Window
     /// 顺序（v0.3.8 调整）：钉住的在前；组内**更早的在左、更新的在右**。
     /// 也就是说新内容从右边进来，符合"从左往右读时间"的直觉。
     /// </summary>
-    private void RebuildPegs()
+    private void RebuildPegs(int scrollStepDelta = 0)
     {
         if (_closed) return;
 
+        // v1.2.5：绳上条目分两类渲染——
+        //   独立条目 → 普通 PegView（现状不变）；
+        //   叠放组成员 → 每个 GroupId 一个 StackPeg 占一个挂载位（扑克牌叠/纵向展开）。
+        // 叠放组：按组内最早 CreatedAt 参与横向排序（组作为一个占位单位）。
+        var groups = _store.Shots
+            .Where(s => s.GroupId is not null)
+            .GroupBy(s => s.GroupId!.Value)
+            .Where(g => g.Count() >= 2)                  // 成员 <2 的组视为已散，退化独立渲染
+            .Select(g => (GroupId: g.Key, Members: g.OrderBy(s => s.GroupOrder).ToList(),
+                          Anchor: g.Min(s => s.CreatedAt), AnyPinned: g.Any(s => s.Pinned)))
+            .OrderByDescending(g => g.AnyPinned)
+            .ThenBy(g => g.Anchor)
+            .ToList();
+
+        // <2 成员的"散组"先解组回独立渲染（自动降级，规划 4.2），再收集独立条目 ordered，
+        // 避免幸存单张被 ordered 和 groups 双重排除而从绳子上消失。
+        var aliveGroupIds = new HashSet<Guid>(groups.Select(g => g.GroupId));
+        foreach (var shot in _store.Shots.Where(s => s.GroupId is not null &&
+                                                     !aliveGroupIds.Contains(s.GroupId.Value)))
+        {
+            shot.GroupId = null;
+            shot.GroupOrder = 0;
+        }
+
+        // 排序沿用"钉住优先、时间升序"；组成员按所属组的最早成员时间参与排序。
         var ordered = _store.Shots
             .Select((shot, index) => (Shot: shot, Index: index))
+            .Where(x => x.Shot.GroupId is null)          // 组成员不在横向排里单独占位
             .OrderByDescending(x => x.Shot.Pinned)
-            .ThenBy(x => x.Shot.CreatedAt)           // v0.3.8：时间升序 —— 早的在左
-            .ThenBy(x => x.Index)                    // 同一时刻：store 里靠前的算更早
+            .ThenBy(x => x.Shot.CreatedAt)
+            .ThenBy(x => x.Index)
             .Select(x => x.Shot)
             .ToList();
 
+        // 横向序列 = 独立条目 + 组占位，按排序键归并。
+        var slots = new List<(Guid? ShotId, Guid? GroupId, DateTime Key, bool Pinned)>();
+        foreach (var s in ordered) slots.Add((s.Id, null, s.CreatedAt, s.Pinned));
+        foreach (var g in groups) slots.Add((null, g.GroupId, g.Anchor, g.AnyPinned));
+        slots = slots.OrderByDescending(x => x.Pinned).ThenBy(x => x.Key).ToList();
+
         var newestId = NewestShotId();
 
-        // 视口分页：只有 [ViewOffset, ViewOffset+VisibleCount) 的条目被渲染，其余在绳上
-        // 但屏幕外（不创建 PegView，节约）。SetLength 顺带把 ViewOffset clamp 回合法范围。
+        // 视口分页：只有 [ViewOffset, ViewOffset+VisibleCount) 的占位被渲染。
         _viewport.VisibleCount = Math.Clamp(VisibleCount, 1, 20);
-        _viewport.SetLength(ordered.Count);
+        _viewport.SetLength(slots.Count);
 
-        // v0.3.6：新增内容后**自动跳到它**，用户不用手动翻。
-        // 只在「确实多了一张、且最新那张换了」时跳，避免删除/撤销/重钉时把视口乱带；
-        // 也只在条子可见时跳——截图期间条子是隐藏的，跳过去没有意义。
-        var grew = ordered.Count > _lastCount
-            && newestId != Guid.Empty
-            && newestId != _lastNewestId;
-        if (grew)
+        // 有真正新入队的截图/便笺时（不受叠放组槽位数变少或满容量淘汰影响），自动跳回最新一张所在页。
+        var hasNewNewest = scrollStepDelta == 0 && newestId != Guid.Empty && !_knownShotIds.Contains(newestId);
+        if (hasNewNewest)
         {
-            var newestIndex = ordered.FindIndex(s => s.Id == newestId);
+            var newestIndex = slots.FindIndex(x => x.ShotId == newestId);
             if (newestIndex >= 0 && _viewport.JumpToItem(newestIndex))
             {
+                _scrollSlide.JumpTo(0);
                 Log.Debug($"跳转到新图 index={newestIndex} viewOffset={_viewport.Offset}");
             }
         }
 
         var windowStart = _viewport.Offset;
-        var window = ordered.Skip(windowStart).Take(_viewport.Count).ToList();
+        var window = slots.Skip(windowStart).Take(_viewport.Count).ToList();
 
-        // 只拆真的离开视口（或不复存在）的相框；留下的复用实例，摆动/指针状态都不丢。
-        var keep = new HashSet<Guid>(window.Select(s => s.Id));
-        foreach (var id in _pegById.Keys.Where(k => !keep.Contains(k)).ToList())
+        var curOffset = _ropeDragging ? _dragPreviewOffset : _scrollSlide.Value;
+        var exitShift = scrollStepDelta * _lastSlotSpacing;
+        if (scrollStepDelta != 0)
         {
-            Stage.Children.Remove(_pegById[id]);
-            _pegById.Remove(id);
+            foreach (var m in _exitingMounts) m.BaseLeft -= exitShift;
         }
 
-        var newestZ = ordered.Count + 1;
-        _ordered.Clear();
-        for (var i = 0; i < window.Count; i++)
+        // 拆掉不再可见的挂载位（翻页时转为离场幽灵平滑滑出淡出，普通增删直接移除）。
+        var keepPeg = new HashSet<Guid>(window.Where(x => x.ShotId is not null).Select(x => x.ShotId!.Value));
+        foreach (var id in _pegById.Keys.Where(k => !keepPeg.Contains(k)).ToList())
         {
-            var shot = window[i];
-            if (!_pegById.TryGetValue(shot.Id, out var peg))
+            var peg = _pegById[id];
+            _pegById.Remove(id);
+            if (scrollStepDelta != 0 && IsVisible)
             {
-                peg = new PegView(shot, _store, AllowTempFiles, _options)
-                {
-                    Tone = _tone
-                };
-                // 相框自己发起动画（往下拽、松手回弹）时，条子得把 ticker 拉起来。
-                peg.AnimationNeeded += StartTicking;
-                _pegById.Add(shot.Id, peg);
-                Stage.Children.Add(peg);
+                var left = Canvas.GetLeft(peg);
+                if (double.IsNaN(left)) left = 0;
+                StartExitMount(peg, (left - curOffset) - exitShift);
             }
             else
             {
-                // store 是原地改 Shot.Pinned（不换对象），颜色得单独刷新。
-                peg.RefreshPinned();
+                Stage.Children.Remove(peg);
             }
+        }
+        var keepStack = new HashSet<Guid>(window.Where(x => x.GroupId is not null).Select(x => x.GroupId!.Value));
+        foreach (var id in _stackById.Keys.Where(k => !keepStack.Contains(k)).ToList())
+        {
+            var stack = _stackById[id];
+            _stackById.Remove(id);
+            if (scrollStepDelta != 0 && IsVisible)
+            {
+                var left = Canvas.GetLeft(stack);
+                if (double.IsNaN(left)) left = 0;
+                DetachStackPeg(stack, removeFromStage: false);
+                StartExitMount(stack, (left - curOffset) - exitShift);
+            }
+            else
+            {
+                DetachStackPeg(stack);
+            }
+        }
 
-            // 最新那张永远最上层：钉住的图排在左边，但不能盖住刚落下的新图。
-            Panel.SetZIndex(peg, shot.Id == newestId ? newestZ : ordered.Count - i);
-            _ordered.Add(peg);
+        var newestZ = slots.Count + 1;
+        _ordered.Clear();
+        _stackSlots.Clear();
+        _orderedMounts.Clear();
+        var slotIdx = 0;
+        foreach (var slot in window)
+        {
+            if (slot.ShotId is { } sid)
+            {
+                var shot = _store.Shots.First(s => s.Id == sid);
+                if (!_pegById.TryGetValue(sid, out var peg))
+                {
+                    peg = new PegView(shot, _store, AllowTempFiles, _options) { Tone = _tone };
+                    peg.AnimationNeeded += StartTicking;
+                    peg.SelectionToggleRequested += OnSelectionToggleRequested;
+                    peg.StackMenuRequested = GetStackMenuAction;
+                    peg.StackSelectionCount = () => _selection.Count;
+                    peg.GroupMenuRequested = GetGroupMenuAction;
+                    peg.GroupDropHandler = OnGroupDropRequested;
+                    peg.AttachSelectionBadge();
+                    _pegById.Add(sid, peg);
+                    Stage.Children.Add(peg);
+                }
+                else
+                {
+                    peg.RefreshPinned();
+                }
+                peg.SetSelected(_selection.Contains(sid));
+                Panel.SetZIndex(peg, sid == newestId ? newestZ : slots.Count - slotIdx);
+                _ordered.Add(peg);
+                _orderedMounts.Add(peg);
+            }
+            else if (slot.GroupId is { } gid)
+            {
+                var members = groups.First(g => g.GroupId == gid).Members;
+                if (!_stackById.TryGetValue(gid, out var stack))
+                {
+                    stack = new StackPeg(_store, members.Select(m => m.Id).ToList(), _options)
+                    {
+                        GroupId = gid,
+                        Tone = _tone,
+                        GroupMenuRequested = GetGroupMenuAction,
+                    };
+                    stack.StackDragRequested += OnStackDragRequested;
+                    stack.MemberDetached += OnStackMemberDetached;
+                    RegisterStackPeg(stack);
+                    _stackById.Add(gid, stack);
+                    Stage.Children.Add(stack);
+                    // v1.2.6：组和单张一样有落下摆动（一摞纸挂上绳子的手感）。
+                    if (IsVisible) stack.PlayDrop();
+                    // v1.2.5 加固：立即按显式尺寸强制测量+排列。
+                    // Canvas 的布局 pass 由窗口驱动,新子元素首帧前 ActualWidth=0;
+                    // 这里主动跑一遍,保证当帧即可见、可命中,不依赖下一帧布局。
+                    stack.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+                    stack.Arrange(new Rect(new Point(0, 0), new Size(stack.Width, stack.Height)));
+                }
+                else
+                {
+                    stack.RefreshMembers(members.Select(m => m.Id).ToList());
+                }
+                Panel.SetZIndex(stack, slots.Count - slotIdx);
+                _stackSlots.Add(stack);
+                _orderedMounts.Add(stack);
+            }
+            slotIdx++;
         }
 
         LayoutPegs();
 
-        // 只有“真的多了一张、而且最新那张换了、条子确实在屏幕上”才播落下；
-        // 删除/重钉/撤销旧图、以及截图期间往隐藏条子里加图都不甩。
-        if (IsVisible && ordered.Count > _lastCount && newestId != Guid.Empty && newestId != _lastNewestId)
+        // 只有"真正新入队"才播落下（组新成不播——组创建有自己的收牌动画语义）。
+        if (IsVisible && hasNewNewest)
         {
             if (_pegById.TryGetValue(newestId, out var newestPeg))
             {
@@ -417,8 +564,24 @@ public partial class LineWindow : Window
             }
         }
 
-        _lastCount = ordered.Count;
+        _lastCount = _store.Shots.Count;
         _lastNewestId = newestId;
+        _knownShotIds.Clear();
+        foreach (var s in _store.Shots) _knownShotIds.Add(s.Id);
+    }
+
+    /// <summary>本次布局渲染出来的叠放位（LayoutPegs 用）。</summary>
+    private readonly List<StackPeg> _stackSlots = new();
+
+    /// <summary>按 slots 归并顺序排列的混合挂载位（独立相框 + 叠放组），保证排布顺序与分页一致。</summary>
+    private readonly List<FrameworkElement> _orderedMounts = new();
+
+    /// <summary>展开/收起引起的组布局失效：重排挂载位（保留给旧调用点，现由 RegisterStackPeg 的委托承担）。</summary>
+    private void OnStackLayoutInvalidated()
+    {
+        if (_closed) return;
+        LayoutPegs();
+        StartTicking();
     }
 
     /// <summary>store 里“最新”的那张（创建时间最近；同一时刻取列表靠后的）。</summary>
@@ -437,7 +600,27 @@ public partial class LineWindow : Window
         var width = ActualWidth > 0 ? ActualWidth : Width;
         if (double.IsNaN(width) || width < 0) width = 0;
 
-        if (_ordered.Count == 0)
+        // v1.2.5：挂载位 = 独立相框 + 叠放组，严格按 _orderedMounts（slots 归并序）排布。
+        // ⚠ mountW 一律用 declared 尺寸——ActualWidth 在新元素首帧布局前恒为 0,
+        //   读它会把组宽算成 0、整排挤到同一个点("错位/点不开"的来源之一)。
+        var mounts = new List<(FrameworkElement View, double MountWidth, double MountHeight)>();
+        _stackSlots.Clear();
+        foreach (var el in _orderedMounts)
+        {
+            if (el is PegView peg)
+            {
+                mounts.Add((peg, peg.FrameBounds.Width + PegView.ShadowSide * 2, peg.Height));
+            }
+            else if (el is StackPeg stack && Stage.Children.Contains(stack))
+            {
+                _stackSlots.Add(stack);
+                mounts.Add((stack, stack.Width, stack.Height));
+                Log.Debug($"stack 挂载 group={stack.GroupId} size={stack.ActualWidth:0.#}x{stack.ActualHeight:0.#} " +
+                          $"declared={stack.Width:0.#}x{stack.Height:0.#} state={stack.State}");
+            }
+        }
+
+        if (mounts.Count == 0)
         {
             _rope.Layout(width, Array.Empty<double>());
             UpdateChrome();
@@ -446,47 +629,73 @@ public partial class LineWindow : Window
         }
 
         const double side = 24;
-        const double maxSpacing = 260;
-        var maxPeg = _ordered.Max(p => p.Width);
-        var usable = Math.Max(0, width - side * 2 - maxPeg);
+        var maxMount = mounts.Max(m => m.MountWidth);
+        var usable = Math.Max(0, width - side * 2 - maxMount);
+
+        // 展开的组需要横向呼吸空间：与相邻占位的最小间距放大（规划 5.1）。
+        var expandedBonus = mounts.Any(m => m.View is StackPeg { IsExpanded: true }) ? 60 : 0;
 
         // 空间不够时允许相框叠压（步长缩小），但绝不飞到屏幕外；空间富余时也不摊得太开。
-        var spacing = _ordered.Count > 1 ? Math.Min(maxSpacing, usable / (_ordered.Count - 1)) : 0;
-
+        const double maxSpacing = 260;
+        var spacing = mounts.Count > 1 ? Math.Min(maxSpacing, usable / (mounts.Count - 1)) : 0;
         // 整排水平居中，并在窄屏时保底间距，避免摆动时两两叠压。
-        var minSpacing = maxPeg * 1.2;
-        if (_ordered.Count > 1)
+        var minSpacing = maxMount * 1.2 + expandedBonus;
+        if (mounts.Count > 1)
         {
-            spacing = Math.Min(maxSpacing, Math.Max(minSpacing, usable / (_ordered.Count - 1)));
+            spacing = Math.Min(maxSpacing, Math.Max(minSpacing, usable / (mounts.Count - 1)));
+            _lastSlotSpacing = spacing;
         }
-        var rowWidth = (_ordered.Count - 1) * spacing + maxPeg;
+        else
+        {
+            _lastSlotSpacing = Math.Max(140, maxMount * 1.2);
+        }
+        var rowWidth = (mounts.Count - 1) * spacing + maxMount;
         var startX = Math.Max(side, (width - rowWidth) / 2);
 
-        var centers = new List<double>(_ordered.Count);
-        // 悬垂：挂载越多（weight 越大）绳子中段坠得越狠。所有挂载点按各自 x 用 SagAt
-        // 求 y 下坠，相框夹子中心和绳子折点同步下移，视觉上"绳子坠着相框一起沉"。
+        var centers = new List<double>(mounts.Count);
+        // 悬垂：挂载越多（weight 越大）绳子中段坠得越狠。
         var weight = _store.Shots.Count;
         var maxSag = SuspensionLine.MaxSag(width, weight, baseSag: 10, capacity: 100);
-        var sags = new double[_ordered.Count];
-        for (var i = 0; i < _ordered.Count; i++)
+        var sags = new double[mounts.Count];
+        for (var i = 0; i < mounts.Count; i++)
         {
-            var center = startX + maxPeg / 2 + i * spacing;
+            var (view, mountW, mountH) = mounts[i];
+            var center = startX + maxMount / 2 + i * spacing;
             centers.Add(center);
-            _ordered[i].CenterX = center;
-            Canvas.SetLeft(_ordered[i], center - _ordered[i].Width / 2);
 
-            // 该相框相对绳带水平位置的下坠量（抛物线：两端 0、中心最深）。
+            // v1.2.5 修复"错位"：ApplyScrollOffset 按每个相框自己的 CenterX 重算
+            // Canvas.Left，CenterX 没写就会全回到 0 基准——横向一滚叠放位和普通相框
+            // 就全部错位。挂载位统一回填 CenterX（StackPeg 也走同一通道）。
+            if (view is PegView pv) pv.CenterX = center;
+            if (view is StackPeg sp) sp.MountCenterX = center;
+
+            Canvas.SetLeft(view, center - mountW / 2);
+
+            // 展开组从挂载点纵向向下长出：顶部对齐绳锚，向下延伸由 StackPeg 自己的
+            // Height 承载（LayoutExpanded 已按窗口张数算好）。
+            var anchorInMount = PegView.ClipTop + PegView.ClipHeight / 2;
             sags[i] = SuspensionLine.SagAt(width / 2, maxSag, width, center);
-            // 相框整体下沉：夹子中心必须落在下沉后的绳子上。
-            // RopeVisual 的锚点 = AnchorY + sag；PegView 内夹子中心 = ClipTop + ClipHeight/2。
-            // 两边基准要一致，否则出现"绳子沉了、图没沉"的错位（之前写死 14 就差在这里）。
-            var anchorInPeg = PegView.ClipTop + PegView.ClipHeight / 2;
-            Canvas.SetTop(_ordered[i], RopeVisual.AnchorY + sags[i] - anchorInPeg);
+            Canvas.SetTop(view, RopeVisual.AnchorY + sags[i] - anchorInMount);
         }
 
         _rope.Layout(width, centers, sags);
         UpdateChrome();
         LogPegLayout(width);
+    }
+
+    /// <summary>从 Stage 上的现存 StackPeg 收集挂载位（含展开加高的实际高度）。</summary>
+    private void CollectStacks(List<(FrameworkElement View, double MountWidth, double MountHeight)> mounts)
+    {
+        foreach (var kv in _stackById)
+        {
+            var stack = kv.Value;
+            if (!Stage.Children.Contains(stack)) continue;
+            _stackSlots.Add(stack);
+            // mountW 用 declared：ActualWidth 在首帧布局前是 0,不能用。
+            mounts.Add((stack, stack.Width, stack.Height));
+            Log.Debug($"stack 挂载 group={kv.Key} size={stack.ActualWidth:0.#}x{stack.ActualHeight:0.#} " +
+                      $"declared={stack.Width:0.#}x{stack.Height:0.#} state={stack.State}");
+        }
     }
 
     /// <summary>相框数量或条子宽度变化时记一行，方便从日志核对“都在屏内”。</summary>
@@ -500,6 +709,206 @@ public partial class LineWindow : Window
             : 0;
         Log.Info($"line 相框布局 device={DeviceName} n={_ordered.Count} " +
                  $"width={width:0.##}dip right={right:0.##}dip");
+    }
+
+    // ---------------- v1.2.5 批量多选与叠放 ----------------
+
+    /// <summary>Ctrl+单击 / 菜单「加入/取消多选」：切换选择集并刷新徽章。</summary>
+    private void OnSelectionToggleRequested(Guid shotId)
+    {
+        if (_selection.Contains(shotId))
+        {
+            _selection.Remove(shotId);
+            RefreshSelectionBadges();
+            Log.Debug($"多选移除 n={_selection.Count}");
+            return;
+        }
+
+        _selection.Add(shotId);
+        RefreshSelectionBadges();
+        Log.Debug($"多选加入 n={_selection.Count}");
+    }
+
+    /// <summary>按选择集顺序刷新各相框的选中态与序号徽章。</summary>
+    private void RefreshSelectionBadges()
+    {
+        for (var i = 0; i < _selection.Count; i++)
+        {
+            if (_pegById.TryGetValue(_selection[i], out var peg))
+            {
+                peg.SelectionOrder = i + 1;
+                peg.SetSelected(true);
+            }
+        }
+        foreach (var kv in _pegById)
+        {
+            if (!_selection.Contains(kv.Key)) kv.Value.SetSelected(false);
+        }
+    }
+
+    /// <summary>清空多选并撤徽章。</summary>
+    private void ClearSelection()
+    {
+        _selection.Clear();
+        RefreshSelectionBadges();
+    }
+
+    /// <summary>
+    /// 叠放菜单动作：把当前选择集叠成一个组。
+    /// 校验（规划 4.1）：仅同类型可叠；混杂时提示但不打断选择——用户自己分桶再叠。
+    /// </summary>
+    private void StackSelection()
+    {
+        if (_selection.Count < 2)
+        {
+            ShowTransientHint("先选中至少两张再叠放");
+            return;
+        }
+
+        var members = _selection
+            .Select(id => _store.Shots.FirstOrDefault(s => s.Id == id))
+            .Where(s => s is not null)
+            .Cast<Shot>()
+            .ToList();
+
+        if (members.Select(m => m.Kind).Distinct().Count() > 1)
+        {
+            var images = members.Count(m => m.Kind == ShotKind.Image);
+            var notes = members.Count - images;
+            ShowTransientHint($"图片与便笺不能混叠：当前 {images} 张图 / {notes} 张便笺，请分开叠");
+            return;
+        }
+
+        var groupId = _store.Stack(_selection);
+        if (groupId is null)
+        {
+            ShowTransientHint("部分图片已被清理，无法叠放");
+            ClearSelection();
+            return;
+        }
+
+        ClearSelection();
+        Log.Info($"叠放完成 groupId={groupId} n={members.Count}");
+    }
+
+    /// <summary>
+    /// 一张相框被拖到另一张相框上：把两张叠成一组（v1.2.6 P2-1）。
+    ///
+    /// 两张都可能已经在别的组里，直接 Stack 会在旧组留下 GroupId 指向自己、
+    /// GroupOrder 却断档的成员。所以先各自从旧组里摘出来，再新建组。
+    /// </summary>
+    private void OnGroupDropRequested(Guid targetShotId, Guid sourceShotId)
+    {
+        try
+        {
+            if (targetShotId == sourceShotId) return;
+
+            foreach (var id in new[] { targetShotId, sourceShotId })
+            {
+                if (_store.Shots.FirstOrDefault(s => s.Id == id)?.GroupId is { } oldGroup)
+                    _store.DetachMember(oldGroup, id);
+            }
+
+            var groupId = _store.Stack(new[] { targetShotId, sourceShotId });
+            if (groupId is null)
+            {
+                ShowTransientHint("这两张无法叠放（可能已被清理）");
+                return;
+            }
+
+            RebuildPegs();
+            Log.Info($"拖入成组 group={groupId} target={targetShotId} source={sourceShotId}");
+        }
+        catch (Exception ex)
+        {
+            Log.Error($"拖入成组失败 target={targetShotId} source={sourceShotId}", ex);
+        }
+    }
+
+    /// <summary>把新造的 StackPeg 接进绳层（RebuildPegs 建组时调用）。</summary>
+    private void WireStackPeg(StackPeg stack)
+    {
+        RegisterStackPeg(stack);
+    }
+
+    /// <summary>
+    /// 右键已有多选集的相框时，菜单顶部出现「叠放这 N 张」入口。
+    /// 由 PegView.ShowMenu 在选择集 ≥2 时通过回调询问绳层（v1.2.5 规划 2.2）。
+    /// 返回 null 表示不显示该项（选择不足或类型混杂——混杂时由 UI 显禁用项）。
+    /// </summary>
+    public (int Count, string Header, Action Run)? GetStackMenuAction(Guid forShotId)
+    {
+        if (_selection.Count < 2) return null;
+        if (!_selection.Contains(forShotId)) return null;
+
+        var kinds = _selection
+            .Select(id => _store.Shots.FirstOrDefault(s => s.Id == id)?.Kind)
+            .Where(k => k is not null)
+            .Select(k => k!.Value)
+            .Distinct()
+            .ToList();
+        // 混杂：不给叠放项（PegView 层显禁用提示项）。
+        if (kinds.Count > 1) return null;
+
+        var kindText = kinds[0] == ShotKind.Image ? "图" : "便笺";
+        return (_selection.Count, $"叠放这 {_selection.Count} 张{kindText}", StackSelection);
+    }
+
+    /// <summary>
+    /// 组内成员的「从组中取出这一张」（v1.2.6 P1-2 的菜单入口）。
+    /// 与展开态把成员拖出去走同一个存储语义，剩下的自动上移补齐、剩 1 张自动解散。
+    /// </summary>
+    public (string Header, Action Run)? GetGroupMenuAction(Guid forShotId)
+    {
+        var shot = _store.Shots.FirstOrDefault(s => s.Id == forShotId);
+        if (shot?.GroupId is not { } gid) return null;
+        var members = _store.GetGroup(gid);
+        if (members.Count < 2) return null;
+
+        var left = members.Count - 1;
+        return ($"从组中取出这一张（剩 {left} 张）", () =>
+        {
+            var stillAlive = _store.DetachMember(gid, forShotId);
+            Log.Info($"菜单取出成员 group={gid} shot={forShotId} → {(stillAlive ? "组仍有效" : "组已解散")}");
+            RebuildPegs();
+        });
+    }
+
+    /// <summary>短暂提示气泡（类型隔离校验等），1.8s 自动消失，不需要用户点。</summary>
+    private void ShowTransientHint(string message)
+    {
+        var hint = new System.Windows.Controls.Border
+        {
+            Background = new SolidColorBrush(Color.FromArgb(0xE6, 0x1C, 0x1C, 0x22)),
+            BorderBrush = new SolidColorBrush(Color.FromArgb(0x40, 0xFF, 0xFF, 0xFF)),
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(10),
+            Padding = new Thickness(14, 8, 14, 8),
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Top,
+            Margin = new Thickness(0, 70, 0, 0),
+            Child = new System.Windows.Controls.TextBlock
+            {
+                Text = message,
+                Foreground = Brushes.White,
+                FontSize = 13,
+            },
+        };
+        Panel.SetZIndex(hint, int.MaxValue);
+        Root.Children.Add(hint);
+
+        var timer = new System.Windows.Threading.DispatcherTimer(System.Windows.Threading.DispatcherPriority.Background)
+        {
+            Interval = TimeSpan.FromMilliseconds(1800),
+        };
+        timer.Tick += (_, _) =>
+        {
+            timer.Stop();
+            var anim = new System.Windows.Media.Animation.DoubleAnimation(1, 0, TimeSpan.FromMilliseconds(200));
+            anim.Completed += (_, _) => Root.Children.Remove(hint);
+            hint.BeginAnimation(OpacityProperty, anim);
+        };
+        timer.Start();
     }
 
 
@@ -535,8 +944,17 @@ public partial class LineWindow : Window
     {
         try
         {
-            var restored = _store.Undo();
-            Log.Info(restored ? "撤销成功：恢复一张截图" : "撤销未生效：目标已被淘汰或已无可撤销项");
+            // v1.2.5：撤销栈顶若是一组的成员，按组恢复（撤销粒度 = 组）。
+            var groupRestored = _store.UndoGroup();
+            if (groupRestored > 0)
+            {
+                Log.Info($"撤销成功：恢复一个叠放组 n={groupRestored}");
+            }
+            else
+            {
+                var restored = _store.Undo();
+                Log.Info(restored ? "撤销成功：恢复一张截图" : "撤销未生效：目标已被淘汰或已无可撤销项");
+            }
         }
         catch (Exception ex)
         {
@@ -549,7 +967,9 @@ public partial class LineWindow : Window
 
     private void OnTrashDragOver(object sender, DragEventArgs e)
     {
-        e.Effects = _dragActive && ShotDragService.CurrentShotId is not null
+        // v1.2.5：单张与整组拖拽都接（垃圾桶按当前拖拽对象决定）。
+        e.Effects = _dragActive &&
+                    (ShotDragService.CurrentShotId is not null || ShotDragService.CurrentGroupId is not null)
             ? DragDropEffects.Copy
             : DragDropEffects.None;
         e.Handled = true;
@@ -559,13 +979,23 @@ public partial class LineWindow : Window
     {
         e.Handled = true;
         e.Effects = DragDropEffects.None;
+        if (!_dragActive) return;
+
+        // v1.2.5：整组拖入 → RemoveGroup（撤销粒度 = 组，一次 Ctrl+Z 全恢复）。
+        if (ShotDragService.CurrentGroupId is { } gid)
+        {
+            var removed = _store.RemoveGroup(gid);
+            e.Effects = DragDropEffects.Copy;
+            Log.Info($"拖入垃圾桶(整组) group={gid} 移除={removed} 可撤销={_store.CanUndo}");
+            return;
+        }
 
         var id = ShotDragService.CurrentShotId;
-        if (!_dragActive || id is null) return;
+        if (id is null) return;
 
-        var removed = _store.Remove(id.Value);
+        var removed1 = _store.Remove(id.Value);
         e.Effects = DragDropEffects.Copy;
-        Log.Info($"拖入垃圾桶 shot={id} 移除={removed} 可撤销={_store.CanUndo}");
+        Log.Info($"拖入垃圾桶 shot={id} 移除={removed1} 可撤销={_store.CanUndo}");
     }
 
     private void OnWindowDragOver(object sender, DragEventArgs e)
@@ -657,14 +1087,36 @@ public partial class LineWindow : Window
         //
         // v0.3.6：这是**唯一**的横向位移通道。早先还有个 EnterOffset 逐帧衰减，
         // 两条位移各自衰减、互相拉扯，就是"频繁滚动时动画打架"的根源，已移除。
-        var scrollSettled = _scrollSlide.Step(dt);
-        if (scrollSettled) _scrollSlide.JumpTo(0);
-        ApplyScrollOffset(_scrollSlide.Value);
+        var scrollSettled = _ropeDragging || _scrollSlide.Step(dt);
+        if (!_ropeDragging && scrollSettled)
+        {
+            _scrollSlide.JumpTo(0);
+        }
+        ApplyScrollOffset(_ropeDragging ? _dragPreviewOffset : _scrollSlide.Value);
+
+        // 滚动倾角跟随当前真实水平速度平滑衰减，停稳时自然回正到 0°，不再突兀跳变。
+        var targetTilt = _ropeDragging ? 0 : ScrollTiltFor(_scrollSlide.Velocity * 0.45);
+        if (Math.Abs(targetTilt - _scrollTilt) > 0.02 || Math.Abs(_scrollTilt) > 0.02)
+        {
+            var alpha = 1.0 - Math.Exp(-18.0 * Math.Clamp(dt, 0, 1.0 / 30.0));
+            _scrollTilt += (targetTilt - _scrollTilt) * alpha;
+            if (Math.Abs(_scrollTilt) < 0.03 && Math.Abs(targetTilt) < 0.03) _scrollTilt = 0;
+            foreach (var peg in _ordered) peg.ScrollTilt = _scrollTilt;
+            foreach (var stack in _stackById.Values) stack.SetScrollTilt(_scrollTilt);
+            if (Math.Abs(_scrollTilt) > 0) scrollSettled = false;
+        }
 
         var pegsSettled = true;
         foreach (var peg in _ordered)
         {
             if (!peg.StepSway(dt)) pegsSettled = false;
+        }
+
+        // v1.2.6：叠放组按真实单摆走同一条 tick 通道——组不自己起 DispatcherTimer，
+        // 否则两条时钟相位不同，组和单张会看出"两种摆动"。
+        foreach (var stack in _stackById.Values)
+        {
+            if (!stack.StepSway(dt)) pegsSettled = false;
         }
 
         // 滑入/滑出停稳还不算完：还有任何相框在摆、或滚动过渡没停，就要继续 tick。
@@ -733,6 +1185,7 @@ public partial class LineWindow : Window
         // 相框是重建/增删时新建的，它们不会继承旧状态，必须每次展开都刷一遍。
         _rope.Tone = tone;
         foreach (var peg in _ordered) peg.Tone = tone;
+        foreach (var stack in _stackById.Values) stack.Tone = tone;
 
         Log.Debug($"前景配色 applied device={DeviceName} mode={LineColorMode} -> {tone} pegs={_ordered.Count}");
     }
@@ -768,6 +1221,9 @@ public partial class LineWindow : Window
     public void SlideOut()
     {
         if (_closed) return;
+        // v1.2.5：绳收起前先把展开的叠放组折叠（规划 4.4 联动时序），
+        // 展开项不随绳一起伸出屏幕外。
+        CollapseExpandedStack(instant: true);
         IsOpen = false;
         _spring.Target = -LineHeight;
         StartTicking();
@@ -779,6 +1235,10 @@ public partial class LineWindow : Window
         // 继续积分只是白烧 CPU（频繁收起+呼出时这就是顿挫的来源）。
         // 直接把摆动冻结；下次展开由 PlayRevealSway 重新加载。
         foreach (var peg in _ordered) peg.FreezeSway();
+        // v1.2.5：展开态的叠放组同步冻结/复位——组内成员相框的 RenderTransform
+        // 由 StackPeg 管理，绳收起时不能让摆动残角把组身带歪。
+        foreach (var stack in _stackById.Values) stack.Freeze();
+        ClearExitingMounts();
     }
 
     /// <summary>
@@ -819,7 +1279,17 @@ public partial class LineWindow : Window
         var b = g.PhysicalBounds;
 
         // 竖直方向：从屏幕顶边到条子当前底缘（滑动中按 Slide.Y 算实际位置）。
-        var bottomPx = b.Top + (int)Math.Ceiling((LineHeight + Slide.Y) * g.Scale);
+        // v1.2.5：展开态叠放组会纵向长出 220 行高之外——光标停在展开组上时,
+        // 必须把它的高度算进底缘,否则 400ms 后绳子会连人带牌一起收走。
+        var lineHeight = LineHeight;
+        if (_expandedStack is { IsExpanded: true } expanded &&
+            Stage.Children.Contains(expanded))
+        {
+            var stackTop = Canvas.GetTop(expanded);
+            var stackBottom = stackTop + expanded.Height;
+            lineHeight = Math.Max(LineHeight, stackBottom + 8);
+        }
+        var bottomPx = b.Top + (int)Math.Ceiling((lineHeight + Slide.Y) * g.Scale);
 
         return cursor.Value.X >= b.Left && cursor.Value.X < b.Right
             && cursor.Value.Y >= b.Top && cursor.Value.Y < bottomPx;
@@ -831,6 +1301,8 @@ public partial class LineWindow : Window
         // 双重确认：计时走满 + 光标确实已不在条子上，才收起。
         if (_closed || !IsOpen) return;
         if (IsCursorInsideLine()) return;
+        // v1.2.5：OLE 拖拽是模态循环，光标会离开绳区——拖拽期间冻结自动收起。
+        if (ShotDragService.IsDragging) return;
         SlideOut();
     }
 
@@ -854,6 +1326,14 @@ public partial class LineWindow : Window
         // 宽限期长度来自设置（PegOptions.DwellMs）；_options 是构造时快照，
         // 改动设置后由 ScreenManager 重建窗口带入新值，故这里直接读即可。
         if (Environment.TickCount64 - _openedAtTick < _options.DwellMs) return;
+
+        // v1.2.5：OLE 拖拽（单张/整组）期间冻结自动收起——拖拽中光标必然离开绳区，
+        // 不冻结的话拖到一半绳子就滑走了。
+        if (ShotDragService.IsDragging)
+        {
+            _retractTimer.Stop();
+            return;
+        }
 
         if (IsCursorInsideLine())
         {
@@ -908,42 +1388,228 @@ public partial class LineWindow : Window
     // 这样滚动既不挡窗口其余区域，也保持 region 裁走的地方「点击穿透」的现有行为
     // （本窗口 WindowStyle=None 无系统标题栏按钮，但命中收紧到绳带同样安全）。
 
+    /// <summary>当前相邻槽位间距（DIP），供拖绳换算跟手步长。</summary>
+    internal double SlotSpacing => _lastSlotSpacing;
+
+    /// <summary>拖绳进行中：1:1 实时跟手位移（含到边界时的橡皮筋阻尼）。</summary>
+    internal void SetDragPreviewOffset(double px)
+    {
+        if (_closed) return;
+        _ropeDragging = true;
+        // 如果已到边界继续往外拽，套橡皮筋压缩，手感跟 iOS 一致。
+        var maxOffset = Math.Max(0, _viewport.Length - _viewport.VisibleCount);
+        var atStart = _viewport.Offset <= 0 && px > 0;
+        var atEnd = _viewport.Offset >= maxOffset && px < 0;
+        if (atStart || atEnd)
+        {
+            var d = Math.Max(60, Stage.ActualWidth * 0.5);
+            _dragPreviewOffset = RubberVisible(px, d);
+        }
+        else
+        {
+            _dragPreviewOffset = px;
+        }
+        ApplyScrollOffset(_dragPreviewOffset);
+    }
+
+    /// <summary>拖绳松手：把残余子格位移交给弹簧平滑回正到 0。</summary>
+    internal void EndDragPreview()
+    {
+        if (!_ropeDragging) return;
+        _ropeDragging = false;
+        if (Math.Abs(_dragPreviewOffset) > 0.5)
+        {
+            _scrollSlide.JumpTo(_dragPreviewOffset);
+            _scrollSlide.Target = 0;
+            StartTicking();
+        }
+        _dragPreviewOffset = 0;
+    }
+
     /// <summary>滚轮/拖绳/触摸板统一入口：偏移移 delta 步，动了才重建视口。</summary>
     public void ScrollBy(int delta)
     {
         if (_closed) return;
         var before = _viewport.Offset;
         _viewport.ScrollBy(delta);
-        if (_viewport.Offset == before) return;
 
-        // **先重建视口，再起过渡位移**。顺序不能反：
-        // 如果先起动画再重建，位移作用的还是即将被销毁的旧相框，新相框凭空出现、
-        // 旧相框带着位移消失 —— 这就是"频繁滚动时卡住不显示"的来源。
-        RebuildPegs();
+        if (_viewport.Offset == before)
+        {
+            // 到边界了：位置不动，但"推不动"这件事要有视觉反馈（v1.2.6）。
+            PlayRubberBand(delta);
+            return;
+        }
 
-        // 方向 d = 新 offset - 旧 offset（1=往后看，-1=往前看）。
-        // 内容应该往滚动方向的反方向滑一下，所以位移取 -d * 一段距离。
-        var d = _viewport.Offset > before ? 1 : -1;
+        // 记录翻页前可见的条目，用来给新进边缘的卡片做轻淡入与缩放浮现。
+        var prevPegs = new HashSet<Guid>(_pegById.Keys);
+        var prevStacks = new HashSet<Guid>(_stackById.Keys);
 
-        // 滚动期抑制相框摆动：连续快速滚动时，pendulum 的摆角会和横向位移叠加成抖动。
+        var stepDelta = _viewport.Offset - before;
+
+        // 先重建视口（离场卡片转为幽灵挂载，留存卡片的布局位置向左/右挪了 -stepDelta * spacing），
+        // 再立刻把相同大小、反方向的补偿位移加到 _scrollSlide，保持画面零跳变连续滑入新槽位。
+        RebuildPegs(scrollStepDelta: stepDelta);
+
+        TrackScrollSpeed();
         SuppressSwayDuringScroll();
 
-        // 只走**一条**横向过渡通道（_scrollSlide 弹簧）。
-        // 早先这里还额外给每个相框设 EnterOffset，两条位移各自衰减、速度不同，
-        // 在同一帧里互相拉扯——这就是"频繁滚动时动画打架"的根源。已经去掉。
-        PlayScrollSlide(-d);
+        // 连续滑移补偿：留存卡片在新槽位上叠加 +stepDelta * spacing，恰好落在翻页前的原屏坐标，
+        // 然后由临界阻尼弹簧平滑滑向 0（不再出现旧版"反向跳一下再弹回"的僵硬抽搐）。
+        var shift = stepDelta * _lastSlotSpacing;
+        if (_ropeDragging)
+        {
+            // 拖绳跨过格线时直接保持跟手连续，不重置弹簧。
+            ApplyScrollOffset(_dragPreviewOffset);
+        }
+        else
+        {
+            _scrollSlide.ShiftBy(shift, maxAbs: _lastSlotSpacing * 2.2);
+            _scrollSlide.Target = 0;
+            // 当帧立刻写一次偏移，避免 RebuildPegs 后到下一帧之间闪现一帧终点位置。
+            ApplyScrollOffset(_scrollSlide.Value);
+            StartTicking();
+        }
+
+        // 新进视口边缘的卡片自然淡入 + 轻缩放浮现（190ms），不再凭空硬闪。
+        FadeInNewMounts(prevPegs, prevStacks);
+    }
+
+    private void StartExitMount(FrameworkElement view, double baseLeft)
+    {
+        view.IsHitTestVisible = false;
+        Panel.SetZIndex(view, -100);
+
+        var mount = new ExitingMount { View = view, BaseLeft = baseLeft };
+        _exitingMounts.Add(mount);
+
+        var dur = Sillshot.UI.Apple.Motion.Dur(170);
+        var ease = new System.Windows.Media.Animation.CubicEase
+        {
+            EasingMode = System.Windows.Media.Animation.EasingMode.EaseOut,
+        };
+
+        // 独立相框同步轻微缩小（StackPeg 自身已有组合 RenderTransform，只做淡出避免冲突）。
+        if (view is PegView)
+        {
+            var scale = new ScaleTransform(1.0, 1.0);
+            view.RenderTransformOrigin = new Point(0.5, 0.25);
+            view.RenderTransform = scale;
+            var shrink = new System.Windows.Media.Animation.DoubleAnimation(1.0, 0.88, dur) { EasingFunction = ease };
+            scale.BeginAnimation(ScaleTransform.ScaleXProperty, shrink);
+            scale.BeginAnimation(ScaleTransform.ScaleYProperty, shrink);
+        }
+
+        var fade = new System.Windows.Media.Animation.DoubleAnimation(view.Opacity, 0.0, dur)
+        {
+            EasingFunction = ease,
+        };
+        fade.Completed += (_, _) =>
+        {
+            _exitingMounts.Remove(mount);
+            Stage.Children.Remove(view);
+        };
+        view.BeginAnimation(OpacityProperty, fade);
+    }
+
+    private void ClearExitingMounts()
+    {
+        if (_exitingMounts.Count == 0) return;
+        foreach (var m in _exitingMounts)
+        {
+            m.View.BeginAnimation(OpacityProperty, null);
+            Stage.Children.Remove(m.View);
+        }
+        _exitingMounts.Clear();
+    }
+
+    private void FadeInNewMounts(HashSet<Guid> prevPegs, HashSet<Guid> prevStacks)
+    {
+        var dur = Sillshot.UI.Apple.Motion.Dur(190);
+        var ease = new System.Windows.Media.Animation.CubicEase
+        {
+            EasingMode = System.Windows.Media.Animation.EasingMode.EaseOut,
+        };
+        foreach (var kv in _pegById)
+        {
+            if (prevPegs.Contains(kv.Key)) continue;
+            var peg = kv.Value;
+            peg.BeginAnimation(OpacityProperty,
+                new System.Windows.Media.Animation.DoubleAnimation(0, 1, dur) { EasingFunction = ease });
+
+            var scale = new ScaleTransform(0.88, 0.88);
+            peg.RenderTransformOrigin = new Point(0.5, 0.25);
+            peg.RenderTransform = scale;
+            var grow = new System.Windows.Media.Animation.DoubleAnimation(0.88, 1.0, dur) { EasingFunction = ease };
+            scale.BeginAnimation(ScaleTransform.ScaleXProperty, grow);
+            scale.BeginAnimation(ScaleTransform.ScaleYProperty, grow);
+        }
+        foreach (var kv in _stackById)
+        {
+            if (prevStacks.Contains(kv.Key)) continue;
+            kv.Value.BeginAnimation(OpacityProperty,
+                new System.Windows.Media.Animation.DoubleAnimation(0, 1, dur) { EasingFunction = ease });
+        }
     }
 
     /// <summary>
-    /// 滚动过渡：给整排相框一个短促的横向位移再弹回。
-    /// 用一个独立的 spring，和条子本身的滑动弹簧互不干扰。
-    /// 位移只写到 PegView 的 Canvas.Left，绳子完全不动。
+    /// 把这一次滚轮折进速度估计（步/秒）。两次间隔 &gt; 400 ms 直接判为停顿。
+    /// 用"快升慢降"的不对称平滑：加速立刻反映，减速留一点余韵，
+    /// 这样连滚三格和隔一秒滚三格的手感明显不同。
     /// </summary>
-    private void PlayScrollSlide(int direction)
+    private void TrackScrollSpeed()
     {
-        _scrollSlide.JumpTo(direction * ScrollSlideDistance);
+        var now = Environment.TickCount64;
+        var gap = now - _lastScrollTick;
+        _lastScrollTick = now;
+
+        var instant = gap is > 0 and <= 400 ? 1000.0 / gap : 0;
+        _scrollSpeed = instant > _scrollSpeed
+            ? instant
+            : _scrollSpeed * 0.65 + instant * 0.35;
+    }
+
+    /// <summary>
+    /// 滚动倾角公式（度）：内容水平速度 v（DIP/s，正 = 向右）→ 倾角。
+    /// 抽成 static 是为了让自检能直接验数值，不必造一个真实滚动。
+    /// </summary>
+    internal static double ScrollTiltFor(double v) => Math.Clamp(0.018 * v, -MaxScrollTilt, MaxScrollTilt);
+
+    /// <summary>
+    /// 橡皮筋可见位移：o = 累积过冲（DIP，带符号），d = 特征尺度（半舞台宽）。
+    /// visible = o·d·0.55/(d+0.55|o|) —— 单调递增、有界于 d，越推越硬。
+    /// </summary>
+    internal static double RubberVisible(double o, double d) => o * d * 0.55 / (d + 0.55 * Math.Abs(o));
+
+    /// <summary>按当前速度重算滚动倾角，并同步给普通相框与展开中的叠放成员。</summary>
+    private void UpdateScrollTilt(int direction)
+    {
+        // 内容水平速度（DIP/s，正 = 向右滑动），与 ApplyScrollOffset 的方向一致。
+        var v = -direction * Math.Max(_scrollSpeed, 1) * ScrollSlideDistance;
+        _scrollTilt = ScrollTiltFor(v);
+
+        foreach (var peg in _ordered) peg.ScrollTilt = _scrollTilt;
+        foreach (var stack in _stackById.Values) stack.SetScrollTilt(_scrollTilt);
+    }
+
+    /// <summary>
+    /// 橡皮筋：到边界继续滚轮时不再一帧瞬移（JumpTo），而是顺着内容应有的滑动方向（-dir）
+    /// 给弹簧一个带余量阻尼的速度脉冲（Kick），让整排卡片柔顺推开一小段再自然回弹。
+    /// </summary>
+    private void PlayRubberBand(int delta)
+    {
+        if (_ropeDragging) return;
+        // delta > 0 = 往右翻（内容应往左推，负方向）；delta < 0 = 往左翻（内容应往右推，正方向）。
+        var pushSign = delta > 0 ? -1.0 : 1.0;
+
+        // 越接近软墙（32 DIP），再推的增量越小，连续狂滚也不会越扯越远或生硬撞墙。
+        const double softCap = 32.0;
+        var displaced = Math.Max(0.0, _scrollSlide.Value * pushSign);
+        var headroom = Math.Max(0.15, 1.0 - displaced / softCap);
+
         _scrollSlide.Target = 0;
-        _scrollSlideStart = Environment.TickCount64;
+        _scrollSlide.Kick(pushSign * 620.0 * headroom);
+
+        SuppressSwayDuringScroll();
         StartTicking();
     }
 
@@ -963,6 +1629,20 @@ public partial class LineWindow : Window
             var padLeft = (peg.Width - bodyWidth) / 2;
             Canvas.SetLeft(peg, bodyLeft - padLeft + offset);
         }
+
+        // v1.2.5：叠放位走同一条位移通道——CenterX 已在 LayoutPegs 回填，
+        // 否则横向一滚叠放位停在原地、普通相框滑走，整排就"错位"了。
+        foreach (var stack in _stackById.Values)
+        {
+            if (!Stage.Children.Contains(stack)) continue;
+            Canvas.SetLeft(stack, stack.MountCenterX - stack.Width / 2 + offset);
+        }
+
+        // 离场幽灵卡片同步跟着同一条位移滑出边缘，零脱节。
+        foreach (var m in _exitingMounts)
+        {
+            Canvas.SetLeft(m.View, m.BaseLeft + offset);
+        }
     }
 
     /// <summary>
@@ -976,6 +1656,9 @@ public partial class LineWindow : Window
         {
             _swaySuppressed = true;
             foreach (var peg in _ordered) peg.SuppressSway = true;
+            // 展开中的叠放成员也一起进抑制：它们就挂在绳带上，
+            // 只压普通相框会让展开的那摞单独抖，两种节奏很明显。
+            foreach (var stack in _stackById.Values) stack.SuppressMembersSway(true);
         }
         _swayRelease.Stop();
         _swayRelease.Start();
@@ -991,7 +1674,8 @@ public partial class LineWindow : Window
     /// 所以只能靠 WheelHook 截获后按坐标判断归属。命中条件：
     /// 1) 条子可见且已展开（收起时不该吞滚轮）；
     /// 2) 光标落在本窗口所在显示器的水平范围内；
-    /// 3) 光标落在绳带那一条 y 带内（含当前滑动位移）。
+    /// 3) 光标落在绳带那一条 y 带内（含当前滑动位移），
+    ///    **或**落在某个展开态叠放组的纵向成员区内（v1.2.5：展开态滚轮 = 纵向预览）。
     /// </summary>
     public bool HitTestWheel(int physicalX, int physicalY)
     {
@@ -1003,6 +1687,12 @@ public partial class LineWindow : Window
 
         // 物理 → 窗口内 DIP：先减去窗口原点，再除以缩放。
         var dipY = (physicalY - b.Top) / g.Scale - Slide.Y;
+        var dipX = (physicalX - b.Left) / g.Scale;
+
+        // v1.2.5：展开态叠放组命中 → 该组吃这次滚轮（纵向预览）。
+        // 命中优先级高于绳带横向翻页（规划 4.6 路由总表）。
+        if (_expandedStack is { IsExpanded: true } && _expandedStack.HitTestExpand(dipX, dipY))
+            return true;
 
         // 绳带上下各留 2 DIP 容差，手感更宽容。
         return dipY >= RopeBandTop - 2 && dipY <= RopeBandBottom + 2;
@@ -1011,9 +1701,124 @@ public partial class LineWindow : Window
     /// <summary>全局滚轮钩子用：把一次滚轮转成本窗口的视口滚动。正增量=上滚=看更早的内容。</summary>
     public void TurnWheel(int delta)
     {
+        // v1.2.5：光标若在展开态叠放组的纵向成员区内，滚轮驱动该组的纵向预览
+        //（翻动 ExpandOffset），**不再**横向翻页；离开成员区后才恢复横向滚动。
+        if (_expandedStack is { IsExpanded: true } stack &&
+            HitTestExpandAtCursor(stack))
+        {
+            var moved = stack.TurnExpandWheel(delta);
+            Log.Debug($"叠放纵向预览 offset={stack.ExpandOffset}/{stack.MemberCount} " +
+                      $"hiddenBelow={stack.HiddenBelow}");
+            if (moved) StartTicking();
+            return;
+        }
+
         ScrollBy(delta > 0 ? -1 : 1);
         Log.Debug($"滚轮滚动 viewOffset={_viewport.Offset}/{_store.Shots.Count}");
     }
+
+    /// <summary>光标（物理坐标）当前是否落在展开组的纵向成员区内。</summary>
+    private bool HitTestExpandAtCursor(StackPeg stack)
+    {
+        var cursor = NativeMethods.CursorPhysical();
+        if (cursor is null) return false;
+        var g = Geometry;
+        var b = g.PhysicalBounds;
+        if (cursor.Value.X < b.Left || cursor.Value.X >= b.Right) return false;
+        var dipX = (cursor.Value.X - b.Left) / g.Scale;
+        var dipY = (cursor.Value.Y - b.Top) / g.Scale - Slide.Y;
+        return stack.HitTestExpand(dipX, dipY);
+    }
+
+    /// <summary>收起态下拽叠组 → 整组 OLE 拖出（规划 2.6）。</summary>
+    private void OnStackDragRequested(Guid groupId)
+    {
+        try
+        {
+            Sillshot.Services.ShotDragService.DragStack(this, groupId, _store, AllowTempFiles);
+        }
+        catch (Exception ex)
+        {
+            Log.Error($"整组拖出失败 group={groupId}", ex);
+        }
+    }
+
+    /// <summary>
+    /// 展开态成员被拖出且落点接收了数据：把它从组里摘掉，剩余成员上移补齐；
+    /// 摘到只剩 1 张时 store 侧自动解散整组，随后的 RebuildPegs 会把这个 StackPeg 撤掉。
+    /// </summary>
+    private void OnStackMemberDetached(Guid groupId, Guid shotId)
+    {
+        try
+        {
+            var alive = _store.DetachMember(groupId, shotId);
+            Log.Info($"叠放组摘成员 group={groupId} shot={shotId} 组仍有效={alive}");
+            RebuildPegs();
+        }
+        catch (Exception ex)
+        {
+            Log.Error($"摘成员失败 group={groupId} shot={shotId}", ex);
+        }
+    }
+
+    /// <summary>叠放组的事件处理器引用：拆组时必须按同一委托退订，否则换组后事件还挂着旧对象。</summary>
+    private readonly Dictionary<StackPeg, (Action Layout, Action Anim)> _stackHandlers = new();
+
+    /// <summary>当前展开的叠放组（多组互斥）。未展开时为 null。</summary>
+    private StackPeg? _expandedStack;
+
+    /// <summary>
+    /// 把一个 StackPeg 接进绳层：登记展开互斥、把动画请求转成 ticker。
+    /// 由 RebuildPegs 构造 StackPeg 时调用。
+    /// </summary>
+    public void RegisterStackPeg(StackPeg stack)
+    {
+        if (_stackHandlers.ContainsKey(stack)) return;   // 防重复订阅
+
+        Action anim = StartTicking;
+        Action layout = () =>
+        {
+            // 展开态登记互斥（同屏最多一个展开组）；收起态解除登记。
+            if (stack.IsExpanded)
+            {
+                if (!ReferenceEquals(_expandedStack, stack))
+                {
+                    if (_expandedStack is { IsExpanded: true } other) other.Collapse();
+                    _expandedStack = stack;
+                }
+            }
+            else if (ReferenceEquals(_expandedStack, stack))
+            {
+                _expandedStack = null;
+            }
+            if (_closed) return;
+            LayoutPegs();
+            StartTicking();
+        };
+
+        stack.AnimationNeeded += anim;
+        stack.LayoutInvalidated += layout;
+        _stackHandlers[stack] = (layout, anim);
+        stack.AttachTo(this);
+    }
+
+    /// <summary>拆掉一个 StackPeg：按登记的委托精确退订，可选是否立刻从视觉树移除。</summary>
+    private void DetachStackPeg(StackPeg stack, bool removeFromStage = true)
+    {
+        if (_stackHandlers.Remove(stack, out var h))
+        {
+            stack.AnimationNeeded -= h.Anim;
+            stack.LayoutInvalidated -= h.Layout;
+        }
+        stack.StackDragRequested -= OnStackDragRequested;
+        stack.MemberDetached -= OnStackMemberDetached;
+        if (removeFromStage) Stage.Children.Remove(stack);
+        if (ReferenceEquals(_expandedStack, stack)) _expandedStack = null;
+    }
+
+    /// <summary>收起当前展开的叠放组（绳收起/截图 Hide 用）。</summary>
+    public void CollapseExpandedStack(bool instant = false) =>
+        _expandedStack?.Collapse(instant);
 
     private void OnShelfMouseWheel(object sender, MouseWheelEventArgs e)
     {
@@ -1023,18 +1828,45 @@ public partial class LineWindow : Window
 
     private void OnShelfPreviewMouseDown(object sender, MouseButtonEventArgs e)
     {
-        // 只在绳带命中时启动拖绳；点在相框上交给 PegView 自己的手势。
+        // 只在绳带命中时启动拖绳；点在相框/叠放组上交给它自己的手势。
         if (e.LeftButton != MouseButtonState.Pressed) return;
-        if (e.OriginalSource is PegView) return;   // 点 PegView 不抢它的手势
+        if (IsInsidePeg(e.OriginalSource)) return;
+        // v1.2.5：叠放组自己吃左键（展开/整组拖出）。不拦的话，牌面正好压在绳带上，
+        // 拖绳会先把点击抢走，组永远收不到 MouseUp（"点了没反应"的第二个来源）。
+        if (IsInsideStack(e.OriginalSource)) return;
         var p = e.GetPosition(Root);
         if (!IsInRopeBand(p)) return;
         _shelf.OnDragStart(p);
     }
 
+    /// <summary>事件源是否落在某个 PegView 的子树里。</summary>
+    private static bool IsInsidePeg(object? source)
+    {
+        var d = source as DependencyObject;
+        while (d is not null)
+        {
+            if (d is PegView) return true;
+            d = VisualTreeHelper.GetParent(d);
+        }
+        return false;
+    }
+
+    /// <summary>事件源是否落在某个 StackPeg 的子树里。</summary>
+    private static bool IsInsideStack(object? source)
+    {
+        var d = source as DependencyObject;
+        while (d is not null)
+        {
+            if (d is StackPeg) return true;
+            d = VisualTreeHelper.GetParent(d);
+        }
+        return false;
+    }
+
     private void OnShelfPreviewMouseMove(object sender, MouseEventArgs e)
     {
         if (e.LeftButton != MouseButtonState.Pressed) return;
-        if (e.OriginalSource is PegView) return;
+        if (IsInsidePeg(e.OriginalSource) || IsInsideStack(e.OriginalSource)) return;
         var p = e.GetPosition(Root);
         if (p.Y < RopeBandTop || p.Y > RopeBandBottom) { _shelf.OnDragEnd(); return; }
         _shelf.OnDragMove(p);

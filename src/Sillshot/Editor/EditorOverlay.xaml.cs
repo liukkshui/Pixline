@@ -553,6 +553,7 @@ public partial class EditorOverlay : Window
         SizeChanged += (_, _) => InitializeView();
 
         PreviewKeyDown += OnPreviewKeyDown;
+        PreviewKeyUp += OnPreviewKeyUp;
 
         // v1.2.3：鼠标事件挂 CanvasHost（整窗口画布，无变换）——
         // 光标在图片外的黑边上也能拖动/缩放。滚轮走 Root 的隧道事件，
@@ -561,22 +562,17 @@ public partial class EditorOverlay : Window
         CanvasHost.MouseMove += OnInkMove;
         CanvasHost.MouseLeftButtonUp += OnInkUp;
         CanvasHost.MouseRightButtonUp += OnInkRightUp;
+        CanvasHost.MouseDown += OnInkAuxDown;
+        CanvasHost.MouseUp += OnInkAuxUp;
         Root.PreviewMouseWheel += OnInkWheel;
 
-        if (!OcrService.IsAvailable)
-        {
-            BtnOcr.IsEnabled = false;
-            BtnOcr.ToolTip = OcrService.AvailabilityText;
-        }
-        else
-        {
-            BtnOcr.ToolTip = $"识别图中文字（{OcrService.AvailabilityText}）";
-        }
-        if (!TranslationService.IsAvailable)
-        {
-            BtnTranslate.IsEnabled = false;
-            BtnTranslate.ToolTip = "翻译模型未安装（可在设置中下载）";
-        }
+        // 工具组按钮右键随时展开二级菜单；左键未激活时直接切入，已激活再点展开菜单。
+        ToolShapeMenu.MouseRightButtonUp += (_, e) => { BuildShapeMenu(); OpenMenuOf(ToolShapeMenu); e.Handled = true; };
+        ToolArrow.MouseRightButtonUp += (_, e) => { SelectTool(EditorTool.Arrow); BuildArrowMenu(); OpenMenuOf(ToolArrow); e.Handled = true; };
+        ToolPen.MouseRightButtonUp += (_, e) => { BuildPenMenu(); OpenMenuOf(ToolPen); e.Handled = true; };
+        ToolText.MouseRightButtonUp += (_, e) => { BuildTextMenu(); OpenMenuOf(ToolText); e.Handled = true; };
+        ToolCalloutMenu.MouseRightButtonUp += (_, e) => { BuildCalloutMenu(); OpenMenuOf(ToolCalloutMenu); e.Handled = true; };
+        ToolMeasureMenu.MouseRightButtonUp += (_, e) => { BuildMeasureMenu(); OpenMenuOf(ToolMeasureMenu); e.Handled = true; };
     }
 
     /// <summary>
@@ -640,6 +636,8 @@ public partial class EditorOverlay : Window
             // 适配：整图可见 + 居中。
             _zoom = Math.Clamp(Math.Min(hostW / pw, hostH / ph), MinZoom, MaxZoom);
             _viewOffset = new Point((hostW - pw * _zoom) / 2, (hostH - ph * _zoom) / 2);
+            _lastHostW = hostW;
+            _lastHostH = hostH;
             _viewInitialized = true;
             ApplyView();
             return;
@@ -707,23 +705,21 @@ public partial class EditorOverlay : Window
         Canvas.SetTop(Preview, _viewOffset.Y);
 
         RedrawInk(null, null);
-
-        // 译文覆盖层跟视图走（v1.2.3）：元素挂在独立 OverlayLayer 上，
-        // 不被 RedrawInk 清空，视图变了要按新 ImageDisplayRect 重定位。
-        if (_translationSourceLines is not null && _translationTargetLines is not null)
-        {
-            ShowTranslationOverlay(_translationSourceLines, _translationTargetLines);
-        }
+        UpdateStatusHint();
     }
 
     /// <summary>
-    /// 键盘快捷键：Ctrl+0 复位视图；+/- 缩放。
+    /// 键盘快捷键：Ctrl+0 适配窗口；Ctrl+1 100% 原图；+/- 缩放。
     /// </summary>
     private void HandleViewShortcuts(Key key)
     {
         if (key == Key.D0 && (Keyboard.Modifiers & ModifierKeys.Control) != 0)
         {
             ResetView();
+        }
+        else if (key == Key.D1 && (Keyboard.Modifiers & ModifierKeys.Control) != 0)
+        {
+            ZoomAt(1.0, new Point(CanvasHost.ActualWidth / 2, CanvasHost.ActualHeight / 2));
         }
         else if (key == Key.OemPlus || key == Key.Add)
         {
@@ -805,6 +801,36 @@ public partial class EditorOverlay : Window
         if (CanvasHost.IsMouseCaptured) CanvasHost.ReleaseMouseCapture();
     }
 
+    /// <summary>鼠标中键按下：任意工具下均可临时拖动画布平移。</summary>
+    private void OnInkAuxDown(object sender, MouseButtonEventArgs e)
+    {
+        if (e.ChangedButton != MouseButton.Middle || _dragging) return;
+        _middlePanning = true;
+        HandleHandDown();
+        CanvasHost.Cursor = Cursors.SizeAll;
+        e.Handled = true;
+    }
+
+    /// <summary>鼠标中键松手：结束临时平移并恢复当前工具光标。</summary>
+    private void OnInkAuxUp(object sender, MouseButtonEventArgs e)
+    {
+        if (e.ChangedButton != MouseButton.Middle || !_middlePanning) return;
+        _middlePanning = false;
+        HandleHandUp();
+        UpdateCanvasCursor();
+        e.Handled = true;
+    }
+
+    private bool _middlePanning;
+    private EditorTool? _spacePanRestoreTool;
+
+    // 各工具组上次选用的子工具，左键切入组时一键恢复，无需每次弹菜单。
+    private EditorTool _lastShapeTool = EditorTool.Shape;
+    private EditorTool _lastPenTool = EditorTool.Pen;
+    private EditorTool _lastTextTool = EditorTool.Text;
+    private EditorTool _lastCalloutTool = EditorTool.Highlight;
+    private EditorTool _lastMeasureTool = EditorTool.Distance;
+
     /// <summary>
     /// 画布点是否落在图片的显示矩形内（v1.2.3，含 1px 容差）。
     /// 视口边距可以拖动/缩放视图，但绘图工具不该在边距里起笔。
@@ -856,18 +882,31 @@ public partial class EditorOverlay : Window
     private void SelectTool(EditorTool tool)
     {
         _tool = tool;
+
+        // 记住各工具组上次选用的子工具
+        if (tool is EditorTool.Rect or EditorTool.Shape or EditorTool.Ellipse or EditorTool.Diamond)
+            _lastShapeTool = tool == EditorTool.Rect ? EditorTool.Shape : tool;
+        else if (tool is EditorTool.Pen or EditorTool.PenHighlight)
+            _lastPenTool = tool;
+        else if (tool is EditorTool.Text or EditorTool.SerialNumber)
+            _lastTextTool = tool;
+        else if (tool is EditorTool.Highlight or EditorTool.Spotlight or EditorTool.Bracket or EditorTool.Watermark)
+            _lastCalloutTool = tool;
+        else if (tool is EditorTool.Distance or EditorTool.Angle or EditorTool.Magnifier)
+            _lastMeasureTool = tool;
+
         SetToolButton(ToolHand, tool == EditorTool.Hand);
         SetToolButton(ToolSelect, tool == EditorTool.Select);
-        // v0.5.1：矩形/椭圆/菱形合并到「形状」二级菜单下的一个按钮。
-        // Rect（旧实现）与 Shape（新实现）在行为上等价，都归到同一个按钮高亮。
-        // v1.2.1：Bubble（思考气泡）入口已删，只余形状三件套。
         SetToolButton(ToolShapeMenu,
-            tool is EditorTool.Rect or EditorTool.Shape or EditorTool.Ellipse
-                or EditorTool.Diamond);
+            tool is EditorTool.Rect or EditorTool.Shape or EditorTool.Ellipse or EditorTool.Diamond);
         SetToolButton(ToolArrow, tool == EditorTool.Arrow);
-        SetToolButton(ToolPen, tool == EditorTool.Pen);
+        SetToolButton(ToolPen, tool is EditorTool.Pen or EditorTool.PenHighlight);
         SetToolButton(ToolMosaic, tool == EditorTool.Mosaic);
-        SetToolButton(ToolText, tool == EditorTool.Text);
+        SetToolButton(ToolText, tool is EditorTool.Text or EditorTool.SerialNumber);
+        SetToolButton(ToolCalloutMenu,
+            tool is EditorTool.Highlight or EditorTool.Spotlight or EditorTool.Bracket or EditorTool.Watermark);
+        SetToolButton(ToolMeasureMenu,
+            tool is EditorTool.Distance or EditorTool.Angle or EditorTool.Magnifier);
         SetToolButton(ToolSerial, tool == EditorTool.SerialNumber);
         SetToolButton(ToolHighlight, tool == EditorTool.Highlight);
         SetToolButton(ToolSpotlight, tool == EditorTool.Spotlight);
@@ -900,14 +939,48 @@ public partial class EditorOverlay : Window
             if (hadSelection) RedrawInk(null, null);
         }
 
-        // v1.2.1：手型用移动光标；涂抹类用十字；其余默认箭头。
-        CanvasHost.Cursor = tool switch
+        UpdateCanvasCursor();
+        UpdateStatusHint();
+    }
+
+    private void UpdateCanvasCursor()
+    {
+        CanvasHost.Cursor = _tool switch
         {
             EditorTool.Hand => Cursors.SizeAll,
             EditorTool.Mosaic or EditorTool.PenEraser
                 or EditorTool.PenFilter or EditorTool.PenHighlight => Cursors.Cross,
             _ => Cursors.Arrow,
         };
+    }
+
+    private void UpdateStatusHint()
+    {
+        if (Status is null) return;
+        var name = _tool switch
+        {
+            EditorTool.Hand => "手型平移",
+            EditorTool.Select => "选择（拖动/方向键微调，Shift 加选，Del 删除）",
+            EditorTool.Rect or EditorTool.Shape => "矩形（Shift 正方形）",
+            EditorTool.Ellipse => "椭圆（Shift 正圆）",
+            EditorTool.Diamond => "菱形（Shift 正菱形）",
+            EditorTool.Arrow => "箭头（Shift 水平/垂直/45°）",
+            EditorTool.Pen => "画笔",
+            EditorTool.PenHighlight => "荧光笔",
+            EditorTool.Mosaic => "马赛克",
+            EditorTool.Text => $"文字（字号 {_fontSize:0}，[/] 调节）",
+            EditorTool.SerialNumber => "序号（单击放置）",
+            EditorTool.Highlight => "矩形高亮（Shift 正方形）",
+            EditorTool.Spotlight => "聚光灯（Shift 正圆）",
+            EditorTool.Bracket => "括号包注",
+            EditorTool.Watermark => "水印（单击输入文字）",
+            EditorTool.Distance => "测距（Shift 0°/45°/90°）",
+            EditorTool.Angle => "测角（拖两次）",
+            EditorTool.Magnifier => "放大镜（Shift 正圆）",
+            _ => "编辑",
+        };
+        var pct = (int)Math.Round(_zoom * 100);
+        Status.Text = $"{name}  ·  {pct}%  ·  空格/中键平移  ·  Ctrl+C 复制  ·  Enter 完成";
     }
 
     /// <summary>滤镜种类循环按钮：点一次换下一个，ToolTip 显示当前种类中文名。</summary>
@@ -1237,8 +1310,10 @@ public partial class EditorOverlay : Window
     }
 
     private static void SetToolButton(Button b, bool active) =>
+        // v1.2.4：选中底色提高到 0x38（AppleIconButton 悬停是 0x2E）——
+        // 选中态必须明显压过悬停态，否则工具激活时用户分不清"选中的是哪个"。
         b.Background = active
-            ? new SolidColorBrush(Color.FromArgb(0x44, 0xFF, 0xFF, 0xFF))
+            ? new SolidColorBrush(Color.FromArgb(0x38, 0xFF, 0xFF, 0xFF))
             : Brushes.Transparent;
 
     // ---- v0.5.0 阶段四：选择工具 ----
@@ -1258,9 +1333,14 @@ public partial class EditorOverlay : Window
     //
     // 交互：点按钮弹出菜单，选中的形状直接成为当前工具。
 
-    /// <summary>点形状按钮：重建菜单并弹出。</summary>
+    /// <summary>点形状按钮：未在形状组时直接激活上次形状；已在形状组时再点展开菜单。</summary>
     private void OnOpenShapeMenu(object sender, RoutedEventArgs e)
     {
+        if (_tool is not (EditorTool.Rect or EditorTool.Shape or EditorTool.Ellipse or EditorTool.Diamond))
+        {
+            SelectTool(_lastShapeTool);
+            return;
+        }
         BuildShapeMenu();
         OpenMenuOf(ToolShapeMenu);
     }
@@ -1325,9 +1405,14 @@ public partial class EditorOverlay : Window
     // v1.2.1：马赛克按钮点击即用（不再是"遮挡与滤镜"菜单入口），
     // BuildMaskMenu 与 OnOpenMaskMenu 随 XAML 里的 ContextMenu 一并下线。
 
-    /// <summary>点「文字与序号」。</summary>
+    /// <summary>点「文字与序号」：未在该组时直接激活上次工具；已在组内时再点展开菜单。</summary>
     private void OnOpenTextMenu(object sender, RoutedEventArgs e)
     {
+        if (_tool is not (EditorTool.Text or EditorTool.SerialNumber))
+        {
+            SelectTool(_lastTextTool);
+            return;
+        }
         BuildTextMenu();
         OpenMenuOf(ToolText);
     }
@@ -1344,9 +1429,14 @@ public partial class EditorOverlay : Window
         AddAction(menu, "字号减小", () => OnFontDown(this, new RoutedEventArgs()));
     }
 
-    /// <summary>点「标注说明」：高亮 / 聚光灯 / 气泡 / 括号 / 水印。</summary>
+    /// <summary>点「标注说明」：未在该组时直接激活上次工具；已在组内时再点展开菜单。</summary>
     private void OnOpenCalloutMenu(object sender, RoutedEventArgs e)
     {
+        if (_tool is not (EditorTool.Highlight or EditorTool.Spotlight or EditorTool.Bracket or EditorTool.Watermark))
+        {
+            SelectTool(_lastCalloutTool);
+            return;
+        }
         BuildCalloutMenu();
         OpenMenuOf(ToolCalloutMenu);
     }
@@ -1365,9 +1455,14 @@ public partial class EditorOverlay : Window
         AddToolItem(menu, "水印（铺满整图，文字可自定义）", EditorTool.Watermark);
     }
 
-    /// <summary>点「测量与查看」。</summary>
+    /// <summary>点「测量与查看」：未在该组时直接激活上次工具；已在组内时再点展开菜单。</summary>
     private void OnOpenMeasureMenu(object sender, RoutedEventArgs e)
     {
+        if (_tool is not (EditorTool.Distance or EditorTool.Angle or EditorTool.Magnifier))
+        {
+            SelectTool(_lastMeasureTool);
+            return;
+        }
         BuildMeasureMenu();
         OpenMenuOf(ToolMeasureMenu);
     }
@@ -1412,12 +1507,14 @@ public partial class EditorOverlay : Window
         menu.Items.Add(item);
     }
 
-    /// <summary>点「箭头」：先选工具，再在同一次点击里把样式子项摆出来。</summary>
+    /// <summary>点「箭头」：未选箭头时直接激活；已是箭头再点（或右键）展开样式菜单。</summary>
     private void OnOpenArrowMenu(object sender, RoutedEventArgs e)
     {
-        // 主按钮的语义是「用箭头」，所以点击即激活工具；
-        // 头型/线型/形态作为该工具的属性放在菜单里。
-        SelectTool(EditorTool.Arrow);
+        if (_tool != EditorTool.Arrow)
+        {
+            SelectTool(EditorTool.Arrow);
+            return;
+        }
         BuildArrowMenu();
         OpenMenuOf(ToolArrow);
     }
@@ -1435,10 +1532,14 @@ public partial class EditorOverlay : Window
         AddAction(menu, "形态（直线/曲线/折线）…", () => { BuildArrowTypeMenu(); OpenMenuOf(BtnArrowType); });
     }
 
-    /// <summary>点「画笔」：激活画笔工具，并把画笔高亮作为同族选项列出。</summary>
+    /// <summary>点「画笔」：未在画笔组时直接激活上次画笔；已在组内再点（或右键）展开菜单。</summary>
     private void OnOpenPenMenu(object sender, RoutedEventArgs e)
     {
-        SelectTool(EditorTool.Pen);
+        if (_tool is not (EditorTool.Pen or EditorTool.PenHighlight))
+        {
+            SelectTool(_lastPenTool);
+            return;
+        }
         BuildPenMenu();
         OpenMenuOf(ToolPen);
     }
@@ -1549,7 +1650,11 @@ public partial class EditorOverlay : Window
         UpdateColorSelection();
     }
 
-    /// <summary>选中的色块加一圈白边高亮，其余淡边。</summary>
+    /// <summary>
+    /// 选中的色块：白色描边环 + 放大到 24（v1.2.4 动画化）。
+    /// 尺寸/描边都走 100ms Fast 动画（按下反馈在 down，不等 up）；
+    /// 未选中回落到 20 + 半透明细环。
+    /// </summary>
     private void UpdateColorSelection()
     {
         var swatches = new (Border Box, Color Color)[]
@@ -1566,12 +1671,30 @@ public partial class EditorOverlay : Window
         foreach (var (box, color) in swatches)
         {
             var selected = color == _color;
+
+            // 尺寸动画：选中 24、未选中 20，Spring 的临界阻尼近似（Fast 100ms EaseOut）
+            AnimateSize(box, selected ? 24 : 20);
+
             box.BorderThickness = new Thickness(selected ? 2 : 1);
             box.BorderBrush = new SolidColorBrush(selected
                 ? Color.FromArgb(0xFF, 0xFF, 0xFF, 0xFF)
-                : Color.FromArgb(0x66, 0xFF, 0xFF, 0xFF));
-            box.Width = box.Height = selected ? 22 : 20;
+                : Color.FromArgb(0x59, 0xFF, 0xFF, 0xFF));
         }
+    }
+
+    /// <summary>色板尺寸动画。宽度/高度两轴并行，不再瞬跳（v1.2.4）。</summary>
+    private static void AnimateSize(Border box, double target)
+    {
+        var w = new System.Windows.Media.Animation.DoubleAnimation(target, UI.Apple.Motion.Fast)
+        {
+            EasingFunction = UI.Apple.Motion.SettleEase,
+        };
+        var h = new System.Windows.Media.Animation.DoubleAnimation(target, UI.Apple.Motion.Fast)
+        {
+            EasingFunction = UI.Apple.Motion.SettleEase,
+        };
+        box.BeginAnimation(WidthProperty, w);
+        box.BeginAnimation(HeightProperty, h);
     }
 
     // ---------------- 坐标换算 ----------------
@@ -1594,9 +1717,8 @@ public partial class EditorOverlay : Window
     /// <summary>反方向：原图像素 → 画布坐标。</summary>
     private Point ToCanvasPoint(double px, double py)
     {
-        var (imgRect, _) = ImageDisplayRect();
-        var (sx, sy) = ScaleFactors();
-        return new Point(imgRect.X + px * sx, imgRect.Y + py * sy);
+        var (imgRect, scale) = ImageDisplayRect();
+        return new Point(imgRect.X + px * scale, imgRect.Y + py * scale);
     }
 
     private (double sx, double sy) ScaleFactors()
@@ -1688,16 +1810,22 @@ public partial class EditorOverlay : Window
 
         if (hitIndex >= 0)
         {
-            // Shift 点击 = 加选 / 减选（多选容器维护好了，批量编辑留 TODO）。
+            // Shift 点击 = 加选 / 减选；普通点击 = 单选（若已在多选集内，保持多选以便一起拖动）。
             var shift = (Keyboard.Modifiers & ModifierKeys.Shift) != 0;
-            if (shift && _selectedIndices.Contains(hitIndex))
+            if (shift)
             {
-                _selectedIndices.Remove(hitIndex);
-                _selectedIndex = _selectedIndices.Count > 0
-                    ? _selectedIndices.Min()      // 退化为集合里最小的那个，保持单选语义
-                    : -1;
+                if (_selectedIndices.Contains(hitIndex))
+                {
+                    _selectedIndices.Remove(hitIndex);
+                    _selectedIndex = _selectedIndices.Count > 0 ? _selectedIndices.Min() : -1;
+                }
+                else
+                {
+                    _selectedIndices.Add(hitIndex);
+                    _selectedIndex = hitIndex;
+                }
             }
-            else
+            else if (!_selectedIndices.Contains(hitIndex))
             {
                 SelectOnly(hitIndex);
             }
@@ -2263,8 +2391,8 @@ public partial class EditorOverlay : Window
 
     private void OnInkMove(object sender, MouseEventArgs e)
     {
-        // v1.2.1：手型平移不需要 _dragging 门（它有自己的 _panning 状态）。
-        if (_tool == EditorTool.Hand)
+        // v1.2.1：手型或中键临时平移不需要 _dragging 门（它们走独立的 _panning 状态）。
+        if (_panning || _tool == EditorTool.Hand)
         {
             HandleHandMove();
             return;
@@ -2320,7 +2448,52 @@ public partial class EditorOverlay : Window
             return;
         }
 
-        RedrawInk(null, p);
+        var constrained = ApplyShiftConstraint(_dragStart, p, _tool);
+        RedrawInk(null, constrained);
+    }
+
+    /// <summary>
+    /// 按住 Shift 时的几何约束：
+    /// - 矩形/椭圆/菱形/高亮/聚光灯/放大镜/滤镜框/橡皮框 → 锁 1:1 正方形/正圆
+    /// - 箭头/测距 → 吸附到 0° / 45° / 90° 方向
+    /// 预览与松手提交共用此函数，所见即所得。
+    /// </summary>
+    private static Point ApplyShiftConstraint(Point start, Point end, EditorTool tool)
+    {
+        if ((Keyboard.Modifiers & ModifierKeys.Shift) == 0) return end;
+
+        var dx = end.X - start.X;
+        var dy = end.Y - start.Y;
+
+        switch (tool)
+        {
+            case EditorTool.Rect:
+            case EditorTool.Shape:
+            case EditorTool.Ellipse:
+            case EditorTool.Diamond:
+            case EditorTool.Highlight:
+            case EditorTool.Spotlight:
+            case EditorTool.Magnifier:
+            case EditorTool.RectFilter:
+            case EditorTool.RectEraser:
+                var side = Math.Max(Math.Abs(dx), Math.Abs(dy));
+                return new Point(
+                    start.X + (dx >= 0 ? side : -side),
+                    start.Y + (dy >= 0 ? side : -side));
+
+            case EditorTool.Arrow:
+            case EditorTool.Distance:
+                var len = Math.Sqrt(dx * dx + dy * dy);
+                if (len < 1e-6) return end;
+                var angle = Math.Atan2(dy, dx);
+                var snapped = Math.Round(angle / (Math.PI / 4.0)) * (Math.PI / 4.0);
+                return new Point(
+                    start.X + len * Math.Cos(snapped),
+                    start.Y + len * Math.Sin(snapped));
+
+            default:
+                return end;
+        }
     }
 
     private void OnInkUp(object sender, MouseButtonEventArgs e)
@@ -2337,7 +2510,7 @@ public partial class EditorOverlay : Window
         _dragging = false;
         if (CanvasHost.IsMouseCaptured) CanvasHost.ReleaseMouseCapture();
 
-        var end = e.GetPosition(CanvasHost);
+        var end = ApplyShiftConstraint(_dragStart, e.GetPosition(CanvasHost), _tool);
         var startPx = ToSourcePixel(_dragStart);
         var endPx = ToSourcePixel(end);
 
@@ -2644,7 +2817,9 @@ public partial class EditorOverlay : Window
     /// </summary>
     private void PromptWatermark()
     {
-        var boxW = Math.Min(420.0, Math.Max(240.0, CanvasHost.Width - 120));
+        var hostW = CanvasHost.ActualWidth;
+        var hostH = CanvasHost.ActualHeight;
+        var boxW = Math.Min(420.0, Math.Max(240.0, hostW - 120));
         var box = new TextBox
         {
             Width = boxW,
@@ -2658,8 +2833,8 @@ public partial class EditorOverlay : Window
             ToolTip = "水印文字（回车确认，留空则用「仅供内部使用」）",
         };
 
-        var left = Math.Max(0, (CanvasHost.Width - boxW) / 2);
-        var top = Math.Max(0, CanvasHost.Height * 0.28);
+        var left = Math.Max(0, (hostW - boxW) / 2);
+        var top = Math.Max(0, hostH * 0.28);
         Canvas.SetLeft(box, left);
         Canvas.SetTop(box, top);
         InkLayer.Children.Add(box);
@@ -2847,7 +3022,7 @@ public partial class EditorOverlay : Window
     {
         var box = new TextBox
         {
-            Width = Math.Min(400, Math.Max(120, CanvasHost.Width - canvasPoint.X - 20)),
+            Width = Math.Min(400, Math.Max(120, CanvasHost.ActualWidth - canvasPoint.X - 20)),
             FontSize = 18,
             Padding = new Thickness(4),
             Background = Brushes.White,
@@ -2860,8 +3035,13 @@ public partial class EditorOverlay : Window
         InkLayer.Children.Add(box);
         box.Focus();
 
+        var closed = false;
+
         void Commit()
         {
+            if (closed) return;
+            closed = true;
+
             var text = box.Text.Trim();
             InkLayer.Children.Remove(box);
             if (text.Length == 0) return;
@@ -2872,10 +3052,17 @@ public partial class EditorOverlay : Window
             RedrawInk(null, null);
         }
 
+        void Dismiss()
+        {
+            if (closed) return;
+            closed = true;
+            InkLayer.Children.Remove(box);
+        }
+
         box.KeyDown += (_, ev) =>
         {
             if (ev.Key == Key.Enter) { Commit(); ev.Handled = true; }
-            else if (ev.Key == Key.Escape) { InkLayer.Children.Remove(box); ev.Handled = true; }
+            else if (ev.Key == Key.Escape) { Dismiss(); ev.Handled = true; }
         };
         box.LostFocus += (_, _) => Commit();
     }
@@ -3208,307 +3395,13 @@ public partial class EditorOverlay : Window
         BtnRedo.IsEnabled = _annotations.CanRedo;
     }
 
-    // ---------------- OCR / 翻译 ----------------
-
-    private async void OnOcr(object sender, RoutedEventArgs e)
-    {
-        var text = await RunOcrAsync("识别中…");
-        if (text is null) return;
-
-        // v1.2.2：自动复制改为设置开关（默认关——避免覆盖用户正在用的剪贴板）。
-        // App 启动时把静态读取的设置接到这里（见 AppSettingsBridge）。
-        if (AutoCopyAfterOcrEnabled)
-        {
-            try { Clipboard.SetText(text); } catch { /* 剪贴板被占用不是错误 */ }
-            Status.Text = $"已识别 {text.Length} 字（已复制到剪贴板）";
-        }
-        else
-        {
-            Status.Text = $"已识别 {text.Length} 字（结果窗可挑选拷贝）";
-        }
-
-        ShowTextResultWindow("识别结果", text);
-    }
-
-    /// <summary>
-    /// 「识字后自动复制」设置的进程内镜像（v1.2.2）。
-    /// 由 App 启动与设置保存时写入；编辑器不直接引用 App 单例，方便探针与测试。
-    /// </summary>
-    public static bool AutoCopyAfterOcrEnabled { get; set; }
-
-    /// <summary>
-    /// 翻译（v1.2.1，「译」字按钮）：OCR → 判定中文/非中文 → 自动译英/译中。
-    /// **v1.2.2 新增**：翻译完成后把译文**临时覆盖**到图上原文字的位置——
-    /// 每行一个底色贴条压住原文、译文写在上面，可读性直接拉满。
-    /// 再点一次「译」（或 Esc / 确认 / 取消）即整体消失，不进标注栈、不影响烘焙。
-    /// </summary>
-    private async void OnTranslate(object sender, RoutedEventArgs e)
-    {
-        if (!OcrService.IsAvailable) return;
-
-        // 再点一次 = 清掉覆盖层（开关语义）。
-        if (_translationOverlay is not null)
-        {
-            ClearTranslationOverlay();
-            Status.Text = "已清除译文覆盖";
-            return;
-        }
-
-        // ---- ① 识别（带行级几何，覆盖层定位用）----
-        Status.Text = "识别中…";
-        List<OcrService.OcrLine> ocrLines;
-        try
-        {
-            ocrLines = await OcrService.RecognizeWithGeometryAsync(_source).ConfigureAwait(true);
-        }
-        catch (Exception ex)
-        {
-            Log.Error("翻译前 OCR 失败", ex);
-            Status.Text = "识别失败";
-            return;
-        }
-
-        if (ocrLines.Count == 0)
-        {
-            Status.Text = "没识别到文字";
-            return;
-        }
-
-        var fullText = string.Join("\n", ocrLines.Select(l => l.Text));
-
-        // ---- ② 翻译 ----
-        Status.Text = "翻译中…";
-        string? translated;
-        try
-        {
-            translated = await TranslationService.TranslateAsync(fullText).ConfigureAwait(true);
-        }
-        catch (Exception ex)
-        {
-            Log.Error("编辑器翻译失败", ex);
-            Status.Text = "翻译失败";
-            return;
-        }
-
-        if (string.IsNullOrWhiteSpace(translated))
-        {
-            Status.Text = "翻译失败（模型未安装或推理出错）";
-            return;
-        }
-
-        // ---- ③ 覆盖层：按行切译文 → 贴回原行位置 ----
-        // 贪心解码的整段译文没有逐行对应关系，按原文行数**比例切分**：
-        // 译文按句读切成 N 段（N = 原文行数），行高足够就一一对应贴回。
-        var targetLines = SplitTranslation(translated, ocrLines.Count);
-        ShowTranslationOverlay(ocrLines, targetLines);
-
-        Status.Text = $"已翻译 {ocrLines.Count} 行（再点「译」或 Esc 清除覆盖）· 原文已复制";
-        try { Clipboard.SetText(translated); } catch { /* 剪贴板被占用不是错误 */ }
-    }
-
-    // ---------------- 译文覆盖层（v1.2.2） ----------------
-
-    /// <summary>覆盖层元素集合；null = 当前没有覆盖。不进标注栈、不参与烘焙。</summary>
-    private readonly List<UIElement>?[] _translationOverlayHolder = new List<UIElement>?[1];
-    private List<UIElement>? _translationOverlay => _translationOverlayHolder[0];
-
-    /// <summary>
-    /// 覆盖层的数据快照（v1.2.3）：视图缩放/平移后覆盖层要跟着重定位，
-    /// 没有这份数据就只能"视图一变译文消失"。挂在独立 OverlayLayer 上不被
-    /// RedrawInk 清空，所以必须在这里主动刷新。
-    /// </summary>
-    private List<OcrService.OcrLine>? _translationSourceLines;
-    private string[]? _translationTargetLines;
-
-    /// <summary>
-    /// 把整段译文切成 <paramref name="count"/> 份（按句读优先，退化为按长度均分）。
-    /// 每份对应原文一行。
-    /// </summary>
-    internal static string[] SplitTranslation(string translated, int count)
-    {
-        if (count <= 1) return new[] { translated };
-
-        // 优先按句读切（中英都认），切够 count 份就用；不够再按长度均分补齐。
-        var separators = new[] { '。', '！', '？', '；', '.', '!', '?', ';', '\n' };
-        var sentences = new List<string>();
-        var start = 0;
-        for (var i = 0; i < translated.Length; i++)
-        {
-            if (Array.IndexOf(separators, translated[i]) >= 0)
-            {
-                var seg = translated.Substring(start, i - start + 1).Trim();
-                if (seg.Length > 0) sentences.Add(seg);
-                start = i + 1;
-            }
-        }
-        if (start < translated.Length)
-        {
-            var tail = translated[start..].Trim();
-            if (tail.Length > 0) sentences.Add(tail);
-        }
-
-        if (sentences.Count >= count)
-        {
-            // 句子多于行数：把句子均匀合并成 count 份。
-            var merged = new string[count];
-            var per = (double)sentences.Count / count;
-            for (var i = 0; i < count; i++)
-            {
-                var from = (int)Math.Round(i * per);
-                var to = (int)Math.Round((i + 1) * per);
-                merged[i] = string.Join("", sentences[from..Math.Max(from + 1, to)]);
-            }
-            return merged;
-        }
-
-        // 句子不够：按长度均分整段译文。
-        var chunks = new string[count];
-        var size = (double)translated.Length / count;
-        for (var i = 0; i < count; i++)
-        {
-            var from = (int)Math.Round(i * size);
-            var to = (int)Math.Round((i + 1) * size);
-            chunks[i] = translated[from..Math.Max(from + 1, Math.Min(to, translated.Length))].Trim();
-        }
-        return chunks;
-    }
-
-    /// <summary>画覆盖层：每行一个不透明底条压住原文 + 译文文字，整体可一键清除。</summary>
-    private void ShowTranslationOverlay(List<OcrService.OcrLine> sourceLines, string[] translatedLines)
-    {
-        ClearTranslationOverlay();
-        _translationSourceLines = sourceLines;
-        _translationTargetLines = translatedLines;
-        var elements = new List<UIElement>();
-        var (imgRect, scale) = ImageDisplayRect();
-        if (imgRect.Width <= 0) return;
-
-        for (var i = 0; i < sourceLines.Count; i++)
-        {
-            var src = sourceLines[i];
-            var text = i < translatedLines.Length ? translatedLines[i] : "";
-            if (string.IsNullOrWhiteSpace(text)) continue;
-
-            // 原图像素 → 画布坐标（含缩放/平移，跟标注同一套换算）。
-            var x = imgRect.X + src.X * scale;
-            var y = imgRect.Y + src.Y * scale;
-            var w = Math.Max(24, src.Width * scale);
-            var h = Math.Max(14, src.Height * scale);
-
-            // 底条：不透明白底 + 圆角，压住原文（可读性的关键是不透明）。
-            var bg = new Border
-            {
-                Background = Brushes.White,
-                BorderBrush = new SolidColorBrush(Color.FromArgb(0x33, 0x00, 0x00, 0x00)),
-                BorderThickness = new Thickness(0.5),
-                CornerRadius = new CornerRadius(2),
-                Width = w,
-                Height = h,
-                IsHitTestVisible = false,
-            };
-            Canvas.SetLeft(bg, x);
-            Canvas.SetTop(bg, y);
-            elements.Add(bg);
-
-            // 译文文字：深色、按行高自适应字号、过宽自动缩小。
-            var fontSize = Math.Clamp(h * 0.72, 8, 42);
-            var tb = new TextBlock
-            {
-                Text = text,
-                Foreground = new SolidColorBrush(Color.FromRgb(0x1A, 0x1A, 0x1A)),
-                FontSize = fontSize,
-                FontWeight = FontWeights.Medium,
-                FontFamily = new FontFamily("Microsoft YaHei UI"),
-                MaxWidth = Math.Max(w, 40),
-                TextTrimming = TextTrimming.CharacterEllipsis,
-                IsHitTestVisible = false,
-            };
-            tb.LayoutTransform = new ScaleTransform(1, 1);
-            // 文字过长的兜底：按底条宽度粗略压字号（1 汉字 ≈ fontSize 宽）。
-            var estimate = text.Length * fontSize;
-            if (estimate > w * 1.05) tb.FontSize = Math.Max(7, fontSize * w / estimate * 1.05);
-
-            Canvas.SetLeft(tb, x + 2);
-            Canvas.SetTop(tb, y + (h - fontSize * 1.3) / 2);
-            elements.Add(tb);
-        }
-
-        foreach (var el in elements) OverlayLayer.Children.Add(el);
-        _translationOverlayHolder[0] = elements;
-    }
-
-    /// <summary>清掉译文覆盖层（换图 / 确认 / 取消 / Esc / 再点「译」都走这里）。</summary>
-    private void ClearTranslationOverlay()
-    {
-        if (_translationOverlay is null) return;
-        foreach (var el in _translationOverlay) OverlayLayer.Children.Remove(el);
-        _translationOverlayHolder[0] = null;
-        _translationSourceLines = null;
-        _translationTargetLines = null;
-    }
-
-    /// <summary>
-    /// OCR 公共路径：转状态、识别、空结果提示。
-    /// 返回 null 表示"没有可用的识别结果"（含失败），调用方直接 return。
-    /// </summary>
-    private async Task<string?> RunOcrAsync(string busyText)
-    {
-        if (!OcrService.IsAvailable) return null;
-
-        try
-        {
-            Status.Text = busyText;
-            var text = await OcrService.RecognizeAsync(_source).ConfigureAwait(true);
-            if (string.IsNullOrWhiteSpace(text))
-            {
-                Status.Text = "没识别到文字";
-                return null;
-            }
-            return text;
-        }
-        catch (Exception ex)
-        {
-            Log.Error("编辑器 OCR 失败", ex);
-            Status.Text = "识别失败";
-            return null;
-        }
-    }
-
-    /// <summary>识别/翻译共用的结果小窗（只读、可换行、可滚动、可挑选拷贝）。</summary>
-    private void ShowTextResultWindow(string title, string text)
-    {
-        var dlg = new Window
-        {
-            Title = title,
-            Width = 560,
-            Height = 380,
-            WindowStartupLocation = WindowStartupLocation.CenterOwner,
-            Owner = this,
-            Content = new TextBox
-            {
-                Text = text,
-                IsReadOnly = true,
-                TextWrapping = TextWrapping.Wrap,
-                AcceptsReturn = true,
-                Padding = new Thickness(8),
-                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
-            },
-        };
-        dlg.Show();
-    }
-
     // ---------------- 确认 / 取消 ----------------
 
     private void OnConfirm(object sender, RoutedEventArgs e) => Confirm();
     private void OnCancel(object sender, RoutedEventArgs e) => Cancel();
 
-    /// <summary>
-    /// 编辑确认（v1.2.2 补覆盖层清理）：烘焙只认标注栈，覆盖层不影响输出，
-    /// 但元素挂在 OverlayLayer 上，关窗前清掉避免残留引用。
-    /// </summary>
     private void Confirm()
     {
-        ClearTranslationOverlay();
         try
         {
             var baked = _annotations.Count == 0
@@ -3529,7 +3422,6 @@ public partial class EditorOverlay : Window
 
     private void Cancel()
     {
-        ClearTranslationOverlay();
         _result = null;
         Close();
     }
@@ -3601,23 +3493,87 @@ public partial class EditorOverlay : Window
             }
         }
 
+        if (e.Key == Key.Space && !e.IsRepeat && !_dragging && _tool != EditorTool.Hand)
+        {
+            _spacePanRestoreTool = _tool;
+            SelectTool(EditorTool.Hand);
+            e.Handled = true;
+            return;
+        }
+
         if (e.Key == Key.Escape)
         {
-            // v1.2.2：译文覆盖层优先——Esc 先清覆盖，再按才取消编辑。
-            if (_translationOverlay is not null)
-            {
-                ClearTranslationOverlay();
-                Status.Text = "已清除译文覆盖";
-                e.Handled = true;
-                return;
-            }
             Cancel();
             e.Handled = true;
         }
         else if (e.Key == Key.Enter) { Confirm(); e.Handled = true; }
         else if (e.Key == Key.Z && Keyboard.Modifiers == ModifierKeys.Control) { OnUndo(null!, null!); e.Handled = true; }
-        else if (e.Key == Key.Y && Keyboard.Modifiers == ModifierKeys.Control) { OnRedo(null!, null!); e.Handled = true; }
+        else if ((e.Key == Key.Y && Keyboard.Modifiers == ModifierKeys.Control)
+              || (e.Key == Key.Z && Keyboard.Modifiers == (ModifierKeys.Control | ModifierKeys.Shift)))
+        {
+            OnRedo(null!, null!);
+            e.Handled = true;
+        }
+        else if (e.Key == Key.C && Keyboard.Modifiers == ModifierKeys.Control)
+        {
+            CopyCurrentToClipboard();
+            e.Handled = true;
+        }
+        else if (Keyboard.Modifiers == ModifierKeys.None && TryHandleToolHotkey(e.Key))
+        {
+            e.Handled = true;
+        }
         else { HandleViewShortcuts(e.Key); }
+    }
+
+    private void OnPreviewKeyUp(object sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.Space && _spacePanRestoreTool is { } restore)
+        {
+            _spacePanRestoreTool = null;
+            if (_panning) HandleHandUp();
+            SelectTool(restore);
+            e.Handled = true;
+        }
+    }
+
+    /// <summary>单键快速切换高频工具（不在输入框且无修饰键时触发）。</summary>
+    private bool TryHandleToolHotkey(Key key)
+    {
+        switch (key)
+        {
+            case Key.V: SelectTool(EditorTool.Select); return true;
+            case Key.H: SelectTool(EditorTool.Hand); return true;
+            case Key.R: SelectTool(EditorTool.Shape); return true;
+            case Key.E: SelectTool(EditorTool.Ellipse); return true;
+            case Key.A: SelectTool(EditorTool.Arrow); return true;
+            case Key.P: SelectTool(EditorTool.Pen); return true;
+            case Key.M: SelectTool(EditorTool.Mosaic); return true;
+            case Key.T: SelectTool(EditorTool.Text); return true;
+            case Key.N: SelectTool(EditorTool.SerialNumber); return true;
+            case Key.OemOpenBrackets: OnFontDown(this, new RoutedEventArgs()); UpdateStatusHint(); return true;
+            case Key.OemCloseBrackets: OnFontUp(this, new RoutedEventArgs()); UpdateStatusHint(); return true;
+            default: return false;
+        }
+    }
+
+    /// <summary>Ctrl+C：把当前已烘焙的编辑结果直接复制到剪贴板（不关窗，便于中途粘贴）。</summary>
+    private void CopyCurrentToClipboard()
+    {
+        try
+        {
+            var baked = _annotations.Count == 0
+                ? _source
+                : AnnotationRenderer.Bake(_source, _annotations.Snapshot());
+            var output = ScaleDown(baked, OutputScale);
+            var ok = ClipboardService.TrySetImage(output);
+            Status.Text = ok ? "已复制当前编辑图到剪贴板" : "复制失败（剪贴板被占用）";
+        }
+        catch (Exception ex)
+        {
+            Log.Error("编辑器快捷复制失败", ex);
+            Status.Text = "复制失败";
+        }
     }
 
     /// <summary>当前是否有选中项（单选或多选任一成立）。</summary>

@@ -12,7 +12,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>Sillshot</AssemblyName>
     <RootNamespace>Sillshot</RootNamespace>
-    <Version>1.2.3</Version>
+    <Version>1.2.7</Version>
     <!-- exe 閺傚洣娆㈤張顒冮煩閵嗕椒鎹㈤崝锛勵吀閻炲棗娅掗妴浣圭垼妫版ɑ鐖柈鐣屾暏鏉╂瑤绔撮弸姘禈閺嶅洢鈧?-->
     <ApplicationIcon>Assets\Sillshot.ico</ApplicationIcon>
     <!-- WFO0003閿涙瓙inForms 閸掑棙鐎介崳銊ョ紦鐠侇喗濡?DPI 閹扮喓鐓℃禒?app.manifest 閹割亜鍩?         Application.SetHighDpiMode閵嗗倹婀版惔鏃傛暏閺?WPF閿涘湹inForms 娴犲懐鏁ゆ禍搴㈠閻╂﹢鈧氨鐓￠崶鐐垼閿涘绱?         PerMonitorV2 韫囧懘銆忛悽杈ㄧ閸楁洖锛愰弰搴礉鐠囥儱缂撶拋顔荤瑝闁倻鏁ら妴?-->
@@ -38,15 +38,6 @@
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\Sillshot.Core\Sillshot.Core.csproj" />
-  </ItemGroup>
-  <ItemGroup>
-    <!-- v1.2.2 离线 OCR 语言包：随构建复制到输出目录 tessdata\，安装程序整目录打包。
-         CopyToOutputDirectory 而不是 EmbeddedResource——Tesseract 按路径读文件。 -->
-    <None Include="Assets\tessdata\*.traineddata" CopyToOutputDirectory="PreserveNewest" LinkBase="tessdata\" />
-  </ItemGroup>
-  <ItemGroup>
-    <PackageReference Include="Microsoft.ML.OnnxRuntime" Version="1.20.1" />
-    <PackageReference Include="Tesseract" Version="5.2.0" />
   </ItemGroup>
 </Project>
 

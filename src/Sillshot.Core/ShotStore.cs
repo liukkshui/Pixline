@@ -117,10 +117,32 @@ public sealed class ShotStore
         var shot = _shots.FirstOrDefault(s => s.Id == id);
         if (shot is null) return false;
 
+        var groupId = shot.GroupId;
         _shots.Remove(shot);
         _bytes -= shot.ApproxBytes;
         _undo.Push(shot);
         while (_undo.Count > UndoDepth) _undo.TrimBottom();
+
+        if (groupId is { } gid)
+        {
+            var rest = _shots.Where(s => s.GroupId == gid).OrderBy(s => s.GroupOrder).ToList();
+            if (rest.Count < 2)
+            {
+                // 组剩不到 2 张：自动解散，连同被删条目的 GroupId 也清掉，避免 Undo 后变成单张孤立组。
+                shot.GroupId = null;
+                shot.GroupOrder = 0;
+                foreach (var s in rest)
+                {
+                    s.GroupId = null;
+                    s.GroupOrder = 0;
+                }
+            }
+            else
+            {
+                for (var i = 0; i < rest.Count; i++) rest[i].GroupOrder = i;
+            }
+        }
+
         Raise();
         return true;
     }
@@ -143,6 +165,33 @@ public sealed class ShotStore
         if (!_shots.SequenceEqual(before)) Raise();
         // 诚实回报：恢复后又被 Trim 挤掉时返回 false，调用方不能当成撤销成功。
         return _shots.Contains(shot);
+    }
+
+    /// <summary>
+    /// 移除整组的撤销恢复（v1.2.5）：把撤销栈顶**连续的同组条目**一次弹回并重建组关系。
+    /// 普通单张撤销仍走 <see cref="Undo"/>。返回恢复的成员数（0 = 无组可恢复）。
+    /// </summary>
+    public int UndoGroup()
+    {
+        if (_undo.Count == 0) return 0;
+        var gid = _undo.Peek().GroupId;
+        if (gid is null) return 0;
+
+        var restored = 0;
+        while (_undo.Count > 0 && _undo.Peek().GroupId == gid)
+        {
+            var shot = _undo.Pop();
+            _shots.Insert(InsertIndexFor(shot), shot);
+            _bytes += shot.ApproxBytes;
+            restored++;
+        }
+
+        if (restored > 0)
+        {
+            InvalidateGroupIndex();
+            Raise();
+        }
+        return restored;
     }
 
     public void SetPinned(Guid id, bool pinned)
@@ -229,7 +278,181 @@ public sealed class ShotStore
         return true;
     }
 
-    private void Raise() => Changed?.Invoke(this, EventArgs.Empty);
+    // ---------------- v1.2.5 批量叠放 ----------------
+
+    /// <summary>
+    /// 叠放组索引：GroupId → 组成员（按 GroupOrder 升序）。
+    /// 随每次 Changed 事件失效重建，调用方用 <see cref="GetGroup"/> 即取即用。
+    /// </summary>
+    private IReadOnlyDictionary<Guid, List<Shot>>? _groupIndex;
+
+    /// <summary>组数量（绳上同时存在几个叠放位）。</summary>
+    public int GroupCount
+    {
+        get { EnsureGroupIndex(); return _groupIndex!.Count; }
+    }
+
+    /// <summary>取一个组的成员（按组序升序）；组不存在或已散时返回空列表。</summary>
+    public IReadOnlyList<Shot> GetGroup(Guid groupId)
+    {
+        EnsureGroupIndex();
+        return _groupIndex!.TryGetValue(groupId, out var list) ? list : Array.Empty<Shot>();
+    }
+
+    /// <summary>组是否仍有效（成员 ≥2 且同类型）。</summary>
+    public bool IsGroupAlive(Guid groupId) => GetGroup(groupId).Count >= 2;
+
+    private void EnsureGroupIndex()
+    {
+        if (_groupIndex is not null) return;
+        var index = new Dictionary<Guid, List<Shot>>();
+        foreach (var shot in _shots)
+        {
+            if (shot.GroupId is not { } gid) continue;
+            if (!index.TryGetValue(gid, out var list))
+                index[gid] = list = new List<Shot>();
+            list.Add(shot);
+        }
+        // 组序排序：GroupOrder 升序（0 = 组顶）。
+        foreach (var list in index.Values) list.Sort((a, b) => a.GroupOrder - b.GroupOrder);
+        _groupIndex = index;
+    }
+
+    /// <summary>
+    /// 把一组条目叠成一个组（v1.2.5）。ids 按用户点选顺序传入：**最早点选的排组顶**。
+    ///
+    /// 校验（类型隔离硬约束）：
+    /// - 有效成员 < 2 → 返回 null（UI 层已拦，这里兜底）；
+    /// - Kind 混杂 → <see cref="ArgumentException"/>（防御性，UI 层已拦截不应触达）。
+    /// 组内条目全部强制 Pinned=true——组是用户显式整理物，等同钉住语义，防容量淘汰拆组。
+    /// 失效 id（已被淘汰）自动跳过并按实际成员重算。
+    /// </summary>
+    public Guid? Stack(IEnumerable<Guid> ids)
+    {
+        ArgumentNullException.ThrowIfNull(ids);
+
+        var members = new List<Shot>();
+        foreach (var id in ids)
+        {
+            var shot = _shots.FirstOrDefault(s => s.Id == id);
+            // 去重：调用方可能把同一个 id 传两次（拖入成组时"先摘旧组再新建组"就可能撞上），
+            // 不去重会造出一个只有 1 个真实成员的组，后续 DetachMember 的 ≥2 判定全部失真。
+            if (shot is not null && !members.Contains(shot)) members.Add(shot);
+        }
+
+        if (members.Count < 2) return null;
+        var kind = members[0].Kind;
+        if (members.Any(m => m.Kind != kind))
+            throw new ArgumentException("图片与便笺不能混叠（Stack 只接受同类型条目）", nameof(ids));
+
+        var groupId = Guid.NewGuid();
+        for (var i = 0; i < members.Count; i++)
+        {
+            members[i].GroupId = groupId;
+            members[i].GroupOrder = i;          // 点选顺序 = 组序，最早点选在顶
+            members[i].Pinned = true;           // 组随成员钉住，防淘汰拆组
+        }
+        InvalidateGroupIndex();
+        Raise();
+        LogStack($"stacked groupId={groupId} kind={kind} n={members.Count}");
+        return groupId;
+    }
+
+    /// <summary>
+    /// 拆开一个组：全部成员解组回独立条目，按各自 CreatedAt 时间序自然归位。
+    /// 组钉住状态保留（拆开 ≠ 取消钉住——用户没说要把图撤出防淘汰保护）。
+    /// 返回实际解除的成员数。
+    /// </summary>
+    public int Unstack(Guid groupId)
+    {
+        var members = GetGroup(groupId);
+        var n = 0;
+        foreach (var shot in members)
+        {
+            shot.GroupId = null;
+            shot.GroupOrder = 0;
+            n++;
+        }
+        if (n > 0)
+        {
+            InvalidateGroupIndex();
+            Raise();
+            LogStack($"unstacked groupId={groupId} n={n}");
+        }
+        return n;
+    }
+
+    /// <summary>
+    /// 移除整组：成员逐个按"单张移除"语义进撤销栈——撤销时按 (CreatedAt, Seq) 逆序
+    /// 弹回并**自动重组**（撤销粒度 = 组：一次 Ctrl+Z 恢复整摞牌）。
+    /// 返回是否真的移除了任何东西。
+    /// </summary>
+    public bool RemoveGroup(Guid groupId)
+    {
+        var members = GetGroup(groupId);
+        if (members.Count == 0) return false;
+
+        // 逆序弹栈前先记撤销顺序：Undo() 是逐张弹的，栈是 LIFO——
+        // 想让"最早点选的最后弹回"（保证组序还原），就按组序**正序**压栈。
+        var before = _shots.ToArray();
+        foreach (var shot in members)
+        {
+            _shots.Remove(shot);
+            _bytes -= shot.ApproxBytes;
+            _undo.Push(shot);
+            while (_undo.Count > UndoDepth) _undo.TrimBottom();
+        }
+        InvalidateGroupIndex();
+        if (!_shots.SequenceEqual(before)) Raise();
+        LogStack($"removed group groupId={groupId} n={members.Count} undoDepth={_undo.Count}");
+        return true;
+    }
+
+    /// <summary>
+    /// 把一个成员从组里摘出来（v1.2.6）：被拖走的单张恢复成独立条目。
+    /// 剩余成员重排 <see cref="Shot.GroupOrder"/>（0 = 组顶）；剩 1 张时整组自动解散，
+    /// 不留"单张假组"。返回组是否仍然有效（≥2 张）。
+    /// </summary>
+    public bool DetachMember(Guid groupId, Guid shotId)
+    {
+        var members = GetGroup(groupId);
+        var target = members.FirstOrDefault(s => s.Id == shotId);
+        if (target is null) return IsGroupAlive(groupId);
+
+        target.GroupId = null;
+        target.GroupOrder = 0;
+
+        var rest = members.Where(s => s.Id != shotId).ToList();
+        if (rest.Count < 2)
+        {
+            foreach (var shot in rest)
+            {
+                shot.GroupId = null;
+                shot.GroupOrder = 0;
+            }
+            InvalidateGroupIndex();
+            Raise();
+            LogStack($"detach member dissolved groupId={groupId} shot={shotId} rest={rest.Count}");
+            return false;
+        }
+
+        for (var i = 0; i < rest.Count; i++) rest[i].GroupOrder = i;
+        InvalidateGroupIndex();
+        Raise();
+        LogStack($"detach member groupId={groupId} shot={shotId} rest={rest.Count}");
+        return true;
+    }
+
+    /// <summary>撤销后如果栈顶连续弹回的是同组成员，自动重建组关系（撤销粒度=组的另一半）。</summary>
+    private void InvalidateGroupIndex() => _groupIndex = null;
+
+    private static void LogStack(string message) => System.Diagnostics.Debug.WriteLine($"[stack] {message}");
+
+    private void Raise()
+    {
+        InvalidateGroupIndex();
+        Changed?.Invoke(this, EventArgs.Empty);
+    }
 }
 
 internal static class StackExtensions
