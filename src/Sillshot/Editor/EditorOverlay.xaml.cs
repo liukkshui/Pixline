@@ -507,25 +507,25 @@ public partial class EditorOverlay : Window
         _source = shot;
         Preview.Source = shot;
 
-        // v1.2.1：独立窗口 + **默认横向铺满工作区**（用户要求）。
-        // 高度按图片比例给（夹在工作区 78% 内），小图不再被硬铺成满屏；
-        // 宽度一律吃满工作区（留 4% 边距），长截图和 dock 工具栏都有横向空间。
-        var wa = WorkAreaNearCursor();
+        // v1.2.1：独立窗口 + 默认横向铺满工作区；改用目标屏物理像素工作区 + SetWindowPos 精准居中，
+        // 避免混合 DPI 副屏下首次显示按主屏缩放换算错位。
+        var (workPx, scale) = UI.ScreenWorkArea.GetPhysicalWorkArea(null);
+        var waDipW = workPx.Width / scale;
+        var waDipH = workPx.Height / scale;
         var imgW = shot.PixelWidth * 96.0 / Math.Max(1.0, shot.DpiX);
         var imgH = shot.PixelHeight * 96.0 / Math.Max(1.0, shot.DpiY);
 
-        var maxW = Math.Max(MinEditorWidth, wa.Width * 0.96);
-        var maxH = Math.Max(MinEditorHeight, wa.Height * 0.92);
+        var maxW = Math.Max(MinEditorWidth, waDipW * 0.96);
+        var maxH = Math.Max(MinEditorHeight, waDipH * 0.92);
 
-        // 图片高度上限：窗口高 - 顶部/底部留白 - dock 工具栏呼吸空间。
-        // 图片可能被缩小（看不到全图）——这正是导航小窗存在的场景。
         var wantH = imgH * Math.Min(1.0, (maxW - 2 * EditorPadding) / imgW);
         wantH = Math.Min(wantH, maxH - 2 * EditorPadding - 140);
 
-        Width = maxW;
-        Height = Math.Clamp(wantH + 2 * EditorPadding + 90, MinEditorHeight, maxH);
-        Left = wa.Left + (wa.Width - Width) / 2;
-        Top = wa.Top + (wa.Height - Height) / 2;
+        var widthDip = maxW;
+        var heightDip = Math.Clamp(wantH + 2 * EditorPadding + 90, MinEditorHeight, maxH);
+        var dipBounds = new WindowBounds(0, 0, widthDip, heightDip, Math.Min(MinEditorWidth, widthDip), Math.Min(MinEditorHeight, heightDip));
+        var placement = WindowSizing.ToPhysicalCentered(workPx, scale, dipBounds);
+        UI.ScreenWorkArea.AttachPhysicalPlacement(this, placement);
 
         // v1.2.3：画布铺满窗口（dock 工具栏浮在图片上，不再让位挤压布局）。
         CanvasHost.Margin = new Thickness(0);
@@ -604,8 +604,12 @@ public partial class EditorOverlay : Window
         Closed += (_, _) =>
         {
             Topmost = false;
-            _finishedCallback?.Invoke(_result);
+            var result = _result;
+            var cb = _finishedCallback;
             _finishedCallback = null;
+            _frame = null;
+            _result = null;
+            cb?.Invoke(result);
         };
 
         Show();
@@ -2389,6 +2393,29 @@ public partial class EditorOverlay : Window
         e.Handled = true;
     }
 
+    // Retain every input point but rebuild the ink visual tree at most once
+    // per display interval. Mouse-up commits from the model, never the preview.
+    private System.Windows.Threading.DispatcherTimer? _inkRefresh;
+    private Action? _pendingInk;
+
+    private void QueueInkPreview(Action draw)
+    {
+        _pendingInk = draw;
+        if (_inkRefresh == null)
+        {
+            _inkRefresh = new System.Windows.Threading.DispatcherTimer(
+                System.Windows.Threading.DispatcherPriority.Render) { Interval = TimeSpan.FromMilliseconds(15) };
+            _inkRefresh.Tick += (_,_) =>
+            {
+                _inkRefresh.Stop();
+                var latest = _pendingInk;
+                _pendingInk = null;
+                if (_dragging && IsVisible) latest?.Invoke();
+            };
+        }
+        if (!_inkRefresh.IsEnabled) _inkRefresh.Start();
+    }
+
     private void OnInkMove(object sender, MouseEventArgs e)
     {
         // v1.2.1：手型或中键临时平移不需要 _dragging 门（它们走独立的 _panning 状态）。
@@ -2412,7 +2439,7 @@ public partial class EditorOverlay : Window
         {
             var sp = ToSourcePixel(p);
             _penPoints.Add(new Vec2(sp.X, sp.Y));
-            RedrawInk(_penPoints, null);
+            QueueInkPreview(() => RedrawInk(_penPoints, null));
             return;
         }
 
@@ -2420,7 +2447,7 @@ public partial class EditorOverlay : Window
         {
             var sp = ToSourcePixel(p);
             _mosaicPoints.Add(new Vec2(sp.X, sp.Y));
-            RedrawInk(null, null, _mosaicPoints);
+            QueueInkPreview(() => RedrawInk(null, null, _mosaicPoints));
             return;
         }
 
@@ -2428,7 +2455,7 @@ public partial class EditorOverlay : Window
         {
             var sp = ToSourcePixel(p);
             _penEraserPoints.Add(new Vec2(sp.X, sp.Y));
-            RedrawInk(null, null, null, _penEraserPoints);
+            QueueInkPreview(() => RedrawInk(null, null, null, _penEraserPoints));
             return;
         }
 
@@ -2436,7 +2463,7 @@ public partial class EditorOverlay : Window
         {
             var sp = ToSourcePixel(p);
             _penFilterPoints.Add(new Vec2(sp.X, sp.Y));
-            RedrawInk(null, null, null, null, _penFilterPoints);
+            QueueInkPreview(() => RedrawInk(null, null, null, null, _penFilterPoints));
             return;
         }
 
@@ -2444,7 +2471,7 @@ public partial class EditorOverlay : Window
         {
             var sp = ToSourcePixel(p);
             _penHighlightPoints.Add(new Vec2(sp.X, sp.Y));
-            RedrawInk(null, null, null, null, null, _penHighlightPoints);
+            QueueInkPreview(() => RedrawInk(null, null, null, null, null, _penHighlightPoints));
             return;
         }
 
@@ -2508,6 +2535,8 @@ public partial class EditorOverlay : Window
 
         if (!_dragging) return;
         _dragging = false;
+        _inkRefresh?.Stop();
+        _pendingInk = null;
         if (CanvasHost.IsMouseCaptured) CanvasHost.ReleaseMouseCapture();
 
         var end = ApplyShiftConstraint(_dragStart, e.GetPosition(CanvasHost), _tool);
@@ -3558,6 +3587,22 @@ public partial class EditorOverlay : Window
     }
 
     /// <summary>Ctrl+C：把当前已烘焙的编辑结果直接复制到剪贴板（不关窗，便于中途粘贴）。</summary>
+    private void OpenShapeOptions(object sender, RoutedEventArgs e) { BuildShapeMenu(); OpenMenuOf(ToolShapeMenu); }
+    private void OpenArrowOptions(object sender, RoutedEventArgs e) { BuildArrowMenu(); OpenMenuOf(ToolArrow); }
+    private void OpenPenOptions(object sender, RoutedEventArgs e) { BuildPenMenu(); OpenMenuOf(ToolPen); }
+    private void OpenTextOptions(object sender, RoutedEventArgs e) { BuildTextMenu(); OpenMenuOf(ToolText); }
+
+    private void CopyOutput(object sender, RoutedEventArgs e) => CopyCurrentToClipboard();
+    private void SaveOutput(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            var baked = _annotations.Count == 0 ? _source : AnnotationRenderer.Bake(_source, _annotations.Snapshot());
+            if (Sillshot.UI.AssetViewer.Save(this, ScaleDown(baked, OutputScale), null, $"窗拍-{DateTime.Now:yyyyMMdd-HHmmss}.png")) Status.Text = "已保存 PNG";
+        }
+        catch (Exception ex) { Log.Error("保存成品失败",ex); Status.Text="无法生成图片"; }
+    }
+
     private void CopyCurrentToClipboard()
     {
         try
@@ -3665,7 +3710,7 @@ public partial class EditorOverlay : Window
         if (targetW < 1 || targetH < 1) return src;
 
         var transformed = new TransformedBitmap(src, new ScaleTransform(scale, scale));
-        transformed.Freeze();
-        return transformed;
+        // Keep the small output independent of the full-resolution render target.
+        return BitmapRegion.Copy(transformed,new Int32Rect(0,0,transformed.PixelWidth,transformed.PixelHeight));
     }
 }

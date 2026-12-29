@@ -43,8 +43,9 @@ public static class WindowCaptureExclusion
         if (hwnd == IntPtr.Zero) return false;
 
         // 优先用「完全不可见」；老系统不支持时退到「黑块」
-        if (SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)) return true;
-        return SetWindowDisplayAffinity(hwnd, WDA_MONITOR);
+        // WDA_MONITOR only substitutes a black rectangle; it is not a clean capture.
+        return Environment.OSVersion.Version.Build >= 19041 &&
+            SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
     }
 
     /// <summary>取消排除（恢复成普通窗口）。</summary>

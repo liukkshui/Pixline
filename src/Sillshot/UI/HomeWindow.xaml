@@ -1,11 +1,12 @@
 <Window x:Class="Sillshot.UI.HomeWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:brand="clr-namespace:Sillshot.Interop"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="窗拍" Width="1208" Height="828"
-        MinWidth="960" MinHeight="620"
+        MinWidth="680" MinHeight="480"
         WindowStyle="None"
         AllowsTransparency="True"
-        WindowStartupLocation="CenterScreen"
+        WindowStartupLocation="Manual"
         FontFamily="Microsoft YaHei UI, Segoe UI"
         UseLayoutRounding="True"
         SnapsToDevicePixels="True"
@@ -13,7 +14,7 @@
 
     <WindowChrome.WindowChrome>
         <WindowChrome CaptionHeight="64"
-                      ResizeBorderThickness="20"
+                      ResizeBorderThickness="0"
                       GlassFrameThickness="0"
                       CornerRadius="0"/>
     </WindowChrome.WindowChrome>
@@ -65,30 +66,100 @@
             </Setter>
         </Style>
 
-        <!-- 历史 / 已编辑卡片 -->
+        <!-- 历史卡片：预览占满底层，信息、选择与操作独立叠放。 -->
         <Style x:Key="Card" TargetType="Border">
-            <Setter Property="Background" Value="White"/>
+            <Setter Property="Background" Value="{StaticResource SurfaceInsetBrush}"/>
             <Setter Property="CornerRadius" Value="14"/>
-            <Setter Property="BorderBrush" Value="#EBEBF0"/>
+            <Setter Property="BorderBrush" Value="#16000000"/>
             <Setter Property="BorderThickness" Value="1"/>
             <Setter Property="Margin" Value="0,0,14,14"/>
-            <Setter Property="Padding" Value="8"/>
-            <Setter Property="Effect">
-                <Setter.Value>
-                    <DropShadowEffect BlurRadius="10" ShadowDepth="2" Direction="270" Opacity="0.05" Color="#000000"/>
-                </Setter.Value>
-            </Setter>
+            <Setter Property="VerticalAlignment" Value="Top"/>
             <Style.Triggers>
                 <Trigger Property="IsMouseOver" Value="True">
-                    <Setter Property="BorderBrush" Value="#C7D9FA"/>
+                    <Setter Property="BorderBrush" Value="#96BFFA"/>
                 </Trigger>
             </Style.Triggers>
         </Style>
+        <Style x:Key="PillAction" TargetType="Button">
+            <Setter Property="Width" Value="42"/>
+            <Setter Property="Height" Value="28"/>
+            <Setter Property="FontSize" Value="12"/>
+            <Setter Property="Foreground" Value="{StaticResource TextPrimaryBrush}"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="Surface" CornerRadius="14" Background="Transparent">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Surface" Property="Background" Value="#E6F1FF"/>
+                                <Setter Property="Foreground" Value="#0067CC"/>
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="Surface" Property="Background" Value="#CFE5FF"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <DataTemplate x:Key="HistoryCardContent">
+            <Grid Background="Transparent">
+                <Border x:Name="PreviewSurface" CornerRadius="13" Background="Transparent" Cursor="Hand"/>
+                <Border x:Name="InfoPill" Background="#AE181C25" CornerRadius="12" Padding="7,0" Height="23"
+                        Margin="7,8,35,8" HorizontalAlignment="Left" VerticalAlignment="Top" IsHitTestVisible="False">
+                    <Viewbox StretchDirection="DownOnly">
+                        <StackPanel Orientation="Horizontal">
+                            <Path x:Name="EditedMark" Stroke="White" StrokeThickness="1.2" Margin="0,0,5,0"
+                                  VerticalAlignment="Center" Data="M1 11 L2 7.5 L8.5 1 L11 3.5 L4.5 10 Z M7 2.5 L9.5 5"/>
+                            <TextBlock x:Name="InfoLabel" FontSize="11" Foreground="White" VerticalAlignment="Center"/>
+                        </StackPanel>
+                    </Viewbox>
+                </Border>
+                <Border x:Name="SelectionPill" Margin="7,8" Width="23" Height="23"
+                        HorizontalAlignment="Right" VerticalAlignment="Top">
+                    <CheckBox x:Name="PickRecord" Style="{x:Null}" Cursor="Hand" ToolTip="选择 · Shift 连选">
+                        <CheckBox.Template>
+                            <ControlTemplate TargetType="CheckBox">
+                                <Grid Background="Transparent">
+                                    <Ellipse x:Name="Circle" Fill="#66000000" Stroke="White" StrokeThickness="1.6"/>
+                                    <Path x:Name="Tick" Stroke="White" StrokeThickness="2" StrokeLineJoin="Round"
+                                          HorizontalAlignment="Center" VerticalAlignment="Center" Visibility="Hidden"
+                                          Data="M0 4 L4 8 L12 0"/>
+                                </Grid>
+                                <ControlTemplate.Triggers>
+                                    <Trigger Property="IsMouseOver" Value="True">
+                                        <Setter TargetName="Circle" Property="Fill" Value="#AA007AFF"/>
+                                    </Trigger>
+                                    <Trigger Property="IsChecked" Value="True">
+                                        <Setter TargetName="Circle" Property="Fill" Value="{StaticResource AccentBrush}"/>
+                                        <Setter TargetName="Tick" Property="Visibility" Value="Visible"/>
+                                    </Trigger>
+                                </ControlTemplate.Triggers>
+                            </ControlTemplate>
+                        </CheckBox.Template>
+                    </CheckBox>
+                </Border>
+                <Border x:Name="ActionPill" Background="#F8FFFFFF" CornerRadius="18" Padding="3" Margin="4,9"
+                        HorizontalAlignment="Center" VerticalAlignment="Bottom">
+                    <Border.Effect><DropShadowEffect Color="#142036" Opacity="0.22" BlurRadius="9" ShadowDepth="2" Direction="270"/></Border.Effect>
+                    <StackPanel Orientation="Horizontal">
+                        <Button x:Name="CopyRecord" Style="{StaticResource PillAction}" Content="复制"/>
+                        <Rectangle Width="1" Height="12" Fill="#20000000"/>
+                        <Button x:Name="EditRecord" Style="{StaticResource PillAction}" Content="编辑"/>
+                        <Rectangle Width="1" Height="12" Fill="#20000000"/>
+                        <Button x:Name="SaveRecord" Style="{StaticResource PillAction}" Content="保存"/>
+                    </StackPanel>
+                </Border>
+            </Grid>
+        </DataTemplate>
 
         <!-- Apple 分段筛选按钮（三态互斥，置于浅灰胶囊槽内） -->
         <Style x:Key="FilterButton" TargetType="RadioButton">
             <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
-            <Setter Property="Padding" Value="16,6"/>
+            <Setter Property="Padding" Value="8,6"/>
             <Setter Property="FontSize" Value="12.5"/>
             <Setter Property="Foreground" Value="#6E6E73"/>
             <Setter Property="Cursor" Value="Hand"/>
@@ -104,13 +175,6 @@
                                 <Setter Property="Foreground" Value="#1D1D1F"/>
                             </Trigger>
                             <Trigger Property="IsChecked" Value="True">
-                                <Setter TargetName="B" Property="Background" Value="White"/>
-                                <Setter TargetName="B" Property="Effect">
-                                    <Setter.Value>
-                                        <DropShadowEffect BlurRadius="6" ShadowDepth="1" Direction="270"
-                                                          Opacity="0.09" Color="#000000"/>
-                                    </Setter.Value>
-                                </Setter>
                                 <Setter Property="Foreground" Value="#1D1D1F"/>
                                 <Setter Property="FontWeight" Value="SemiBold"/>
                             </Trigger>
@@ -128,6 +192,7 @@
         </Style>
     </Window.Resources>
 
+    <Grid>
     <Border x:Name="OuterFrame" Margin="14" CornerRadius="26"
             Background="#F5F5F7" BorderBrush="#D8D8E0" BorderThickness="1">
         <Border.Effect>
@@ -149,28 +214,9 @@
             </Grid.ColumnDefinitions>
 
             <!-- 左上角：纯黑晾衣绳图标（中心精准落在外圆角圆心 x=15+11=26, y=26） -->
-            <Viewbox Grid.Column="0" Width="22" Height="22"
-                     HorizontalAlignment="Left" VerticalAlignment="Center" Margin="15,0,0,0">
-                <Canvas Width="24" Height="24">
-                    <Path Stroke="#1D1D1F" StrokeThickness="2.2"
-                          StrokeStartLineCap="Round" StrokeEndLineCap="Round"
-                          Data="M 1.8,5.8 Q 12,10.6 22.2,5.8"/>
-                    <Rectangle Width="4.8" Height="7.8" RadiusX="1.2" RadiusY="1.2" Fill="#1D1D1F"
-                               Canvas.Left="3.2" Canvas.Top="8.2">
-                        <Rectangle.RenderTransform>
-                            <RotateTransform Angle="6" CenterX="2.4" CenterY="0"/>
-                        </Rectangle.RenderTransform>
-                    </Rectangle>
-                    <Rectangle Width="4.8" Height="8.2" RadiusX="1.2" RadiusY="1.2" Fill="#1D1D1F"
-                               Canvas.Left="9.6" Canvas.Top="9.6"/>
-                    <Rectangle Width="4.8" Height="7.8" RadiusX="1.2" RadiusY="1.2" Fill="#1D1D1F"
-                               Canvas.Left="16.0" Canvas.Top="8.2">
-                        <Rectangle.RenderTransform>
-                            <RotateTransform Angle="-6" CenterX="2.4" CenterY="0"/>
-                        </Rectangle.RenderTransform>
-                    </Rectangle>
-                </Canvas>
-            </Viewbox>
+            <Path Grid.Column="0" Width="22" Height="15" Stretch="Uniform"
+                  Data="{x:Static brand:BrandMark.Symbol}" Fill="{DynamicResource TextPrimaryBrush}"
+                  HorizontalAlignment="Left" VerticalAlignment="Center" Margin="15,0,0,0"/>
 
             <!-- 右上角极简窗口控制按钮 -->
             <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,15,0">
@@ -212,8 +258,25 @@
                     <RowDefinition Height="Auto"/>
                 </Grid.RowDefinitions>
 
-                <!-- 四个导航项（保持原顺序与样式） -->
-                <StackPanel Grid.Row="0" Margin="0,6,0,0">
+                <StackPanel Grid.Row="0" Margin="0,12,0,0">
+                    <Button x:Name="CaptureNow" Style="{StaticResource AppleButton}" Height="38"
+                            Margin="16,0,16,8" AutomationProperties.Name="截图" Click="OnQuickCapture" >
+                        <StackPanel Orientation="Horizontal">
+                            <Path Style="{StaticResource NavIcon}" Margin="0,0,8,0"
+                                  Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                  Data="M3 8V5Q3 3 5 3H8 M16 3H19Q21 3 21 5V8 M21 16V19Q21 21 19 21H16 M8 21H5Q3 21 3 19V16 M8 12H16 M12 8V16"/>
+                            <TextBlock VerticalAlignment="Center" Text="截图"/>
+                        </StackPanel>
+                    </Button>
+                    <Button x:Name="ScrollCaptureNow" Style="{StaticResource AppleButton}" Height="38"
+                            Margin="16,0,16,14" AutomationProperties.Name="长截图" Click="OnQuickCapture" Background="#DBEBFF" Foreground="#075FCA">
+                        <StackPanel Orientation="Horizontal">
+                            <Path Style="{StaticResource NavIcon}" Margin="0,0,8,0"
+                                  Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                  Data="M8 2H16Q19 2 19 5V19Q19 22 16 22H8Q5 22 5 19V5Q5 2 8 2Z M9 6H15 M12 10V18 M9 15L12 18L15 15"/>
+                            <TextBlock VerticalAlignment="Center" Text="长截图"/>
+                        </StackPanel>
+                    </Button>
                     <RadioButton x:Name="NavHistory" GroupName="Nav"
                                  Style="{StaticResource NavButton}"
                                  Checked="OnNavChanged" Tag="history">
@@ -223,6 +286,8 @@
                             <TextBlock Text="历史记录" VerticalAlignment="Center"/>
                         </StackPanel>
                     </RadioButton>
+                </StackPanel>
+                <StackPanel Grid.Row="1" Margin="0,0,0,14">
                     <RadioButton x:Name="NavGuide" GroupName="Nav"
                                  Style="{StaticResource NavButton}"
                                  Checked="OnNavChanged" Tag="guide">
@@ -230,15 +295,6 @@
                             <Path Style="{StaticResource NavIcon}"
                                   Data="M 4,5.5 C 4,4.7 4.7,4 5.5,4 H 11 C 11.6,4 12,4.4 12,5 V 19 C 12,18.4 11.6,18 11,18 H 5.5 C 4.7,18 4,17.3 4,16.5 Z M 20,5.5 C 20,4.7 19.3,4 18.5,4 H 13 C 12.4,4 12,4.4 12,5 V 19 C 12,18.4 12.4,18 13,18 H 18.5 C 19.3,18 20,17.3 20,16.5 Z"/>
                             <TextBlock Text="使用指南" VerticalAlignment="Center"/>
-                        </StackPanel>
-                    </RadioButton>
-                    <RadioButton x:Name="NavEdited" GroupName="Nav"
-                                 Style="{StaticResource NavButton}"
-                                 Checked="OnNavChanged" Tag="edited">
-                        <StackPanel Orientation="Horizontal">
-                            <Path Style="{StaticResource NavIcon}"
-                                  Data="M 15.5,3.5 L 20.5,8.5 L 9,20 L 3,21 L 4,15 Z M 13,6 L 18,11"/>
-                            <TextBlock Text="已编辑照片" VerticalAlignment="Center"/>
                         </StackPanel>
                     </RadioButton>
                     <RadioButton x:Name="NavSettings" GroupName="Nav"
@@ -250,11 +306,7 @@
                             <TextBlock Text="设置" VerticalAlignment="Center"/>
                         </StackPanel>
                     </RadioButton>
-                </StackPanel>
-
-                <!-- 底部：当前会话提示 + 版本号 -->
-                <StackPanel Grid.Row="1" Margin="14,0,14,14">
-                    <Border Background="#ECECF1" CornerRadius="10" Padding="12,9">
+                    <Border Margin="14,10,14,0" Background="#ECECF1" CornerRadius="10" Padding="12,9">
                         <TextBlock x:Name="SessionHint"
                                    Text="本次会话的内容仅保存在内存中，退出后自动清空"
                                    FontSize="11" Foreground="#6E6E73" LineHeight="16"
@@ -278,45 +330,66 @@
             <Grid x:Name="PageHistory" Visibility="Visible">
                 <Grid.RowDefinitions>
                     <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="Auto"/>
                     <RowDefinition Height="*"/>
                 </Grid.RowDefinitions>
 
-                <Grid Grid.Row="0" Margin="28,24,28,16">
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="*"/>
-                        <ColumnDefinition Width="Auto"/>
-                    </Grid.ColumnDefinitions>
-                    <StackPanel Grid.Column="0">
-                        <TextBlock Text="历史记录" FontSize="22" FontWeight="Bold" Foreground="#1D1D1F"/>
-                        <TextBlock x:Name="HistoryCountText" Text="暂无内容"
-                                   FontSize="12.5" Foreground="#8E8E93" Margin="0,4,0,0"/>
+                <Grid Margin="28,24,28,20">
+                    <StackPanel>
+                        <TextBlock Text="历史记录" FontSize="23" FontWeight="Bold" Foreground="{StaticResource TextPrimaryBrush}"/>
+                        <TextBlock x:Name="HistoryCountText" FontSize="12.5" Foreground="{StaticResource TextSecondaryBrush}" Margin="0,5,0,0"/>
                     </StackPanel>
-
-                    <!-- 分段胶囊筛选器 -->
-                    <Border Grid.Column="1" Background="#F2F2F7" CornerRadius="10" Padding="3"
-                            VerticalAlignment="Center">
-                        <StackPanel Orientation="Horizontal">
-                            <RadioButton x:Name="FilterAll" Content="全部" GroupName="Filter"
-                                         Style="{StaticResource FilterButton}"
-                                         Checked="OnFilterChanged" Tag="all"/>
-                            <RadioButton x:Name="FilterImages" Content="只看图片" GroupName="Filter"
-                                         Style="{StaticResource FilterButton}"
-                                         Checked="OnFilterChanged" Tag="images"/>
-                            <RadioButton x:Name="FilterText" Content="只看文字" GroupName="Filter"
-                                         Style="{StaticResource FilterButton}"
-                                         Checked="OnFilterChanged" Tag="text"/>
-                        </StackPanel>
-                    </Border>
+                    <Button x:Name="MoreLibrary" HorizontalAlignment="Right" VerticalAlignment="Center" Content="⋯"
+                            Width="34" Height="34" FontSize="18" Cursor="Hand" ToolTip="缩略图大小和排序" AutomationProperties.Name="历史记录视图选项" Click="ShowLibraryMenu">
+                        <Button.Template>
+                            <ControlTemplate TargetType="Button">
+                                <Border x:Name="Body" Background="{StaticResource SurfaceInsetBrush}" CornerRadius="9">
+                                    <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                </Border>
+                                <ControlTemplate.Triggers>
+                                    <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Body" Property="Background" Value="#E5EFFF"/></Trigger>
+                                    <DataTrigger Binding="{Binding Visibility, ElementName=LibraryOptions}" Value="Visible">
+                                        <Setter TargetName="Body" Property="Background" Value="#E5EFFF"/>
+                                        <Setter Property="Foreground" Value="#007AFF"/>
+                                    </DataTrigger>
+                                </ControlTemplate.Triggers>
+                            </ControlTemplate>
+                        </Button.Template>
+                    </Button>
                 </Grid>
-
-                <ScrollViewer x:Name="HistoryScroll" Grid.Row="1" VerticalScrollBarVisibility="Auto"
-                              HorizontalScrollBarVisibility="Disabled"
-                              Padding="28,4,14,20">
-                    <WrapPanel x:Name="HistoryPanel" Orientation="Horizontal"/>
+                <Grid Grid.Row="1" Margin="28,0,28,18">
+                    <Border HorizontalAlignment="Left" Background="{StaticResource SurfaceInsetBrush}" CornerRadius="10" Padding="3">
+                        <Grid x:Name="FilterTrack" Loaded="OnFilterLayout" SizeChanged="OnFilterLayout" IsVisibleChanged="OnTrackVisibilityChanged">
+                            <Canvas IsHitTestVisible="False">
+                                <Border x:Name="FilterThumb" Background="White" CornerRadius="8"
+                                        Height="{Binding ActualHeight, ElementName=FilterTrack}">
+                                    <Border.RenderTransform><TranslateTransform x:Name="ThumbOffset"/></Border.RenderTransform>
+                                    <Border.Effect>
+                                        <DropShadowEffect BlurRadius="6" ShadowDepth="1" Direction="270" Opacity="0.09"/>
+                                    </Border.Effect>
+                                </Border>
+                            </Canvas>
+                            <StackPanel Orientation="Horizontal">
+                                <RadioButton Width="56" x:Name="FilterAll" Content="全部" GroupName="Filter" Style="{StaticResource FilterButton}" Checked="OnFilterChanged"/>
+                                <RadioButton Width="56" x:Name="FilterImages" Content="图片" GroupName="Filter" Style="{StaticResource FilterButton}" Checked="OnFilterChanged"/>
+                                <RadioButton Width="56" x:Name="FilterText" Content="文字" GroupName="Filter" Style="{StaticResource FilterButton}" Checked="OnFilterChanged"/>
+                                <RadioButton Width="70" x:Name="FilterEdited" Content="已编辑" GroupName="Filter" Style="{StaticResource FilterButton}" Checked="OnFilterChanged"/>
+                            </StackPanel>
+                        </Grid>
+                    </Border>
+                    <StackPanel x:Name="HistoryActions" Orientation="Horizontal"
+                                HorizontalAlignment="Right" VerticalAlignment="Center"/>
+                </Grid>
+                <ScrollViewer x:Name="HistoryScroll" Grid.Row="2" PreviewMouseWheel="OnHistoryWheel" VerticalScrollBarVisibility="Visible" HorizontalScrollBarVisibility="Disabled" Padding="28,0,14,20">
+                    <!-- 固定滚动条占位，避免临界宽度时列数与滚动条显隐相互触发。 -->
+                    <ScrollViewer.Resources>
+                        <Style TargetType="ScrollBar" BasedOn="{StaticResource {x:Type ScrollBar}}">
+                            <Style.Triggers><Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value="0"/></Trigger></Style.Triggers>
+                        </Style>
+                    </ScrollViewer.Resources>
+                    <StackPanel x:Name="HistoryPanel"/>
                 </ScrollViewer>
-
-                <!-- 精致空状态 -->
-                <StackPanel x:Name="HistoryEmpty" Grid.Row="1"
+                <StackPanel x:Name="HistoryEmpty" Grid.Row="2"
                             HorizontalAlignment="Center" VerticalAlignment="Center"
                             Visibility="Collapsed">
                     <Border Width="56" Height="56" CornerRadius="28" Background="#F2F2F7"
@@ -325,12 +398,61 @@
                               StrokeLineJoin="Round" StrokeStartLineCap="Round" StrokeEndLineCap="Round"
                               Data="M 4,6 A 2,2 0 0 1 6,4 H 18 A 2,2 0 0 1 20,6 V 18 A 2,2 0 0 1 18,20 H 6 A 2,2 0 0 1 4,18 Z M 4,15 L 9,10 L 14,15 L 17,12 L 20,15 M 9,8.5 A 1,1 0 1 1 8.99,8.5 Z"/>
                     </Border>
-                    <TextBlock Text="还没有任何记录" FontSize="15" FontWeight="SemiBold"
+                    <TextBlock x:Name="EmptyTitle" Text="还没有任何记录" FontSize="15" FontWeight="SemiBold"
                                Foreground="#3A3A3C" HorizontalAlignment="Center"/>
-                    <TextBlock Text="按下热键截图，或在别处复制图片/文字，就会出现在这里"
+                    <TextBlock x:Name="EmptyHint" Text="按下热键截图，或在别处复制图片/文字，就会出现在这里"
                                FontSize="12.5" Foreground="#8E8E93" Margin="0,6,0,0"
                                HorizontalAlignment="Center"/>
+                    <Button x:Name="ShowAllRecords" Content="查看全部记录" HorizontalAlignment="Center"
+                            Style="{StaticResource AppleSecondaryButton}" Margin="0,14,0,0" Click="ShowAllHistory"/>
                 </StackPanel>
+                <!-- 在首页内浮动，不跨 HWND 计算屏幕坐标。 -->
+                <Border x:Name="LibraryOptions" Visibility="Collapsed" Grid.RowSpan="3" Panel.ZIndex="10"
+                        Width="242" Margin="0,70,28,0" VerticalAlignment="Top" HorizontalAlignment="Right"
+                        Background="White" BorderBrush="#E5E5EA" BorderThickness="1" CornerRadius="15" Padding="8,15,8,8"
+                        KeyboardNavigation.TabNavigation="Cycle" PreviewMouseWheel="OnHistoryWheel">
+                    <Border.Effect><DropShadowEffect BlurRadius="26" ShadowDepth="5" Direction="270" Opacity="0.14"/></Border.Effect>
+                    <Border.Resources>
+                        <Style x:Key="SortChoice" TargetType="RadioButton">
+                            <Setter Property="Cursor" Value="Hand"/>
+                            <Setter Property="Height" Value="35"/>
+                            <Setter Property="Template">
+                                <Setter.Value>
+                                    <ControlTemplate TargetType="RadioButton">
+                                        <Border x:Name="Row" CornerRadius="8" Background="Transparent" Padding="10,0">
+                                            <DockPanel VerticalAlignment="Center">
+                                                <Path Data="{Binding Tag, RelativeSource={RelativeSource TemplatedParent}}" Stroke="#686871" StrokeThickness="1.45" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round" Margin="0,0,9,0"/>
+                                                <Path x:Name="Tick" DockPanel.Dock="Right" Visibility="Hidden" VerticalAlignment="Center" Data="M1,6 L5,10 L13,2" Stroke="#007AFF" StrokeThickness="2" StrokeLineJoin="Round"/>
+                                                <ContentPresenter VerticalAlignment="Center"/>
+                                            </DockPanel>
+                                        </Border>
+                                        <ControlTemplate.Triggers>
+                                            <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Row" Property="Background" Value="#EDF4FF"/></Trigger>
+                                            <Trigger Property="IsChecked" Value="True"><Setter TargetName="Tick" Property="Visibility" Value="Visible"/></Trigger>
+                                        </ControlTemplate.Triggers>
+                                    </ControlTemplate>
+                                </Setter.Value>
+                            </Setter>
+                        </Style>
+                    </Border.Resources>
+                    <StackPanel TextElement.FontSize="13" TextElement.Foreground="#1D1D1F">
+                        <Grid Margin="8,0,8,10">
+                            <TextBlock FontWeight="SemiBold" Text="缩略图大小"/>
+                            <TextBlock HorizontalAlignment="Right" FontSize="12" Foreground="#797981" Text="Ctrl + 滚轮"/>
+                        </Grid>
+                        <Border Background="{StaticResource SurfaceInsetBrush}" CornerRadius="10" Margin="7,0" Padding="3">
+                            <UniformGrid Rows="1" Height="30">
+                                <RadioButton x:Name="SizeSmall" GroupName="LibrarySize" Style="{StaticResource FilterButton}" Content="小"/>
+                                <RadioButton x:Name="SizeStandard" GroupName="LibrarySize" Style="{StaticResource FilterButton}" Content="标准"/>
+                                <RadioButton x:Name="SizeLarge" GroupName="LibrarySize" Style="{StaticResource FilterButton}" Content="大"/>
+                            </UniformGrid>
+                        </Border>
+                        <Border Height="1" Background="#EAEAF0" Margin="8,14,8,12"/>
+                        <TextBlock FontWeight="SemiBold" Text="排序方式" Margin="8,0,8,5"/>
+                        <RadioButton x:Name="NewestFirst" GroupName="LibrarySort" Style="{StaticResource SortChoice}" Content="最新在前" Tag="M4 1V14 M0 10L4 14 8 10 M9 2H16 M9 6H14 M9 10H12"/>
+                        <RadioButton x:Name="OldestFirst" GroupName="LibrarySort" Style="{StaticResource SortChoice}" Content="最早在前" Tag="M4 14V1 M0 5L4 1 8 5 M9 5H12 M9 9H14 M9 13H16"/>
+                    </StackPanel>
+                </Border>
             </Grid>
 
             <!-- ── 使用指南 ── -->
@@ -352,6 +474,18 @@
 
                     <Border Style="{StaticResource AppleSectionCard}">
                         <StackPanel>
+                            <TextBlock Text="历史记录与已编辑照片" Style="{StaticResource GroupTitle}"/>
+                            <TextBlock TextWrapping="Wrap" LineHeight="22" Text="鼠标移入卡片可复制、编辑或保存。单击缩略图复制，双击图片预览、双击文字编辑。在「已编辑」分类查看编辑成品。按 Ctrl 多选、Shift 连选，再批量保存或移除。拖出卡片可导出文件，右键可重新挂绳。用右上角「⋯」或 Ctrl + 滚轮调整缩略图大小。"/>
+                        </StackPanel>
+                    </Border>
+                    <Border Style="{StaticResource AppleSectionCard}">
+                        <StackPanel>
+                            <TextBlock Text="框选截图" Style="{StaticResource GroupTitle}"/>
+                            <TextBlock TextWrapping="Wrap" LineHeight="22" Text="拖动鼠标框选截图区域，按 Esc 取消截图。"/>
+                        </StackPanel>
+                    </Border>
+                    <Border Style="{StaticResource AppleSectionCard}">
+                        <StackPanel>
                             <TextBlock Text="晾衣绳与叠放集" Style="{StaticResource GroupTitle}"/>
                             <TextBlock FontSize="13" Foreground="#3A3A3C" TextWrapping="Wrap" LineHeight="22"
                                        Text="光标停在屏幕顶部边缘，晾衣绳会自动降下。左右拖绳或滚轮浏览；按住相框下拽即可直接拖进微信、桌面或任意程序。&#10;&#10;将一张图片直接拖到另一张图片上，或 Ctrl+左键多选后右键「叠放成一组」，即可收成一摞扑克牌叠放集；单击展开、滚轮翻看、上提抽走顶牌。"/>
@@ -362,7 +496,7 @@
                         <StackPanel>
                             <TextBlock Text="标注编辑器" Style="{StaticResource GroupTitle}"/>
                             <TextBlock FontSize="13" Foreground="#3A3A3C" TextWrapping="Wrap" LineHeight="22"
-                                       Text="截完图立即进入编辑器：工具栏左键直接切换上次使用的子工具，再点一次或右键展开子菜单。&#10;&#10;• 导航：滚轮缩放、按住空格或鼠标中键平移、Ctrl+0 适配窗口、Ctrl+1 原始比例&#10;• 绘图：按住 Shift 锁定正方形/正圆或 0°/45°/90° 箭头，[/] 调节文字字号&#10;• 快捷：V 选择 / H 手型 / R 矩形 / E 椭圆 / A 箭头 / P 画笔 / M 马赛克 / T 文字 / N 序号&#10;• 输出：Ctrl+C 中途复制成品图、Enter 完成、Esc 取消、Ctrl+Z / Ctrl+Y 撤销重做"/>
+                                       Text="从相框右键菜单或素材卡片点「编辑」。用工具右边的小箭头直接打开子菜单，工具栏左键直接切换上次使用的子工具，再点一次或右键展开子菜单。&#10;&#10;• 导航：滚轮缩放、按住空格或鼠标中键平移、Ctrl+0 适配窗口、Ctrl+1 原始比例&#10;• 绘图：按住 Shift 锁定正方形/正圆或 0°/45°/90° 箭头，[/] 调节文字字号&#10;• 快捷：V 选择 / H 手型 / R 矩形 / E 椭圆 / A 箭头 / P 画笔 / M 马赛克 / T 文字 / N 序号&#10;• 输出：Ctrl+C 中途复制成品图、Enter 完成、Esc 取消、Ctrl+Z / Ctrl+Y 撤销重做"/>
                         </StackPanel>
                     </Border>
 
@@ -370,7 +504,7 @@
                         <StackPanel>
                             <TextBlock Text="长截图" Style="{StaticResource GroupTitle}"/>
                             <TextBlock FontSize="13" Foreground="#3A3A3C" TextWrapping="Wrap" LineHeight="22"
-                                       Text="按长截图热键框选滚动区域，手动滚动页面即可自动拼接，也可按 A 一键自动滚动到底。固定标题栏与底部输入框会自动过滤，避免在长图中重复。"/>
+                                       Text="框选滚动内容，指向目标栏按 A 向下、Shift+A 向上。启动后可移开鼠标。保持选区可见，切到其他窗口后请使用工具条。不支持后台滚动时请切回手动。空格暂停或继续，Ctrl+Z 撤销上一次拼接。未接上时请向回滚动一点。Enter 完成，Esc 取消。"/>
                         </StackPanel>
                     </Border>
 
@@ -383,42 +517,6 @@
                     </Border>
                 </StackPanel>
             </ScrollViewer>
-
-            <!-- ── 已编辑照片 ── -->
-            <Grid x:Name="PageEdited" Visibility="Collapsed">
-                <Grid.RowDefinitions>
-                    <RowDefinition Height="Auto"/>
-                    <RowDefinition Height="*"/>
-                </Grid.RowDefinitions>
-
-                <StackPanel Grid.Row="0" Margin="28,24,28,16">
-                    <TextBlock Text="已编辑照片" FontSize="22" FontWeight="Bold" Foreground="#1D1D1F"/>
-                    <TextBlock x:Name="EditedCountText" Text="暂无内容"
-                               FontSize="12.5" Foreground="#8E8E93" Margin="0,4,0,0"/>
-                </StackPanel>
-
-                <ScrollViewer x:Name="EditedScroll" Grid.Row="1" VerticalScrollBarVisibility="Auto"
-                              HorizontalScrollBarVisibility="Disabled"
-                              Padding="28,4,14,20">
-                    <WrapPanel x:Name="EditedPanel" Orientation="Horizontal"/>
-                </ScrollViewer>
-
-                <StackPanel x:Name="EditedEmpty" Grid.Row="1"
-                            HorizontalAlignment="Center" VerticalAlignment="Center"
-                            Visibility="Collapsed">
-                    <Border Width="56" Height="56" CornerRadius="28" Background="#F2F2F7"
-                            HorizontalAlignment="Center" Margin="0,0,0,14">
-                        <Path Width="24" Height="24" Stretch="Uniform" Stroke="#AEAEB2" StrokeThickness="1.7"
-                              StrokeLineJoin="Round" StrokeStartLineCap="Round" StrokeEndLineCap="Round"
-                              Data="M 15.5,3.5 L 20.5,8.5 L 9,20 L 3,21 L 4,15 Z M 13,6 L 18,11"/>
-                    </Border>
-                    <TextBlock Text="还没有编辑过的照片" FontSize="15" FontWeight="SemiBold"
-                               Foreground="#3A3A3C" HorizontalAlignment="Center"/>
-                    <TextBlock Text="在编辑器里标注完成的照片会自动收集到这里，随时可复制或保存"
-                               FontSize="12.5" Foreground="#8E8E93" Margin="0,6,0,0"
-                               HorizontalAlignment="Center"/>
-                </StackPanel>
-            </Grid>
 
             <!-- ── 设置 ── -->
             <Grid x:Name="PageSettings" Visibility="Collapsed">
@@ -456,6 +554,59 @@
             </Grid>
         </Border>
         </Grid>
+    <Border Grid.Row="1" x:Name="Notice" Visibility="Collapsed" VerticalAlignment="Bottom" HorizontalAlignment="Center" Margin="0,0,0,30" Padding="18,10" CornerRadius="12" IsHitTestVisible="False" Background="{StaticResource TextPrimaryBrush}"><TextBlock x:Name="NoticeText" Foreground="White" MaxWidth="460" TextWrapping="Wrap"/></Border>
     </Grid>
     </Border>
+
+    <!-- 精准贴合 OuterFrame（Margin=14, CornerRadius=26）轮廓的缩放热区；最大化时隐藏 -->
+    <Grid x:Name="ResizeOverlay" Panel.ZIndex="100">
+        <!-- 4 条直边热区（骑跨 OuterFrame 14px 边线：外探 5px + 内吃 4px） -->
+        <Border Height="9" VerticalAlignment="Top" Margin="40,9,40,0"
+                Background="#01000000" Cursor="SizeNS" Tag="12"
+                WindowChrome.IsHitTestVisibleInChrome="True"
+                MouseLeftButtonDown="OnResizeGripMouseDown"/>
+        <Border Height="9" VerticalAlignment="Bottom" Margin="40,0,40,9"
+                Background="#01000000" Cursor="SizeNS" Tag="15"
+                WindowChrome.IsHitTestVisibleInChrome="True"
+                MouseLeftButtonDown="OnResizeGripMouseDown"/>
+        <Border Width="9" HorizontalAlignment="Left" Margin="9,40,0,40"
+                Background="#01000000" Cursor="SizeWE" Tag="10"
+                WindowChrome.IsHitTestVisibleInChrome="True"
+                MouseLeftButtonDown="OnResizeGripMouseDown"/>
+        <Border Width="9" HorizontalAlignment="Right" Margin="0,40,9,40"
+                Background="#01000000" Cursor="SizeWE" Tag="11"
+                WindowChrome.IsHitTestVisibleInChrome="True"
+                MouseLeftButtonDown="OnResizeGripMouseDown"/>
+
+        <!-- 4 个圆角弧形热区（严格沿着 R=26 圆弧骑跨） -->
+        <Path Width="48" Height="48" HorizontalAlignment="Left" VerticalAlignment="Top"
+              Data="M 14,40 A 26,26 0 0 1 40,14"
+              Stroke="#01000000" StrokeThickness="11"
+              StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+              Cursor="SizeNWSE" Tag="13"
+              WindowChrome.IsHitTestVisibleInChrome="True"
+              MouseLeftButtonDown="OnResizeGripMouseDown"/>
+        <Path Width="48" Height="48" HorizontalAlignment="Right" VerticalAlignment="Top"
+              Data="M 8,14 A 26,26 0 0 1 34,40"
+              Stroke="#01000000" StrokeThickness="11"
+              StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+              Cursor="SizeNESW" Tag="14"
+              WindowChrome.IsHitTestVisibleInChrome="True"
+              MouseLeftButtonDown="OnResizeGripMouseDown"/>
+        <Path Width="48" Height="48" HorizontalAlignment="Left" VerticalAlignment="Bottom"
+              Data="M 40,34 A 26,26 0 0 1 14,8"
+              Stroke="#01000000" StrokeThickness="11"
+              StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+              Cursor="SizeNESW" Tag="16"
+              WindowChrome.IsHitTestVisibleInChrome="True"
+              MouseLeftButtonDown="OnResizeGripMouseDown"/>
+        <Path Width="48" Height="48" HorizontalAlignment="Right" VerticalAlignment="Bottom"
+              Data="M 34,8 A 26,26 0 0 1 8,34"
+              Stroke="#01000000" StrokeThickness="11"
+              StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+              Cursor="SizeNWSE" Tag="17"
+              WindowChrome.IsHitTestVisibleInChrome="True"
+              MouseLeftButtonDown="OnResizeGripMouseDown"/>
+    </Grid>
+    </Grid>
 </Window>

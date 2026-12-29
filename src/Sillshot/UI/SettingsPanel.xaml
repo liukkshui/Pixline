@@ -72,6 +72,7 @@
         <StackPanel Grid.Row="0" Margin="0,0,0,18">
             <TextBlock Text="设置" FontSize="22" FontWeight="Bold" Foreground="#1D1D1F"/>
             <TextBlock Text="所有改动会自动生效并保存" FontSize="12.5" Foreground="#8E8E93" Margin="0,4,0,0"/>
+        <WrapPanel Margin="0,12,0,0"><Button Content="快捷键" Tag="Section0" Click="JumpToSection" Margin="0,0,6,4" Style="{StaticResource AppleSecondaryButton}"/><Button Content="启动与关闭" Tag="Section1" Click="JumpToSection" Margin="0,0,6,4" Style="{StaticResource AppleSecondaryButton}"/><Button Content="晾衣绳与行为" Tag="Section2" Click="JumpToSection" Margin="0,0,6,4" Style="{StaticResource AppleSecondaryButton}"/><Button Content="外观与便笺" Tag="Section3" Click="JumpToSection" Margin="0,0,6,4" Style="{StaticResource AppleSecondaryButton}"/><Button Content="队列与清理" Tag="Section4" Click="JumpToSection" Margin="0,0,6,4" Style="{StaticResource AppleSecondaryButton}"/><Button Content="存储与缓存" Tag="Section5" Click="JumpToSection" Margin="0,0,6,4" Style="{StaticResource AppleSecondaryButton}"/></WrapPanel>
         </StackPanel>
 
         <!-- 保存失败页内提示条 -->
@@ -98,7 +99,15 @@
         <StackPanel Grid.Row="2" Margin="0,0,4,8">
 
             <!-- ══════════ 1. 快捷键 ══════════ -->
-            <TextBlock Text="快捷键" Style="{StaticResource SectionHeading}"/>
+            <DockPanel Margin="0,0,0,8">
+                <Button DockPanel.Dock="Right" Content="恢复默认快捷键"
+                        Style="{StaticResource AppleSecondaryButton}"
+                        VerticalAlignment="Center"
+                        Click="ResetKeys"
+                        ToolTip="区域截图 Alt+Z · 长截图 Alt+C · 晾衣绳 Ctrl+Alt+T"/>
+                <TextBlock x:Name="Section0" Text="快捷键" Style="{StaticResource SectionHeading}"
+                           Margin="4,0,0,0" VerticalAlignment="Bottom"/>
+            </DockPanel>
             <Border Style="{StaticResource SettingsCard}">
                 <StackPanel>
                     <Grid Style="{StaticResource SettingRow}">
@@ -108,11 +117,11 @@
                         </Grid.ColumnDefinitions>
                         <StackPanel VerticalAlignment="Center">
                             <TextBlock Text="区域截图" Style="{StaticResource RowTitle}"/>
-                            <TextBlock Text="框选屏幕或自动嗅探窗口" Style="{StaticResource RowSub}"/>
+                            <TextBlock Text="框选屏幕或自动识别窗口" Style="{StaticResource RowSub}"/>
                         </StackPanel>
                         <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
                             <TextBox x:Name="CaptureKey" Style="{StaticResource AppleTextField}" Width="148"/>
-                            <Button Content="嗅探" Width="56" Height="30" Margin="8,0,0,0"
+                            <Button Content="录入快捷键" Width="106" Height="30" Margin="8,0,0,0"
                                     Style="{StaticResource AppleSecondaryButton}" Click="OnSniffCapture"/>
                         </StackPanel>
                     </Grid>
@@ -130,7 +139,7 @@
                         </StackPanel>
                         <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
                             <TextBox x:Name="ToggleKey" Style="{StaticResource AppleTextField}" Width="148"/>
-                            <Button Content="嗅探" Width="56" Height="30" Margin="8,0,0,0"
+                            <Button Content="录入快捷键" Width="106" Height="30" Margin="8,0,0,0"
                                     Style="{StaticResource AppleSecondaryButton}" Click="OnSniffToggle"/>
                         </StackPanel>
                     </Grid>
@@ -148,15 +157,27 @@
                         </StackPanel>
                         <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
                             <TextBox x:Name="ScrollKey" Style="{StaticResource AppleTextField}" Width="148"/>
-                            <Button Content="嗅探" Width="56" Height="30" Margin="8,0,0,0"
+                            <Button Content="录入快捷键" Width="106" Height="30" Margin="8,0,0,0"
                                     Style="{StaticResource AppleSecondaryButton}" Click="OnSniffScroll"/>
                         </StackPanel>
+                    </Grid>
+                    <Border Style="{StaticResource RowDivider}"/>
+                    <Grid Style="{StaticResource SettingRow}">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <StackPanel VerticalAlignment="Center">
+                            <TextBlock Text="长截图多屏兼容" Style="{StaticResource RowTitle}"/>
+                            <TextBlock Text="串流副屏看不到工具条时，选虚拟屏兼容" Style="{StaticResource RowSub}"/>
+                        </StackPanel>
+                        <ComboBox x:Name="ScrollDisplayChoice" Grid.Column="1" Style="{StaticResource RightCombo}"/>
                     </Grid>
                 </StackPanel>
             </Border>
 
             <!-- ══════════ 2. 启动与关闭 ══════════ -->
-            <TextBlock Text="启动与关闭" Style="{StaticResource SectionHeading}"/>
+            <TextBlock x:Name="Section1" Text="启动与关闭" Style="{StaticResource SectionHeading}"/>
             <Border Style="{StaticResource SettingsCard}">
                 <StackPanel>
                     <Grid Style="{StaticResource SettingRow}">
@@ -189,7 +210,7 @@
             </Border>
 
             <!-- ══════════ 3. 晾衣绳与行为 ══════════ -->
-            <TextBlock Text="晾衣绳与行为" Style="{StaticResource SectionHeading}"/>
+            <TextBlock x:Name="Section2" Text="晾衣绳与行为" Style="{StaticResource SectionHeading}"/>
             <Border Style="{StaticResource SettingsCard}">
                 <StackPanel>
                     <Grid Style="{StaticResource SettingRow}">
@@ -285,7 +306,12 @@
             </Border>
 
             <!-- ══════════ 4. 外观与便笺 ══════════ -->
-            <TextBlock Text="外观与便笺" Style="{StaticResource SectionHeading}"/>
+            <TextBlock x:Name="Section3" Text="外观与便笺" Style="{StaticResource SectionHeading}"/>
+            <Border x:Name="PreviewSurface" CornerRadius="12" Height="112" Margin="0,0,0,10" ClipToBounds="True">
+                <Grid><Border Height="3" VerticalAlignment="Top" Margin="22,16" x:Name="PreviewRope"/>
+                <Border x:Name="PreviewCard" Width="205" Margin="0,18,0,0" Background="#FFFFE5" CornerRadius="5" VerticalAlignment="Top"><TextBlock x:Name="PreviewNote" HorizontalAlignment="Center" VerticalAlignment="Center" Foreground="#242426" Text="窗拍 · 便笺预览  Aa"/></Border>
+                <Border x:Name="PreviewClip" Width="9" Height="19" Margin="0,9,0,0" VerticalAlignment="Top" CornerRadius="2"/></Grid>
+            </Border>
             <Border Style="{StaticResource SettingsCard}">
                 <StackPanel>
                     <Grid Style="{StaticResource SettingRow}">
@@ -366,8 +392,8 @@
             </Border>
 
             <!-- ══════════ 5. 队列与清理 ══════════ -->
-            <TextBlock Text="队列与清理" Style="{StaticResource SectionHeading}"/>
-            <Border Style="{StaticResource SettingsCard}" Margin="0">
+            <TextBlock x:Name="Section4" Text="队列与清理" Style="{StaticResource SectionHeading}"/>
+            <Border Style="{StaticResource SettingsCard}">
                 <StackPanel>
                     <Grid Style="{StaticResource SettingRow}">
                         <Grid.ColumnDefinitions>
@@ -375,7 +401,7 @@
                             <ColumnDefinition Width="Auto"/>
                         </Grid.ColumnDefinitions>
                         <StackPanel VerticalAlignment="Center">
-                            <TextBlock Text="绳上最多挂" Style="{StaticResource RowTitle}"/>
+                            <TextBlock Text="最大保留数量" Style="{StaticResource RowTitle}"/>
                             <TextBlock Text="绳子同时容纳的上限，不影响首页历史记录" Style="{StaticResource RowSub}"/>
                         </StackPanel>
                         <ComboBox x:Name="MaxShotsSelect" Grid.Column="1" Style="{StaticResource RightCombo}"/>
@@ -389,7 +415,7 @@
                             <ColumnDefinition Width="Auto"/>
                         </Grid.ColumnDefinitions>
                         <StackPanel VerticalAlignment="Center">
-                            <TextBlock Text="绳上同时显示" Style="{StaticResource RowTitle}"/>
+                            <TextBlock Text="单屏显示数量" Style="{StaticResource RowTitle}"/>
                             <TextBlock Text="单屏展示的相框数量，超出部分可横向滚动" Style="{StaticResource RowSub}"/>
                         </StackPanel>
                         <ComboBox x:Name="VisibleCountSelect" Grid.Column="1" Style="{StaticResource RightCombo}"/>
@@ -403,7 +429,7 @@
                             <ColumnDefinition Width="Auto"/>
                         </Grid.ColumnDefinitions>
                         <StackPanel VerticalAlignment="Center">
-                            <TextBlock Text="叠放展开同时显示" Style="{StaticResource RowTitle}"/>
+                            <TextBlock Text="叠放集展开数量" Style="{StaticResource RowTitle}"/>
                             <TextBlock Text="展开叠放组时纵向可见张数，超出可滚轮翻看" Style="{StaticResource RowSub}"/>
                         </StackPanel>
                         <ComboBox x:Name="StackExpandSelect" Grid.Column="1" Style="{StaticResource RightCombo}"/>
@@ -417,7 +443,7 @@
                             <ColumnDefinition Width="Auto"/>
                         </Grid.ColumnDefinitions>
                         <StackPanel VerticalAlignment="Center">
-                            <TextBlock Text="定时全部清空" Style="{StaticResource RowTitle}"/>
+                            <TextBlock Text="定时清空晾衣绳" Style="{StaticResource RowTitle}"/>
                             <TextBlock Text="整条绳子（含钉住）按间隔清空，0 表示禁用" Style="{StaticResource RowSub}"/>
                         </StackPanel>
                         <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
@@ -436,7 +462,7 @@
                             <ColumnDefinition Width="Auto"/>
                         </Grid.ColumnDefinitions>
                         <StackPanel VerticalAlignment="Center">
-                            <TextBlock Text="超龄自动淘汰" Style="{StaticResource RowTitle}"/>
+                            <TextBlock Text="自动移除旧内容" Style="{StaticResource RowTitle}"/>
                             <TextBlock Text="未钉住的旧截图超过时限自动移除，0 表示不清理" Style="{StaticResource RowSub}"/>
                         </StackPanel>
                         <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
@@ -446,6 +472,143 @@
                                        VerticalAlignment="Center" Margin="8,0,0,0" Width="30"/>
                         </StackPanel>
                     </Grid>
+                </StackPanel>
+            </Border>
+
+            <!-- ══════════ 6. 存储与缓存 ══════════ -->
+            <TextBlock x:Name="Section5" Text="存储与缓存" Style="{StaticResource SectionHeading}"/>
+            <Border Style="{StaticResource SettingsCard}" Margin="0">
+                <StackPanel>
+                    <Grid Style="{StaticResource SettingRow}">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <StackPanel VerticalAlignment="Center">
+                            <TextBlock Text="存储模式" Style="{StaticResource RowTitle}"/>
+                            <TextBlock Text="智能缓存会将本次会话图片临时写入本地磁盘以降低内存占用；仅内存模式不落盘" Style="{StaticResource RowSub}"/>
+                        </StackPanel>
+                        <ComboBox x:Name="StorageModeSelect" Grid.Column="1" Style="{StaticResource RightCombo}"/>
+                    </Grid>
+
+                    <Border Style="{StaticResource RowDivider}"/>
+
+                    <Grid Style="{StaticResource SettingRow}">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <StackPanel VerticalAlignment="Center" Margin="0,4,16,4">
+                            <TextBlock Text="缓存目录" Style="{StaticResource RowTitle}"/>
+                            <TextBlock x:Name="CacheDirText" Style="{StaticResource RowSub}" TextTrimming="CharacterEllipsis"/>
+                        </StackPanel>
+                        <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                            <Button x:Name="BtnChangeCacheDir" Content="更改" Width="62" Height="30"
+                                    Style="{StaticResource AppleSecondaryButton}" Click="OnChangeCacheDir"/>
+                            <Button x:Name="BtnOpenCacheDir" Content="打开" Width="62" Height="30" Margin="6,0,0,0"
+                                    Style="{StaticResource AppleSecondaryButton}" Click="OnOpenCacheDir"/>
+                        </StackPanel>
+                    </Grid>
+
+                    <Border Style="{StaticResource RowDivider}"/>
+
+                    <Grid Style="{StaticResource SettingRow}">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <StackPanel VerticalAlignment="Center">
+                            <TextBlock Text="会话保留策略" Style="{StaticResource RowTitle}"/>
+                            <TextBlock Text="当前为会话制，不会跨重启保留截图或历史记录" Style="{StaticResource RowSub}"/>
+                        </StackPanel>
+                        <TextBlock Grid.Column="1" Text="退出程序后自动清理" FontSize="12.5" Foreground="#6E6E73"
+                                   VerticalAlignment="Center"/>
+                    </Grid>
+
+                    <Border Style="{StaticResource RowDivider}"/>
+
+                    <Grid Style="{StaticResource SettingRow}">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <StackPanel VerticalAlignment="Center">
+                            <TextBlock Text="磁盘缓存上限" Style="{StaticResource RowTitle}"/>
+                            <TextBlock Text="超出上限的原图暂存内存，释放空间后可重试写入" Style="{StaticResource RowSub}"/>
+                        </StackPanel>
+                        <ComboBox x:Name="DiskLimitSelect" Grid.Column="1" Style="{StaticResource RightCombo}"/>
+                    </Grid>
+
+                    <Border Style="{StaticResource RowDivider}"/>
+
+                    <Grid Style="{StaticResource SettingRow}">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <StackPanel VerticalAlignment="Center">
+                            <TextBlock Text="内存使用策略" Style="{StaticResource RowTitle}"/>
+                            <TextBlock Text="控制热点原图与缩略图缓存预算（不影响正在编辑的大图）" Style="{StaticResource RowSub}"/>
+                        </StackPanel>
+                        <ComboBox x:Name="MemoryProfileSelect" Grid.Column="1" Style="{StaticResource RightCombo}"/>
+                    </Grid>
+
+                    <Border Style="{StaticResource RowDivider}"/>
+
+                    <!-- 空间与内存使用概览 -->
+                    <StackPanel Margin="0,12,0,12">
+                        <DockPanel Margin="0,0,0,8">
+                            <TextBlock DockPanel.Dock="Left" Text="空间与内存占用" Style="{StaticResource RowTitle}"/>
+                            <TextBlock x:Name="StorageSummaryText" DockPanel.Dock="Right" Text="正在统计…"
+                                       FontSize="12" Foreground="#6E6E73" VerticalAlignment="Center"/>
+                        </DockPanel>
+
+                        <Border Background="#FFFFFF" BorderBrush="#E8E8EE" BorderThickness="1" CornerRadius="10" Padding="14,10">
+                            <StackPanel>
+                                <Grid Margin="0,0,0,4">
+                                    <TextBlock Text="原始截图（磁盘）" FontSize="12" Foreground="#6E6E73"/>
+                                    <TextBlock x:Name="UsageOriginals" Text="—" FontSize="12" Foreground="#1D1D1F" HorizontalAlignment="Right"/>
+                                </Grid>
+                                <Grid Margin="0,0,0,4">
+                                    <TextBlock Text="已编辑图片（磁盘）" FontSize="12" Foreground="#6E6E73"/>
+                                    <TextBlock x:Name="UsageEdited" Text="—" FontSize="12" Foreground="#1D1D1F" HorizontalAlignment="Right"/>
+                                </Grid>
+                                <Grid Margin="0,0,0,4">
+                                    <TextBlock Text="缩略图与预览（磁盘）" FontSize="12" Foreground="#6E6E73"/>
+                                    <TextBlock x:Name="UsageThumbs" Text="—" FontSize="12" Foreground="#1D1D1F" HorizontalAlignment="Right"/>
+                                </Grid>
+                                <Grid Margin="0,0,0,4">
+                                    <TextBlock Text="拖拽临时文件（磁盘）" FontSize="12" Foreground="#6E6E73"/>
+                                    <TextBlock x:Name="UsageDrag" Text="—" FontSize="12" Foreground="#1D1D1F" HorizontalAlignment="Right"/>
+                                </Grid>
+                                <Grid Margin="0,0,0,8">
+                                    <TextBlock Text="当前内存图片缓存（原图 / 缩略图）" FontSize="12" Foreground="#6E6E73"/>
+                                    <TextBlock x:Name="UsageMemory" Text="—" FontSize="12" Foreground="#0A6CFF" HorizontalAlignment="Right"/>
+                                </Grid>
+
+                                <Grid Height="6" ClipToBounds="True">
+                                    <Border Background="#ECECF1" CornerRadius="3"/>
+                                    <Border x:Name="StorageBarFill" Background="#0A6CFF" CornerRadius="3"
+                                            HorizontalAlignment="Left" Width="0"/>
+                                </Grid>
+
+                                <TextBlock x:Name="StorageHealth" TextWrapping="Wrap" FontSize="12" Margin="0,8,0,0"/>
+                                <TextBlock x:Name="StorageFallbackHint" Visibility="Collapsed"
+                                           FontSize="11.5" Foreground="#C42B1C" TextWrapping="Wrap" Margin="0,8,0,0"/>
+                            </StackPanel>
+                        </Border>
+
+                        <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,10,0,0">
+                            <Button Content="释放内存" Height="30" Padding="9,0" Margin="0,0,6,0" Click="OnReleaseMemory" Style="{StaticResource AppleSecondaryButton}"/>
+                                <Button x:Name="RetryStorage" Content="重试写入" Height="30" Padding="9,0" Margin="0,0,6,0" Click="OnRetryStorage" Visibility="Collapsed" Style="{StaticResource AppleSecondaryButton}"/>
+                                <Button x:Name="BtnRefreshStorage" Content="刷新" Height="30" Padding="12,0"
+                                    Style="{StaticResource AppleSecondaryButton}" Click="OnRefreshStorage"/>
+                            <Button x:Name="BtnClearCache" Content="清理缓存" Height="30" Padding="12,0" Margin="8,0,0,0"
+                                    Style="{StaticResource AppleSecondaryButton}" Click="OnClearCache"/>
+                            <Button x:Name="BtnClearHistory" Content="清空历史记录" Height="30" Padding="12,0" Margin="8,0,0,0"
+                                    Style="{StaticResource AppleSecondaryButton}" Foreground="#C42B1C" Click="OnClearHistory"/>
+                        </StackPanel>
+                    </StackPanel>
                 </StackPanel>
             </Border>
         </StackPanel>

@@ -20,9 +20,6 @@ public static class AnnotationRenderer
         var h = source.PixelHeight;
         if (w <= 0 || h <= 0) return source;
 
-        // 先把原图读成像素数组（马赛克要直接改像素）。
-        var pixels = CopyPixels(source);
-
         // 0) 擦除剔除（v0.4.1 Task 6）：必须在动像素之前算出来，
         //    因为被擦掉的马赛克也不该再像素化。
         //
@@ -45,63 +42,73 @@ public static class AnnotationRenderer
                 a => new Rect2(a.Bounds.X, a.Bounds.Y, a.Bounds.Width, a.Bounds.Height),
                 a => a is WatermarkAnnotation));
 
-        // 1) 马赛克先改像素（必须在画标注之前，否则线会被块化）。
-        foreach (var a in toDraw.OfType<MosaicAnnotation>())
+        // Only pixel-changing tools need a mutable full-frame buffer. Keep the
+        // original BGRA conversion for premultiplied/transparent source images.
+        BitmapSource mosaicApplied;
+        if (!toDraw.Any(a => a is MosaicAnnotation or RectFilterAnnotation or PenFilterAnnotation or PenHighlightAnnotation))
         {
-            // 微信风格的涂抹式马赛克：按轨迹覆盖的块逐个像素化。
-            var brush = MosaicBrush.ComputeTiles(a.Path, a.Radius, a.BlockSize);
-            foreach (var t in brush.Tiles)
+            mosaicApplied = source.Format == PixelFormats.Bgra32
+                ? source : new FormatConvertedBitmap(source,PixelFormats.Bgra32,null,0);
+        }
+        else
+        {
+            var pixels = CopyPixels(source);
+            // 1) 马赛克先改像素（必须在画标注之前，否则线会被块化）。
+            foreach (var a in toDraw.OfType<MosaicAnnotation>())
             {
-                PixelateRect(pixels, w, h, t, a.BlockSize);
+                // 微信风格的涂抹式马赛克：按轨迹覆盖的块逐个像素化。
+                var brush = MosaicBrush.ComputeTiles(a.Path, a.Radius, a.BlockSize);
+                foreach (var t in brush.Tiles)
+                {
+                    PixelateRect(pixels, w, h, t, a.BlockSize);
+                }
             }
-        }
 
-        // 1b) 滤镜族改像素（v0.4.1 Task 7）：与马赛克同在像素阶段，紧跟其后。
-        //
-        //     必须用 **toDraw**（擦除剔除后的列表）而不是 annotations，
-        //     否则被擦掉的滤镜还在改像素——擦除在那块就完全失效了。
-        foreach (var a in toDraw.OfType<RectFilterAnnotation>())
-        {
-            ImageFilters.Apply(
-                pixels, w, h,
-                new Rect2(a.Rect.X, a.Rect.Y, a.Rect.Width, a.Rect.Height),
-                a.Kind, a.Strength);
-        }
-
-        // 画笔滤镜：沿用马赛克的块划分，逐块施加——块就是作用区域。
-        // 一条长轨迹块数可能上千，所以这里用 BrushKind（高斯模糊在画笔模式下退化为
-        // 马赛克，避免每块重复算边界而变慢 + 块间接缝）。
-        foreach (var a in toDraw.OfType<PenFilterAnnotation>())
-        {
-            var brush = MosaicBrush.ComputeTiles(a.Path, a.Radius, a.BlockSize);
-            var kind = ImageFilters.BrushKind(a.Kind);
-            foreach (var t in brush.Tiles)
+            // 1b) 滤镜族改像素（v0.4.1 Task 7）：与马赛克同在像素阶段，紧跟其后。
+            //
+            //     必须用 **toDraw**（擦除剔除后的列表）而不是 annotations，
+            //     否则被擦掉的滤镜还在改像素——擦除在那块就完全失效了。
+            foreach (var a in toDraw.OfType<RectFilterAnnotation>())
             {
                 ImageFilters.Apply(
                     pixels, w, h,
-                    new Rect2(t.X, t.Y, t.Width, t.Height),
-                    kind, a.Strength);
+                    new Rect2(a.Rect.X, a.Rect.Y, a.Rect.Width, a.Rect.Height),
+                    a.Kind, a.Strength);
             }
-        }
 
-        // 1c) 画笔高亮（v0.4.1 Task 11）：**轨迹带以内保持明亮、带以外压暗**。
-        //
-        //     必须在这里（像素阶段、矢量标注之前）：它的语义就是改像素。
-        //     也必须用 toDraw（擦除剔除之后）——否则被擦掉的画笔高亮还在压暗，
-        //     擦除在那块就完全失效了（与 Task 7 的滤镜同一个坑）。
-        //
-        //     选型说明见 PenHighlightMask 的类注释：几何 EvenOdd 挖洞要 300+
-        //     个子几何（一条长轨迹的块数），拖动重绘会卡；且块边缘是 9px 阶梯，
-        //     亮区比笔刷宽一圈。像素法 O(宽×高)、边界干净、能给字节级证据。
-        foreach (var a in toDraw.OfType<PenHighlightAnnotation>())
-        {
-            a.ApplyToPixels(pixels, w, h);
-        }
+            // 画笔滤镜：沿用马赛克的块划分，逐块施加——块就是作用区域。
+            // 一条长轨迹块数可能上千，所以这里用 BrushKind（高斯模糊在画笔模式下退化为
+            // 马赛克，避免每块重复算边界而变慢 + 块间接缝）。
+            foreach (var a in toDraw.OfType<PenFilterAnnotation>())
+            {
+                var brush = MosaicBrush.ComputeTiles(a.Path, a.Radius, a.BlockSize);
+                var kind = ImageFilters.BrushKind(a.Kind);
+                foreach (var t in brush.Tiles)
+                {
+                    ImageFilters.Apply(
+                        pixels, w, h,
+                        new Rect2(t.X, t.Y, t.Width, t.Height),
+                        kind, a.Strength);
+                }
+            }
 
-        // 2) 改完像素后重新组一张位图，再在上面画矢量标注。
-        var mosaicApplied = new WriteableBitmap(
-            BitmapSource.Create(w, h, source.DpiX, source.DpiY, PixelFormats.Bgra32, null, pixels, w * 4));
-        mosaicApplied.Freeze();
+            // 1c) 画笔高亮（v0.4.1 Task 11）：**轨迹带以内保持明亮、带以外压暗**。
+            //
+            //     必须在这里（像素阶段、矢量标注之前）：它的语义就是改像素。
+            //     也必须用 toDraw（擦除剔除之后）——否则被擦掉的画笔高亮还在压暗，
+            //     擦除在那块就完全失效了（与 Task 7 的滤镜同一个坑）。
+            //
+            //     选型说明见 PenHighlightMask 的类注释：几何 EvenOdd 挖洞要 300+
+            //     个子几何（一条长轨迹的块数），拖动重绘会卡；且块边缘是 9px 阶梯，
+            //     亮区比笔刷宽一圈。像素法 O(宽×高)、边界干净、能给字节级证据。
+            foreach (var a in toDraw.OfType<PenHighlightAnnotation>())
+            {
+                a.ApplyToPixels(pixels, w, h);
+            }
+
+            mosaicApplied = BitmapSource.Create(w,h,source.DpiX,source.DpiY,PixelFormats.Bgra32,null,pixels,w*4);
+            mosaicApplied.Freeze();
+        }
 
         var visual = new DrawingVisual();
         using (var dc = visual.RenderOpen())

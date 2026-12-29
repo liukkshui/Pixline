@@ -35,7 +35,8 @@ public enum CloseChoice
 public sealed class CloseConfirmDialog : Window
 {
     private const double CardWidth = 420;
-    private const double CardHeight = 268;
+    private const double CardHeight = 292;
+    private const double ShadowPadding = 52;
 
     private readonly Border _card;
     private readonly ScaleTransform _cardScale;
@@ -43,11 +44,11 @@ public sealed class CloseConfirmDialog : Window
     private CloseChoice _choice = CloseChoice.Cancel;
     private bool _closing;
 
-    private CloseConfirmDialog(string appName)
+    private CloseConfirmDialog(string appName, int history, int edited)
     {
         Title = appName;
-        Width = CardWidth;
-        Height = CardHeight;
+        Width = CardWidth + ShadowPadding * 2;
+        Height = CardHeight + ShadowPadding * 2;
         WindowStartupLocation = WindowStartupLocation.CenterOwner;
         WindowStyle = WindowStyle.None;
         AllowsTransparency = true;
@@ -93,7 +94,7 @@ public sealed class CloseConfirmDialog : Window
         // 说明
         var hint = new TextBlock
         {
-            Text = "收起到托盘可以继续用热键截图；退出会停止所有功能。",
+            Text = $"收起到托盘可继续截图。退出将清空本次会话的 {history} 条历史记录和 {edited} 张编辑成品。",
             FontSize = 13,
             Foreground = Tokens.TextSecondary,
             TextWrapping = TextWrapping.Wrap,
@@ -146,10 +147,10 @@ public sealed class CloseConfirmDialog : Window
 
         _card.Child = root;
 
-        // Scrim 铺满窗口：把首页整体压暗，卡片是唯一焦点
+        // 去掉深色遮罩，保留透明边距容纳卡片柔和投影，卡片直接浮在父窗口中央
         Content = new Grid
         {
-            Background = (Brush)Application.Current.FindResource("ScrimBrush"),
+            Background = Brushes.Transparent,
             Children = { _card },
         };
 
@@ -280,9 +281,9 @@ public sealed class CloseConfirmDialog : Window
     /// <summary>弹窗并返回用户的选择。</summary>
     /// <param name="owner">父窗口；显示模态时用。</param>
     /// <param name="remember">输出：是否勾了「下次不再提示」。</param>
-    public static CloseChoice Ask(Window owner, out bool remember)
+    public static CloseChoice Ask(Window owner, out bool remember, int history = 0, int edited = 0)
     {
-        var dlg = new CloseConfirmDialog("窗拍");
+        var dlg = new CloseConfirmDialog("窗拍", history, edited);
 
         // Owner 只能挂在「已经显示过」的窗口上，否则 WPF 直接抛
         // InvalidOperationException（诊断进程里构造但从未显示的窗口就会踩到）。
@@ -290,14 +291,6 @@ public sealed class CloseConfirmDialog : Window
         if (owner is { IsLoaded: true })
         {
             dlg.Owner = owner;
-
-            // 与父窗口同尺寸 + CenterOwner ⇒ 正好覆盖首页区域，Scrim 才能把整页压暗。
-            // 父窗口还没量过尺寸时保持卡片尺寸，至少不会闪一个占满屏幕的空白层。
-            if (owner.ActualWidth > 0 && owner.ActualHeight > 0)
-            {
-                dlg.Width = owner.ActualWidth;
-                dlg.Height = owner.ActualHeight;
-            }
         }
 
         var ok = dlg.ShowDialog();

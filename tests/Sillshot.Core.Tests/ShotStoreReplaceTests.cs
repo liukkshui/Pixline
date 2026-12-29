@@ -153,4 +153,31 @@ public class ShotStoreReplaceTests
         Assert.Equal(0, store.GroupCount);
         Assert.Empty(store.GetGroup(gid));
     }
+
+    [Fact]
+    public void StackProtectsMembersWithoutChangingIndividualPins()
+    {
+        var store = new ShotStore(2, TimeSpan.Zero, long.MaxValue, new FakeClock());
+        var a = store.Add(Image());
+        var b = store.Add(Image());
+        store.SetPinned(b.Id, true);
+        var gid = store.Stack(new[] { a.Id, b.Id })!.Value;
+        store.Add(Image());
+        Assert.Equal(2, store.Unstack(gid));
+        Assert.False(a.Pinned);
+        Assert.True(b.Pinned);
+    }
+
+    [Fact]
+    public void DetachingLastPairDoesNotPinEitherMember()
+    {
+        var store = new ShotStore(10, TimeSpan.Zero, long.MaxValue, new FakeClock());
+        var a = store.Add(Image());
+        var b = store.Add(Image());
+        var gid = store.Stack(new[] { a.Id, b.Id })!.Value;
+        store.DetachMember(gid, a.Id);
+        Assert.Null(b.GroupId);
+        Assert.False(a.Pinned);
+        Assert.False(b.Pinned);
+    }
 }

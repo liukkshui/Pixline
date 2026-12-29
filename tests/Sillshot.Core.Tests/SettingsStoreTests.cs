@@ -10,10 +10,11 @@ public class SettingsStoreTests
         var path = Path.Combine(Path.GetTempPath(), $"hl-{Guid.NewGuid():N}.json");
         try
         {
-            var s = new AppSettings { MaxShots = 30, TtlMinutes = 0, HotkeyCapture = "Ctrl+Shift+X" };
+            var s = new AppSettings { MaxShots = 30, TtlMinutes = 0, HotkeyCapture = "Ctrl+Shift+X", HotkeyScrollCapture = "Ctrl+Alt+L" };
             SettingsStore.Save(s, path);
             var back = SettingsStore.Load(path);
             Assert.Equal(30, back.MaxShots);
+            Assert.Equal("Ctrl+Alt+L", back.HotkeyScrollCapture);
             Assert.Equal(0, back.TtlMinutes);
             Assert.Equal("Ctrl+Shift+X", back.HotkeyCapture);
         }
@@ -25,7 +26,8 @@ public class SettingsStoreTests
     {
         var s = SettingsStore.Load(Path.Combine(Path.GetTempPath(), $"nope-{Guid.NewGuid():N}.json"));
         Assert.Equal(100, s.MaxShots);
-        Assert.Equal("Ctrl+Alt+S", s.HotkeyCapture);
+        Assert.Equal("Alt+Z", s.HotkeyCapture);
+        Assert.Equal("Alt+C", s.HotkeyScrollCapture);
         Assert.True(s.WriteTempFiles);
     }
 
@@ -35,7 +37,8 @@ public class SettingsStoreTests
     public void DefaultsCarryAllTaskFields()
     {
         var s = new AppSettings();
-        Assert.Equal("Ctrl+Alt+S", s.HotkeyCapture);
+        Assert.Equal("Alt+Z", s.HotkeyCapture);
+        Assert.Equal("Alt+C", s.HotkeyScrollCapture);
         Assert.Equal("Ctrl+Alt+T", s.HotkeyToggleLine);
         Assert.Equal(100, s.MaxShots);
         Assert.Equal(30, s.TtlMinutes);
@@ -74,6 +77,54 @@ public class SettingsStoreTests
     }
 
     [Fact]
+    public void HistoryThumbnailSizeDefaultsAndRoundTrips()
+    {
+        var path = Path.Combine(Path.GetTempPath(), $"sillshot-grid-{Guid.NewGuid():N}.json");
+        try
+        {
+            File.WriteAllText(path, "{}");
+            var settings = SettingsStore.Load(path);
+            Assert.Equal(1, settings.HistoryThumbnailSize);
+            foreach (var size in new[] { 0, 2, 1, -1, 3 })
+            {
+                var copy = SettingsStore.CloneWith(settings, s => s.HistoryThumbnailSize = size);
+                SettingsStore.Save(copy, path);
+                Assert.Equal(size is 0 or 2 ? size : 1, SettingsStore.Load(path).HistoryThumbnailSize);
+                Assert.Equal(1, settings.HistoryThumbnailSize);
+            }
+        }
+        finally { File.Delete(path); }
+    }
+
+    [Fact]
+    public void HomeWindowSizeDefaultsAndRoundTrips()
+    {
+        var path = Path.Combine(Path.GetTempPath(), $"sillshot-win-{Guid.NewGuid():N}.json");
+        try
+        {
+            File.WriteAllText(path, "{}");
+            var settings = SettingsStore.Load(path);
+            Assert.Equal(0, settings.HomeWindowWidth);
+            Assert.Equal(0, settings.HomeWindowHeight);
+            Assert.False(settings.HomeWindowMaximized);
+
+            var updated = SettingsStore.CloneWith(settings, s =>
+            {
+                s.HomeWindowWidth = 1120;
+                s.HomeWindowHeight = 760;
+                s.HomeWindowMaximized = true;
+            });
+            SettingsStore.Save(updated, path);
+
+            var reloaded = SettingsStore.Load(path);
+            Assert.Equal(1120, reloaded.HomeWindowWidth);
+            Assert.Equal(760, reloaded.HomeWindowHeight);
+            Assert.True(reloaded.HomeWindowMaximized);
+        }
+        finally { File.Delete(path); }
+    }
+
+    [Fact]
     public void LoadCorruptFileFallsBackToDefaults()
     {
         var path = Path.Combine(Path.GetTempPath(), $"hl-{Guid.NewGuid():N}.json");
@@ -82,7 +133,8 @@ public class SettingsStoreTests
             File.WriteAllText(path, "{{{ not json at all !!!");
             var s = SettingsStore.Load(path);
             Assert.Equal(100, s.MaxShots);
-            Assert.Equal("Ctrl+Alt+S", s.HotkeyCapture);
+            Assert.Equal("Alt+Z", s.HotkeyCapture);
+        Assert.Equal("Alt+C", s.HotkeyScrollCapture);
         }
         finally { File.Delete(path); }
     }
@@ -115,5 +167,40 @@ public class SettingsStoreTests
             Assert.Equal(42, SettingsStore.Load(path).MaxShots);
         }
         finally { Directory.Delete(dir, recursive: true); }
+    }
+
+    [Fact]
+    public void LegacyWriteTempFilesFalseResolvesToMemoryOnly()
+    {
+        var legacy = new AppSettings { WriteTempFiles = false, StorageModeExplicit = false };
+        Assert.Equal(Sillshot.Core.Storage.StorageMode.MemoryOnly, legacy.ResolveEffectiveStorageMode());
+
+        var explicitSmart = new AppSettings { WriteTempFiles = false, StorageModeExplicit = true, StorageMode = Sillshot.Core.Storage.StorageModeValue.Smart };
+        Assert.Equal(Sillshot.Core.Storage.StorageMode.SmartCache, explicitSmart.ResolveEffectiveStorageMode());
+    }
+
+    [Fact]
+    public void StorageSettingsRoundTrip()
+    {
+        var path = Path.Combine(Path.GetTempPath(), $"hl-storage-{Guid.NewGuid():N}.json");
+        try
+        {
+            var s = new AppSettings
+            {
+                StorageMode = Sillshot.Core.Storage.StorageModeValue.Memory,
+                StorageModeExplicit = true,
+                MemoryProfile = Sillshot.Core.Storage.MemoryProfileValue.Eco,
+                DiskCacheLimitMb = 4096,
+                CustomCacheDirectory = @"C:\Temp\CustomSillshotCache",
+            };
+            SettingsStore.Save(s, path);
+            var back = SettingsStore.Load(path);
+            Assert.Equal("memory", back.StorageMode);
+            Assert.True(back.StorageModeExplicit);
+            Assert.Equal("eco", back.MemoryProfile);
+            Assert.Equal(4096, back.DiskCacheLimitMb);
+            Assert.Equal(@"C:\Temp\CustomSillshotCache", back.CustomCacheDirectory);
+        }
+        finally { File.Delete(path); }
     }
 }

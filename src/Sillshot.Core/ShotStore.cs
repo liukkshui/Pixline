@@ -1,6 +1,7 @@
 using System.Collections.ObjectModel;
 using System.Diagnostics;
 using System.Windows.Media.Imaging;
+using Sillshot.Core.Storage;
 
 namespace Sillshot.Core;
 
@@ -15,6 +16,7 @@ public sealed class ShotStore
     private TimeSpan _ttl;
     private readonly long _budget;
     private readonly IClock _clock;
+    private readonly MediaAssetManager? _assetManager;
     private long _bytes;
     private long _seq;
 
@@ -56,7 +58,7 @@ public sealed class ShotStore
         }
     }
 
-    public ShotStore(int maxShots = 100, TimeSpan ttl = default, long memoryBudgetBytes = long.MaxValue, IClock clock = null!)
+    public ShotStore(int maxShots = 100, TimeSpan ttl = default, long memoryBudgetBytes = long.MaxValue, IClock clock = null!, MediaAssetManager? assetManager = null)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(maxShots, 1);
         ArgumentOutOfRangeException.ThrowIfLessThan(ttl, TimeSpan.Zero);
@@ -67,6 +69,7 @@ public sealed class ShotStore
         _ttl = ttl;
         _budget = memoryBudgetBytes;
         _clock = clock;
+        _assetManager = assetManager;
         _readOnlyShots = _shots.AsReadOnly();
     }
 
@@ -77,12 +80,34 @@ public sealed class ShotStore
     {
         // 冻结图才能安全地跨线程/在渲染线程上使用；这里提前炸，比在 PegView 里炸更容易定位。
         Debug.Assert(image.IsFrozen, "ShotStore.Add 只接受冻结的 BitmapSource");
+        if (_assetManager is not null)
+        {
+            var asset = _assetManager.RegisterImage(image);
+            return AddAsset(asset);
+        }
+
         var before = _shots.ToArray();
         var shot = new Shot { Image = image, CreatedAt = _clock.Now, Seq = ++_seq };
         _shots.Add(shot);
         _bytes += shot.ApproxBytes;
         Trim();
         // 新截图可能被预算/上限当场淘汰；只有集合真的变了才通知观察者。
+        if (!_shots.SequenceEqual(before)) Raise();
+        return shot;
+    }
+
+    /// <summary>直接挂入统一媒体资产句柄（避免重复注册/落盘）。</summary>
+    public Shot AddAsset(ImageAssetHandle asset)
+    {
+        ArgumentNullException.ThrowIfNull(asset);
+        asset.Retain();
+
+        var before = _shots.ToArray();
+        var shot = new Shot { Image = null!, CreatedAt = _clock.Now, Seq = ++_seq };
+        shot.SwapAssetInternal(asset);
+        _shots.Add(shot);
+        _bytes += shot.ApproxBytes;
+        Trim();
         if (!_shots.SequenceEqual(before)) Raise();
         return shot;
     }
@@ -106,6 +131,8 @@ public sealed class ShotStore
     public void RemoveAll()
     {
         if (_shots.Count == 0 && _undo.Count == 0) return;
+        foreach (var s in _shots) s.Asset?.Release();
+        foreach (var s in _undo) s.Asset?.Release();
         _shots.Clear();
         _undo.Clear();
         _bytes = 0;
@@ -121,7 +148,11 @@ public sealed class ShotStore
         _shots.Remove(shot);
         _bytes -= shot.ApproxBytes;
         _undo.Push(shot);
-        while (_undo.Count > UndoDepth) _undo.TrimBottom();
+        while (_undo.Count > UndoDepth)
+        {
+            var dropped = _undo.PopBottom();
+            dropped?.Asset?.Release();
+        }
 
         if (groupId is { } gid)
         {
@@ -216,10 +247,36 @@ public sealed class ShotStore
         var shot = _shots.FirstOrDefault(s => s.Id == id);
         if (shot is null || shot.Kind != ShotKind.Image || image is null) return false;
 
+        if (_assetManager is not null)
+        {
+            var nextAsset = _assetManager.RegisterImage(image, MediaKind.EditedImage);
+            return ReplaceAsset(id, nextAsset);
+        }
+
         // 内存记账要按新尺寸调整，否则换大图后预算会少算、换小图会多算。
         _bytes -= shot.ApproxBytes;
+        shot.Asset?.Release();
         shot.SwapImageInternal(image);
         _bytes += shot.ApproxBytes;
+
+        Trim();
+        Raise();
+        return true;
+    }
+
+    /// <summary>就地替换某张图的统一媒体资产句柄（保留 id/时间/钉住状态）。</summary>
+    public bool ReplaceAsset(Guid id, ImageAssetHandle asset)
+    {
+        ArgumentNullException.ThrowIfNull(asset);
+        var shot = _shots.FirstOrDefault(s => s.Id == id);
+        if (shot is null || shot.Kind != ShotKind.Image) return false;
+
+        asset.Retain();
+        var oldAsset = shot.Asset;
+        _bytes -= shot.ApproxBytes;
+        shot.SwapAssetInternal(asset);
+        _bytes += shot.ApproxBytes;
+        oldAsset?.Release();
 
         Trim();
         Raise();
@@ -241,9 +298,10 @@ public sealed class ShotStore
         for (var i = _shots.Count - 1; i >= 0; i--)
         {
             var shot = _shots[i];
-            if (shot.Pinned || shot.CreatedAt >= cutoff) continue;
+            if (shot.Pinned || shot.GroupId.HasValue || shot.CreatedAt >= cutoff) continue;
             _shots.RemoveAt(i);
             _bytes -= shot.ApproxBytes;
+            shot.Asset?.Release();
             removed = true;
         }
 
@@ -271,10 +329,11 @@ public sealed class ShotStore
 
     private bool EvictOldestUnpinned()
     {
-        var victim = _shots.FirstOrDefault(s => !s.Pinned);
+        var victim = _shots.FirstOrDefault(s => !s.Pinned && !s.GroupId.HasValue);
         if (victim is null) return false;
         _shots.Remove(victim);
         _bytes -= victim.ApproxBytes;
+        victim.Asset?.Release();
         return true;
     }
 
@@ -324,7 +383,7 @@ public sealed class ShotStore
     /// 校验（类型隔离硬约束）：
     /// - 有效成员 < 2 → 返回 null（UI 层已拦，这里兜底）；
     /// - Kind 混杂 → <see cref="ArgumentException"/>（防御性，UI 层已拦截不应触达）。
-    /// 组内条目全部强制 Pinned=true——组是用户显式整理物，等同钉住语义，防容量淘汰拆组。
+    /// 组内条目由 GroupId 单独保护，不覆盖个人钉住状态。
     /// 失效 id（已被淘汰）自动跳过并按实际成员重算。
     /// </summary>
     public Guid? Stack(IEnumerable<Guid> ids)
@@ -350,7 +409,6 @@ public sealed class ShotStore
         {
             members[i].GroupId = groupId;
             members[i].GroupOrder = i;          // 点选顺序 = 组序，最早点选在顶
-            members[i].Pinned = true;           // 组随成员钉住，防淘汰拆组
         }
         InvalidateGroupIndex();
         Raise();
@@ -360,7 +418,7 @@ public sealed class ShotStore
 
     /// <summary>
     /// 拆开一个组：全部成员解组回独立条目，按各自 CreatedAt 时间序自然归位。
-    /// 组钉住状态保留（拆开 ≠ 取消钉住——用户没说要把图撤出防淘汰保护）。
+    /// 解组解除组保护，保留每张图自己的钉住状态。
     /// 返回实际解除的成员数。
     /// </summary>
     public int Unstack(Guid groupId)
@@ -400,7 +458,11 @@ public sealed class ShotStore
             _shots.Remove(shot);
             _bytes -= shot.ApproxBytes;
             _undo.Push(shot);
-            while (_undo.Count > UndoDepth) _undo.TrimBottom();
+            while (_undo.Count > UndoDepth)
+            {
+                var dropped = _undo.PopBottom();
+                dropped?.Asset?.Release();
+            }
         }
         InvalidateGroupIndex();
         if (!_shots.SequenceEqual(before)) Raise();
@@ -457,12 +519,14 @@ public sealed class ShotStore
 
 internal static class StackExtensions
 {
-    // Stack<T> 没有 RemoveBottom；用临时栈反转
-    public static void TrimBottom<T>(this Stack<T> stack)
+    // Stack<T> 没有 RemoveBottom；用临时栈反转并返回被挤出的最底元素。
+    public static T? PopBottom<T>(this Stack<T> stack)
     {
-        if (stack.Count == 0) return;
+        if (stack.Count == 0) return default;
         var keep = stack.ToArray(); // 栈顶在前
+        var bottom = keep[^1];
         stack.Clear();
         for (var i = keep.Length - 2; i >= 0; i--) stack.Push(keep[i]);
+        return bottom;
     }
 }

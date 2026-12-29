@@ -232,10 +232,10 @@ public partial class LineWindow : Window
         _retractTimer.Tick += OnRetractTick;
 
         // 条子静止时 _ticker 会停，所以"移开就收起"不能只挂在 ticker 上。
-        // 这个轮询常驻（只在条子展开时工作），30ms 一次，够跟手又不费 CPU。
+        // 这个轮询常驻（只在条子展开时工作），50ms 一次，够跟手又不费 CPU。
         _cursorWatch = new DispatcherTimer(DispatcherPriority.Background)
         {
-            Interval = TimeSpan.FromMilliseconds(30)
+            Interval = TimeSpan.FromMilliseconds(50)
         };
         _cursorWatch.Tick += OnCursorWatch;
 
@@ -732,6 +732,8 @@ public partial class LineWindow : Window
     /// <summary>按选择集顺序刷新各相框的选中态与序号徽章。</summary>
     private void RefreshSelectionBadges()
     {
+        SelectedCountBadge.Visibility = _selection.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+        SelectedCountText.Text = $"已选 {_selection.Count} 项";
         for (var i = 0; i < _selection.Count; i++)
         {
             if (_pegById.TryGetValue(_selection[i], out var peg))
@@ -1218,9 +1220,13 @@ public partial class LineWindow : Window
         StartCursorWatch();
     }
 
+    /// <summary>晾衣绳收起时触发（供 App 回收可重建滑动预览缓存）。</summary>
+    public static event Action? AnyRetracted;
+
     public void SlideOut()
     {
         if (_closed) return;
+        LineMenu.CloseFor(this);
         // v1.2.5：绳收起前先把展开的叠放组折叠（规划 4.4 联动时序），
         // 展开项不随绳一起伸出屏幕外。
         CollapseExpandedStack(instant: true);
@@ -1239,6 +1245,7 @@ public partial class LineWindow : Window
         // 由 StackPeg 管理，绳收起时不能让摆动残角把组身带歪。
         foreach (var stack in _stackById.Values) stack.Freeze();
         ClearExitingMounts();
+        AnyRetracted?.Invoke();
     }
 
     /// <summary>
@@ -1277,27 +1284,67 @@ public partial class LineWindow : Window
 
         var g = Geometry;
         var b = g.PhysicalBounds;
+        if (cursor.Value.X < b.Left || cursor.Value.X >= b.Right || cursor.Value.Y < b.Top)
+            return false;
 
-        // 竖直方向：从屏幕顶边到条子当前底缘（滑动中按 Slide.Y 算实际位置）。
-        // v1.2.5：展开态叠放组会纵向长出 220 行高之外——光标停在展开组上时,
-        // 必须把它的高度算进底缘,否则 400ms 后绳子会连人带牌一起收走。
-        var lineHeight = LineHeight;
+        // 叠放集展开时：不能把全屏宽度都拉高到展开图集底缘，否则图集左右空白区也无法自动收起；
+        // 只保留顶部绳带、展开图集、其他可见相框/叠放位及撤销按钮作为保活命中区。
         if (_expandedStack is { IsExpanded: true } expanded &&
             Stage.Children.Contains(expanded))
         {
-            var stackTop = Canvas.GetTop(expanded);
-            var stackBottom = stackTop + expanded.Height;
-            lineHeight = Math.Max(LineHeight, stackBottom + 8);
-        }
-        var bottomPx = b.Top + (int)Math.Ceiling((lineHeight + Slide.Y) * g.Scale);
+            var dipX = (cursor.Value.X - b.Left) / g.Scale;
+            var dipY = (cursor.Value.Y - b.Top) / g.Scale - Slide.Y;
+            var activeRects = new List<DipRect>();
 
-        return cursor.Value.X >= b.Left && cursor.Value.X < b.Right
-            && cursor.Value.Y >= b.Top && cursor.Value.Y < bottomPx;
+            static void AddElementRect(List<DipRect> list, FrameworkElement el)
+            {
+                var left = Canvas.GetLeft(el);
+                var top = Canvas.GetTop(el);
+                var width = el.ActualWidth > 0 ? el.ActualWidth : el.Width;
+                var height = el.ActualHeight > 0 ? el.ActualHeight : el.Height;
+                if (double.IsNaN(left) || double.IsNaN(top) ||
+                    double.IsNaN(width) || double.IsNaN(height) ||
+                    width <= 0 || height <= 0) return;
+                list.Add(new DipRect(left, top, width, height));
+            }
+
+            AddElementRect(activeRects, expanded);
+            foreach (var peg in _ordered)
+            {
+                if (peg.Visibility == Visibility.Visible && Stage.Children.Contains(peg))
+                    AddElementRect(activeRects, peg);
+            }
+            foreach (var stack in _stackById.Values)
+            {
+                if (!ReferenceEquals(stack, expanded) &&
+                    stack.Visibility == Visibility.Visible &&
+                    Stage.Children.Contains(stack))
+                {
+                    AddElementRect(activeRects, stack);
+                }
+            }
+            if (UndoButton.Visibility == Visibility.Visible)
+            {
+                activeRects.Add(new DipRect(
+                    g.DipWidth - ChromeMarginRight - UndoWidth,
+                    UndoTop,
+                    UndoWidth,
+                    UndoHeight));
+            }
+
+            return PegLayout.IsCursorInExpandedLine(
+                dipX, dipY, g.DipWidth, RopeBandBottom, activeRects);
+        }
+
+        // 未展开时维持原有判定：屏幕顶边到条子当前底缘（滑动中按 Slide.Y 算实际位置）。
+        var bottomPx = b.Top + (int)Math.Ceiling((LineHeight + Slide.Y) * g.Scale);
+        return cursor.Value.Y < bottomPx;
     }
 
     private void OnRetractTick(object? sender, EventArgs e)
     {
         _retractTimer.Stop();
+        if (LineMenu.IsOpenFor(this)) return;
         // 双重确认：计时走满 + 光标确实已不在条子上，才收起。
         if (_closed || !IsOpen) return;
         if (IsCursorInsideLine()) return;
@@ -1316,7 +1363,7 @@ public partial class LineWindow : Window
     /// </summary>
     private void OnCursorWatch(object? sender, EventArgs e)
     {
-        if (_closed || !IsOpen || !IsVisible)
+        if (_closed || !IsOpen || !IsVisible || LineMenu.IsOpenFor(this))
         {
             _retractTimer.Stop();
             return;
@@ -1906,6 +1953,18 @@ public partial class LineWindow : Window
     // 点相框只做任务 9 的手势，绝不让条子抢前台/键盘焦点。
     private IntPtr NoActivateHook(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
     {
+        // Layered-window shadows still contain alpha. Pass empty pixels through
+        // without stealing clicks from the rope, neighbouring cards or buttons.
+        if (msg == 0x0084 && _stackSlots.Count > 0 && Mouse.Captured == null && Root.IsLoaded)
+        {
+            long packed = lParam.ToInt64();
+            var p = Root.PointFromScreen(new Point(unchecked((short)packed),unchecked((short)(packed >> 16))));
+            if (!IsInRopeBand(p) && Root.InputHitTest(p) == null)
+            {
+                handled = true;
+                return new IntPtr(-1); // HTTRANSPARENT
+            }
+        }
         if (msg != NativeMethods.WM_MOUSEACTIVATE) return IntPtr.Zero;
 
         handled = true;

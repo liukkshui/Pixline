@@ -53,8 +53,6 @@ public sealed class StackPeg : Border
 
     private readonly Grid _root = new();
     private readonly List<PegView> _pegs = new();
-    private readonly Border _badge = new();
-    private readonly TextBlock _badgeText = new();
     private readonly Border _previewCard = new();
     private readonly TextBlock _previewText = new();
     private readonly Border _collapseStrip = new();
@@ -167,18 +165,6 @@ public sealed class StackPeg : Border
 
     private void BuildCollapsedVisual()
     {
-        _badge.CornerRadius = new CornerRadius(8);
-        _badge.Background = new SolidColorBrush(Color.FromArgb(0xB3, 0x00, 0x00, 0x00));
-        _badge.Padding = new Thickness(6, 1, 6, 2);
-        _badge.HorizontalAlignment = HorizontalAlignment.Right;
-        _badge.VerticalAlignment = VerticalAlignment.Bottom;
-        _badge.Margin = new Thickness(0, 0, 4, 4);
-        _badge.IsHitTestVisible = false;
-        _badgeText.Foreground = Brushes.White;
-        _badgeText.FontSize = 11;
-        _badgeText.Text = "×2";
-        _badge.Child = _badgeText;
-
         _previewCard.CornerRadius = new CornerRadius(6);
         _previewCard.Background = new SolidColorBrush(Color.FromArgb(0xE6, 0x1C, 0x1C, 0x22));
         _previewCard.BorderBrush = new SolidColorBrush(Color.FromArgb(0x40, 0xFF, 0xFF, 0xFF));
@@ -201,9 +187,11 @@ public sealed class StackPeg : Border
     /// </summary>
     private void BuildCollapseStrip()
     {
-        _collapseStrip.Height = PegView.FrameTop + 2;
+        _collapseStrip.Height = PegView.ClipHeight + 2*PegView.HitPad;
+        _collapseStrip.Width = 14 + 2*PegView.HitPad;
+        _collapseStrip.Margin = new Thickness(0,PegView.ClipTop-PegView.HitPad,0,0);
         _collapseStrip.Background = Brushes.Transparent;
-        _collapseStrip.HorizontalAlignment = HorizontalAlignment.Stretch;
+        _collapseStrip.HorizontalAlignment = HorizontalAlignment.Center;
         _collapseStrip.VerticalAlignment = VerticalAlignment.Top;
         _collapseStrip.Visibility = Visibility.Collapsed;
         _collapseStrip.Cursor = Cursors.Hand;
@@ -249,6 +237,9 @@ public sealed class StackPeg : Border
                 Tone = _tone,
                 GroupMenuRequested = _groupMenuRequested,
             };
+            // Only the group swings on arrival. Clear the member's latent drop
+            // angle before its first mouse release wakes the physics ticker.
+            peg.FreezeSway();
             _pegs.Insert(0, peg);
             peg.DraggedOut += OnMemberDraggedOut;
             peg.AnimationNeeded += OnMemberAnimationNeeded;
@@ -256,10 +247,8 @@ public sealed class StackPeg : Border
         }
 
         // 徽章与预览牌永远压在最上层（成员是后加的，会盖住先加的元素）。
-        if (!_root.Children.Contains(_badge)) _root.Children.Add(_badge);
         if (!_root.Children.Contains(_previewCard)) _root.Children.Add(_previewCard);
         if (!_root.Children.Contains(_collapseStrip)) _root.Children.Add(_collapseStrip);
-        Panel.SetZIndex(_badge, 900);
         Panel.SetZIndex(_previewCard, 901);
         Panel.SetZIndex(_collapseStrip, 950);
 
@@ -268,7 +257,6 @@ public sealed class StackPeg : Border
         _swayTransform.Angle = 0;
 
         _viewport.SetLength(_memberIds.Count);
-        UpdateBadge();
         if (State == StackState.Expanded) LayoutExpanded();
         else LayoutCollapsed();
     }
@@ -290,12 +278,17 @@ public sealed class StackPeg : Border
         MemberDetached?.Invoke(gid, shotId);
     }
 
-    private void UpdateBadge()
+    protected override HitTestResult? HitTestCore(PointHitTestParameters hit)
     {
-        _badge.Visibility = _memberIds.Count >= 4 && State != StackState.Expanded
-            ? Visibility.Visible
-            : Visibility.Collapsed;
-        _badgeText.Text = $"×{_memberIds.Count}";
+        if (IsExpanded) return base.HitTestCore(hit);
+        // Translate through the live lift, rotation and layer transforms.
+        for (int i=0; i<Math.Min(3,_pegs.Count); i++)
+        {
+            var peg = _pegs[i];
+            if (peg.Visibility == Visibility.Visible && peg.StackContains(this,hit.HitPoint))
+                return new PointHitTestResult(this,hit.HitPoint);
+        }
+        return null;
     }
 
     /// <summary>收起态布局：最多三张可见，顶层完整、底下两层右下错位 + 微旋转。</summary>
@@ -309,9 +302,8 @@ public sealed class StackPeg : Border
             return;
         }
 
-        var top = _pegs[0];
-        Width = Math.Max(_pegs.Max(p => p.Width), top.Width);
-        Height = top.Height + LayerOffsetY * 2 + PegView.ShadowBottom;
+        Width = _pegs.Max(p => p.Width);
+        Height = _pegs.Take(3).Max(p => p.Height) + LayerOffsetY * 2 + PegView.ShadowBottom;
 
         for (var i = 0; i < _pegs.Count; i++)
         {
@@ -326,6 +318,7 @@ public sealed class StackPeg : Border
             peg.VerticalAlignment = VerticalAlignment.Top;
             peg.Margin = new Thickness(dx, dy, 0, 0);
             peg.SetStackedMemberStyle(stacked: true, showClip: i == 0);
+            if (i < 3) peg.SetStackCount(i == 0 ? _memberIds.Count : 0, true);
             Panel.SetZIndex(peg, _pegs.Count - i);
             peg.RenderTransform = new RotateTransform
             {
@@ -336,7 +329,6 @@ public sealed class StackPeg : Border
             ClearAnimations(peg);
         }
 
-        UpdateBadge();
         _previewCard.Visibility = Visibility.Collapsed;
         _collapseStrip.Visibility = Visibility.Collapsed;
         UpdateSwayOrigin();
@@ -374,12 +366,12 @@ public sealed class StackPeg : Border
     /// </summary>
     private void ApplyHover(bool on)
     {
-        if (_hovered == on) return;
+        if (_hovered == on && !_pressed) return;
         _hovered = on;
 
         if (on && State != StackState.Collapsed) return;
 
-        var scale = on ? 1.025 : 1.0;
+        var scale = on ? (_pressed ? .98 : 1.025) : 1.0;
         var ms = on ? 140 : 180;
         BeginAnim(_hoverScale, ScaleTransform.ScaleXProperty, scale, ms);
         BeginAnim(_hoverScale, ScaleTransform.ScaleYProperty, scale, ms);
@@ -398,12 +390,14 @@ public sealed class StackPeg : Border
     protected override void OnMouseEnter(MouseEventArgs e)
     {
         base.OnMouseEnter(e);
+        if (_pressed && !PhysicalLeftButtonDown) FinishPress();
         ApplyHover(true);
     }
 
     protected override void OnMouseLeave(MouseEventArgs e)
     {
         base.OnMouseLeave(e);
+        if (State == StackState.Collapsed) _pegs.FirstOrDefault()?.EndBrowse();
         ApplyHover(false);
     }
 
@@ -418,7 +412,11 @@ public sealed class StackPeg : Border
     /// <summary>推进一帧。展开态不摆（一摞摊开的纸不会整体晃），按指数衰减收向 0；同时推进成员回正。</summary>
     public bool StepSway(double dt)
     {
-        var settled = _sway.Step(dt, allowed: State != StackState.Expanded);
+        var browsing = State == StackState.Collapsed
+            ? _pegs.Count > 0 && _pegs[0].IsBrowsing
+            : _pegs.Any(p => p.IsBrowsing);
+        var settled = browsing ? _sway.StepPreview(dt)
+                               : _sway.Step(dt, allowed: State != StackState.Expanded);
         _swayTransform.Angle = _sway.Angle;
         foreach (var peg in _pegs)
         {
@@ -460,12 +458,13 @@ public sealed class StackPeg : Border
     {
         if (State == StackState.Expanded || _memberIds.Count == 0) return;
 
+        _pressed = false;
+        ApplyHover(false);
         State = StackState.Expanded;
         FitViewportToScreen();
         _viewport.Reset();
 
         SetMembersHitTest(true);
-        _badge.Visibility = Visibility.Collapsed;
         _collapseStrip.Visibility = Visibility.Visible;
 
         // 顺序：先按展开态把尺寸/边距/可见性摆好（此时不动 RenderTransform），
@@ -474,7 +473,6 @@ public sealed class StackPeg : Border
         PlayExpandAnimation();
 
         UpdatePreviewCard();
-        Nudge(-0.2);   // 展开瞬间给一点反冲，和单张"揭开"的观感一致
 
         Log.Debug($"叠放展开 group={GroupId} n={_memberIds.Count} visible={_viewport.Count} " +
                   $"hidden={_viewport.HiddenBelow} size={Width:0.#}x{Height:0.#}");
@@ -539,6 +537,7 @@ public sealed class StackPeg : Border
     /// <summary>绳收起时冻结：展开态直接折叠，并清掉一切动画残留。</summary>
     public void Freeze()
     {
+        FinishPress();
         if (State != StackState.Collapsed) Collapse(instant: true);
         foreach (var peg in _pegs) ClearAnimations(peg);
         FreezeSway();
@@ -619,7 +618,9 @@ public sealed class StackPeg : Border
             var row = i - _viewport.Offset;
             var topY = row * step;
             peg.Margin = new Thickness(0, topY, 0, 0);
-            peg.SetStackedMemberStyle(stacked: true, showClip: row == 0);
+            double covered = row == 0 ? 0 : Math.Max(0,_pegs[i-1].FrameBounds.Height-step);
+            peg.SetStackedMemberStyle(stacked: true, showClip: row == 0, expanded: true, coveredTop: covered);
+            peg.SetStackCount(0, false);
             Panel.SetZIndex(peg, _pegs.Count - row);
 
             var bottom = topY + peg.Height;
@@ -636,10 +637,18 @@ public sealed class StackPeg : Border
     private void UpdatePreviewCard()
     {
         _previewCard.Visibility = _viewport.HiddenBelow > 0 ? Visibility.Visible : Visibility.Collapsed;
-        _previewText.Text = $"+{_viewport.HiddenBelow} 张 · 滚轮翻看";
+        _previewText.Text = $"{_viewport.Offset + 1}–{_viewport.Offset + _viewport.Count} / {_memberIds.Count} 张";
+        _previewText.ToolTip = "滚轮翻看 · 单击顶部收起";
     }
 
-    private double ExpandStep() => Math.Max(12, TopFrameHeight() * ExpandStepRatio);
+    private double ExpandStep()
+    {
+        var step = Math.Max(12,TopFrameHeight()*ExpandStepRatio);
+        // A short top shot must not cover a lower card's badge when expanded.
+        if (_pegs.Any(p => p.HasPanPreview))
+            step = Math.Max(step,_pegs.Max(p => p.FrameBounds.Height)*ExpandStepRatio);
+        return step;
+    }
 
     private double TopFrameHeight()
     {
@@ -808,7 +817,18 @@ public sealed class StackPeg : Border
     // ---------------- 输入 ----------------
 
     private Point _pressPoint;
-    private bool _pressed;
+    private bool _pressed, _moved;
+    private const double ClickSlop = 6;
+
+    private void FinishPress()
+    {
+        if (!_pressed) return;
+        _pressed = false;
+        var scale = _hovered ? 1.025 : 1;
+        BeginAnim(_hoverScale, ScaleTransform.ScaleXProperty, scale, 110);
+        BeginAnim(_hoverScale, ScaleTransform.ScaleYProperty, scale, 110);
+        BeginAnim(_hoverLift, TranslateTransform.YProperty, RestLift, 120);
+    }
 
     private const int VkLButton = 0x01;
 
@@ -838,6 +858,7 @@ public sealed class StackPeg : Border
     protected override void OnMouseLeftButtonDown(MouseButtonEventArgs e)
     {
         base.OnMouseLeftButtonDown(e);
+        if (State == StackState.Collapsed) _pegs.FirstOrDefault()?.EndBrowse();
 
         // Collapsing 不吞输入：立刻落定成收起态，然后按正常收起态流程继续走
         // （旧版在这里 return，导致收起动画期内的点击全部丢失）。
@@ -849,7 +870,7 @@ public sealed class StackPeg : Border
         {
             // 展开态：成员已恢复命中，能走到这里说明点的是組内空白或预览牌 → 收起。
             // v1.2.6：成员自己吃掉的点击不能连带收起整组（修复"点一张照片整摞收起来"）。
-            if (!IsMemberSource(e.OriginalSource))
+            if (!ReferenceEquals(e.OriginalSource,_collapseStrip) && !IsMemberSource(e.OriginalSource))
             {
                 Collapse();
                 Log.Debug($"叠放收起(点空白) group={GroupId}");
@@ -862,7 +883,10 @@ public sealed class StackPeg : Border
         // 这里刻意**不做鼠标捕获**：条子是非激活的分层窗口，捕获随时会被系统或别的元素抢走，
         // 一旦抢走按下状态就会作废，单击（展开）跟着丢。而单击根本不需要捕获——
         // 只有"鼠标已经离开元素还能收到抬起"才需要，那种场景是拖出，由移动阈值单独判。
-        _pressPoint = e.GetPosition(this);
+        _pressPoint = e.GetPosition(Window.GetWindow(this) ?? (IInputElement)this);
+        _moved = false;
+        BeginAnim(_hoverScale, ScaleTransform.ScaleXProperty, .98, 75);
+        BeginAnim(_hoverScale, ScaleTransform.ScaleYProperty, .98, 75);
         _pressed = true;
         _dragged = false;
         _topPulled = false;
@@ -873,23 +897,25 @@ public sealed class StackPeg : Border
     protected override void OnMouseMove(MouseEventArgs e)
     {
         base.OnMouseMove(e);
+        if (State == StackState.Collapsed && !_pressed) _pegs.FirstOrDefault()?.BrowseAt(e);
         if (!_pressed || State != StackState.Collapsed) return;
 
         // 按键已经不在了（抬起事件没落到这里）→ 这次按下作废，别让它影响下一次。
         if (!PhysicalLeftButtonDown)
         {
-            _pressed = false;
+            FinishPress();
             return;
         }
 
-        var delta = e.GetPosition(this) - _pressPoint;
+        var delta = e.GetPosition(Window.GetWindow(this) ?? (IInputElement)this) - _pressPoint;
+        if (delta.LengthSquared > ClickSlop * ClickSlop) _moved = true;
 
         // 往上提够远 → 抽走视觉最上层那张（v1.2.6 P1-4）。
         // 与下拽整摞是同一套手势的另一半：往下是"整摞一起拿"，往上是"只抽一张"。
         // 走 MemberDetached 那条既有链路（外层去 store 摘成员），不在这里改 store。
         if (delta.Y <= -TopPullDistance)
         {
-            _pressed = false;
+            FinishPress();
             _dragged = false;
             _topPulled = true;
             BeginAnim(_hoverLift, TranslateTransform.YProperty, RestLift, 90);
@@ -909,7 +935,7 @@ public sealed class StackPeg : Border
         if (Math.Abs(delta.Y) < StackDragReleaseDistance) return;
 
         // 往下拽够远 → 整组拖出（收起态语义：整摞一起拿）。
-        _pressed = false;
+        FinishPress();
         _dragged = true;
         if (GroupId is { } gid) StackDragRequested?.Invoke(gid);
         e.Handled = true;
@@ -944,7 +970,7 @@ public sealed class StackPeg : Border
         var wasDragged = _dragged;
         var wasTopPulled = _topPulled;
         var held = Environment.TickCount64 - _pressAt;
-        _pressed = false;
+        FinishPress();
         _dragged = false;
         _topPulled = false;
 
@@ -953,7 +979,8 @@ public sealed class StackPeg : Border
             BeginAnim(_hoverLift, TranslateTransform.YProperty, RestLift, 140);
 
         // 按住没拽、且抬起紧跟按下 = 单击：收起态 → 展开。
-        if (wasPressed && !wasDragged && !wasTopPulled
+        if (wasPressed && !_moved && !wasDragged && !wasTopPulled
+            && (e.GetPosition(Window.GetWindow(this) ?? (IInputElement)this) - _pressPoint).LengthSquared <= ClickSlop*ClickSlop
             && State == StackState.Collapsed && held <= StackClickMaxHoldMs)
         {
             Expand();
@@ -1016,11 +1043,11 @@ public sealed class StackPeg : Border
         };
         menu.Items.Add(removeItem);
 
-        menu.IsOpen = true;
+        LineMenu.Show(this, menu);
     }
 
     /// <summary>复制顶张（展开态快速取第一张，不必先拖出来）。</summary>
-    private void CopyTop(Guid gid)
+    private async void CopyTop(Guid gid)
     {
         var members = _store.GetGroup(gid);
         if (members.Count == 0) return;
@@ -1034,13 +1061,15 @@ public sealed class StackPeg : Border
             return;
         }
 
-        if (top.Image is null) return;
-        if (Sillshot.Services.ClipboardService.TrySetImage(top.Image, out var error))
+        using var lease = top.Asset?.AcquireUsageLock();
+        var topImage = top.Asset is { } asset ? await asset.GetFullImageAsync() : top.GetFullImage();
+        if (topImage is null) return;
+        if (Sillshot.Services.ClipboardService.TrySetImage(topImage, out var error))
             Log.Info($"复制顶张图片 group={gid}");
         else Log.Error($"复制顶张图片失败 group={gid}: {error}");
     }
 
-    private void SaveAll(Guid gid)
+    private async void SaveAll(Guid gid)
     {
         var members = _store.GetGroup(gid);
         if (members.Count == 0) return;
@@ -1064,14 +1093,20 @@ public sealed class StackPeg : Border
                     System.IO.File.WriteAllText(path, shot.Text ?? string.Empty,
                         new System.Text.UTF8Encoding(false));
                 }
-                else if (shot.Image is not null)
+                else
                 {
+                    using var lease = shot.Asset?.AcquireUsageLock();
+                    var full = shot.Asset is { } asset ? await asset.GetFullImageAsync() : shot.GetFullImage();
+                    if (full is null) continue;
                     var path = System.IO.Path.Combine(dialog.SelectedPath,
                         $"shot-{shot.CreatedAt:yyyyMMdd-HHmmss}-{++n}.png");
-                    var encoder = new System.Windows.Media.Imaging.PngBitmapEncoder();
-                    encoder.Frames.Add(System.Windows.Media.Imaging.BitmapFrame.Create(shot.Image));
-                    using var fs = System.IO.File.Create(path);
-                    encoder.Save(fs);
+                    await System.Threading.Tasks.Task.Run(() =>
+                    {
+                        var encoder = new System.Windows.Media.Imaging.PngBitmapEncoder();
+                        encoder.Frames.Add(System.Windows.Media.Imaging.BitmapFrame.Create(full));
+                        using var fs = System.IO.File.Create(path);
+                        encoder.Save(fs);
+                    });
                 }
             }
             catch (Exception ex)
@@ -1082,7 +1117,7 @@ public sealed class StackPeg : Border
         Log.Info($"全部另存完成 group={gid} n={n} dir={dialog.SelectedPath}");
     }
 
-    private void CopyAll(Guid gid)
+    private async void CopyAll(Guid gid)
     {
         var members = _store.GetGroup(gid);
         if (members.Count == 0) return;
@@ -1098,10 +1133,13 @@ public sealed class StackPeg : Border
         }
 
         // 图片组：剪贴板一次只装得下一张位图 —— 放顶图，组内其余靠"整组拖出"落文件。
-        var top = members.FirstOrDefault(m => m.Image is not null);
-        if (top?.Image is null) return;
+        var top = members.FirstOrDefault(m => m.Kind == ShotKind.Image);
+        if (top is null) return;
+        using var lease = top.Asset?.AcquireUsageLock();
+        var topImage = top.Asset is { } asset ? await asset.GetFullImageAsync() : top.GetFullImage();
+        if (topImage is null) return;
 
-        if (Sillshot.Services.ClipboardService.TrySetImage(top.Image, out var error))
+        if (Sillshot.Services.ClipboardService.TrySetImage(topImage, out var error))
             Log.Info($"复制全部图片 group={gid} n={members.Count}（剪贴板放顶图）");
         else Log.Error($"复制全部图片失败 group={gid}: {error}");
     }

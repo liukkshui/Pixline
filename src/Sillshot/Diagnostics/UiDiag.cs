@@ -249,9 +249,10 @@ internal static class UiDiag
             Report(home.WindowStyle == WindowStyle.SingleBorderWindow, "首页使用系统标题栏");
             Report(home.Background is SolidColorBrush { Color.A: 255 }, "首页背景是不透明白");
 
-            var navs = new[] { "NavHistory", "NavGuide", "NavEdited", "NavSettings" };
+            var navs = new[] { "NavHistory", "NavGuide", "NavSettings" };
+            Report(home.FindName("FilterEdited") is RadioButton, "历史记录提供已编辑筛选");
             var missingNav = navs.Where(n => home.FindName(n) is not RadioButton).ToList();
-            Report(missingNav.Count == 0, "四个导航项齐全", missingNav.Count == 0
+            Report(missingNav.Count == 0, "三个导航项齐全", missingNav.Count == 0
                 ? null
                 : "缺少：" + string.Join(", ", missingNav));
 
@@ -263,7 +264,7 @@ internal static class UiDiag
             }
 
             Report(home.FindName("HistoryScroll") is ScrollViewer
-                   && home.FindName("EditedScroll") is ScrollViewer
+                   && home.FindName("PageGuide") is ScrollViewer
                    && home.FindName("SettingsScroll") is ScrollViewer,
                 "三页滚动容器已命名（切页时能回到顶部）");
 

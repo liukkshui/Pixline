@@ -1,19 +1,41 @@
 namespace Sillshot.Core;
 
 using System.Text.Json.Serialization;
+using Sillshot.Core.Storage;
 
 /// <summary>运行时设置；存成 JSON，TokenStore 从 %APPDATA%\Sillshot\settings.json 读取。</summary>
 public sealed class AppSettings
 {
-    public string HotkeyCapture { get; set; } = "Ctrl+Alt+S";
+    public string HotkeyCapture { get; set; } = "Alt+Z";
     public string HotkeyToggleLine { get; set; } = "Ctrl+Alt+T";
 
-    /// <summary>长截图热键（v0.4.0）。</summary>
-    public string HotkeyScrollCapture { get; set; } = "Ctrl+Alt+L";
+    /// <summary>长截图浮窗：auto 自动识别，standard 标准，stream 虚拟屏兼容。</summary>
+    public string ScrollDisplayMode { get; set; } = "auto";
+    public string HotkeyScrollCapture { get; set; } = "Alt+C";
     public int MaxShots { get; set; } = 100;    // 上限（兼容旧名，语义=上限）
     [JsonIgnore]  // 别名；持久化走底层 MaxShots，避免序列化时 setter 反把值 clamp 回 50
     public int MaxItems { get => MaxShots; set => MaxShots = Math.Clamp(value, 50, 500); }
     public int VisibleCount { get; set; } = 5;
+
+    /// <summary>历史记录网格的缩略图档位：0 小、1 标准、2 大。旧配置默认使用标准。</summary>
+    private int _historyThumbnailSize = 1;
+    public int HistoryThumbnailSize
+    {
+        get => _historyThumbnailSize;
+        set => _historyThumbnailSize = value is >= 0 and <= 2 ? value : 1;
+    }
+
+    public bool HistoryOldestFirst { get; set; }
+
+    /// <summary>首页窗口记忆宽度（DIP）；0 表示尚未手动调整，启动时按屏幕自动适配。</summary>
+    public double HomeWindowWidth { get; set; }
+
+    /// <summary>首页窗口记忆高度（DIP）；0 表示尚未手动调整，启动时按屏幕自动适配。</summary>
+    public double HomeWindowHeight { get; set; }
+
+    /// <summary>首页窗口关闭/隐藏前是否处于最大化状态。</summary>
+    public bool HomeWindowMaximized { get; set; }
+
     public int ClearHours { get; set; } = 12;
     public int TtlMinutes { get; set; } = 30;
     public bool WriteTempFiles { get; set; } = true;
@@ -121,6 +143,33 @@ public sealed class AppSettings
     /// 默认 4 张，可选 2–6 张；超出部分展开后用滚轮纵向预览（ExpandViewport 翻页）。
     /// </summary>
     public int StackExpandVisibleMax { get; set; } = StackExpandLimit.Default;
+
+    // --- v1.2.8.2 轻量化存储与缓存 ---
+
+    /// <summary>图片存储模式：smart（智能缓存，推荐）/ memory（仅内存模式）。</summary>
+    public string StorageMode { get; set; } = StorageModeValue.Smart;
+
+    /// <summary>用户是否显式选择过存储模式；为 false 且 WriteTempFiles 为 false 时按仅内存模式兼容处理。</summary>
+    public bool StorageModeExplicit { get; set; }
+
+    /// <summary>内存使用策略：eco / balanced / performance。</summary>
+    public string MemoryProfile { get; set; } = MemoryProfileValue.Balanced;
+
+    /// <summary>磁盘缓存上限（MB），默认 2048 MB（2 GB）。</summary>
+    public int DiskCacheLimitMb { get; set; } = 2048;
+
+    /// <summary>自定义缓存根目录；为空时使用 %LOCALAPPDATA%\Sillshot\cache。</summary>
+    public string CustomCacheDirectory { get; set; } = string.Empty;
+
+    /// <summary>解析实际生效的存储模式（兼顾老版本关闭临时文件的隐私偏好）。</summary>
+    public StorageMode ResolveEffectiveStorageMode()
+    {
+        if (!StorageModeExplicit && !WriteTempFiles)
+            return Storage.StorageMode.MemoryOnly;
+        return StorageModeValue.Parse(StorageMode);
+    }
+
+    public static int ClampDiskCacheLimitMb(int mb) => Math.Clamp(mb, 256, 16384);
 }
 
 /// <summary>关闭行为的取值与解析（字符串进 JSON，集中管避免魔法值散落）。</summary>

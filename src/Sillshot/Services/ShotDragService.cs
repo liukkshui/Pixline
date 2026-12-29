@@ -120,6 +120,7 @@ public static class ShotDragService
 
         CurrentShotId = shotId;
         Stream? png = null;
+        using var lease = shot.Asset?.AcquireUsageLock();
         try
         {
             DragStarted?.Invoke(shotId);
@@ -142,14 +143,21 @@ public static class ShotDragService
                 return textEffects;
             }
 
-            data.SetImage(shot.Image);
+            var fullImage = shot.GetFullImage();
+            if (fullImage is null)
+            {
+                Log.Error($"拖出忽略：shot={shot.Id} 原图不可用");
+                return DragDropEffects.None;
+            }
+
+            data.SetImage(fullImage);
 
             // 浏览器/网页上传框更认 image/png 这一口；多给一份不吃亏。
             try
             {
                 var buffer = new MemoryStream();
                 var encoder = new PngBitmapEncoder();
-                encoder.Frames.Add(BitmapFrame.Create(shot.Image));
+                encoder.Frames.Add(BitmapFrame.Create(fullImage));
                 encoder.Save(buffer);
                 buffer.Position = 0;
                 png = buffer;
@@ -164,13 +172,15 @@ public static class ShotDragService
             {
                 try
                 {
-                    // 缓存文件可能已被 CleanCache 删掉（24h 过期）或用户手动清了缓存目录。
-                    // 此时 shot.TempPath 仍指向一个不存在的路径 —— 直接塞进 DataObject 的话，
-                    // 桌面/资源管理器会因为「文件不存在」拒绝接收，拖拽就"什么都没发生"。
-                    // 所以必须校验存在性，失效就重新写一份。
-                    if (shot.TempPath is null || !File.Exists(shot.TempPath))
+                    // 优先复用统一存储层已有的无损 PNG 原图，避免重复编码。
+                    var reusePath = shot.Asset?.GetOrCreateDragFile(true);
+                    if (!string.IsNullOrEmpty(reusePath) && File.Exists(reusePath))
                     {
-                        shot.TempPath = WriteTemp(shot.Image);
+                        shot.TempPath = reusePath;
+                    }
+                    else if (shot.TempPath is null || !File.Exists(shot.TempPath))
+                    {
+                        shot.TempPath = WriteTemp(fullImage);
                         Log.Debug($"拖拽临时文件已重建 shot={shot.Id} path={shot.TempPath}");
                     }
 
@@ -261,54 +271,70 @@ public static class ShotDragService
                 return textEffects;
             }
 
-            // 图片组：每张一个临时 PNG + 顶图位图
+            // 图片组：每张优先复用无损磁盘原图，顶图按需获取
             var imageFiles = new StringCollection();
             BitmapSource? top = null;
             var imageSkipped = 0;
-            foreach (var shot in members)
+            var leases = new List<IDisposable>();
+            try
             {
-                if (shot.Image is null) continue;
-                top ??= shot.Image;
-                // 组拖的落文件能力受"允许临时文件"开关约束：关掉时只给位图，不铺一屏临时 PNG。
-                if (!allowTempFile) continue;
-                if (imageFiles.Count >= MaxGroupDragFiles) { imageSkipped++; continue; }
-                try
+                foreach (var shot in members)
                 {
-                    if (shot.TempPath is null || !File.Exists(shot.TempPath))
-                        shot.TempPath = WriteTemp(shot.Image);
-                    imageFiles.Add(shot.TempPath);
+                    if (shot.Kind != ShotKind.Image) continue;
+                    if (shot.Asset is not null) leases.Add(shot.Asset.AcquireUsageLock());
+                    top ??= shot.GetFullImage();
+                    if (!allowTempFile) continue;
+                    if (imageFiles.Count >= MaxGroupDragFiles) { imageSkipped++; continue; }
+                    try
+                    {
+                        var reusePath = shot.Asset?.GetOrCreateDragFile(true);
+                        if (!string.IsNullOrEmpty(reusePath) && File.Exists(reusePath))
+                        {
+                            shot.TempPath = reusePath;
+                        }
+                        else if (shot.TempPath is null || !File.Exists(shot.TempPath))
+                        {
+                            var full = shot.GetFullImage();
+                            if (full is not null) shot.TempPath = WriteTemp(full);
+                        }
+                        if (!string.IsNullOrEmpty(shot.TempPath) && File.Exists(shot.TempPath))
+                            imageFiles.Add(shot.TempPath);
+                    }
+                    catch (Exception ex)
+                    {
+                        Log.Error($"写组拖临时 PNG 失败（该张降级位图）shot={shot.Id}", ex);
+                    }
                 }
-                catch (Exception ex)
+                if (imageFiles.Count > 0) data.SetFileDropList(imageFiles);
+                if (imageSkipped > 0)
+                    Log.Info($"整组拖出：文件列表按上限截断 group={groupId} 上限={MaxGroupDragFiles} 跳过={imageSkipped}");
+                if (top is not null)
                 {
-                    Log.Error($"写组拖临时 PNG 失败（该张降级位图）shot={shot.Id}", ex);
+                    data.SetImage(top);
+                    try
+                    {
+                        var buffer = new MemoryStream();
+                        var encoder = new PngBitmapEncoder();
+                        encoder.Frames.Add(BitmapFrame.Create(top));
+                        encoder.Save(buffer);
+                        buffer.Position = 0;
+                        pngs.Add(buffer);
+                        data.SetData("PNG", buffer, false);
+                    }
+                    catch (Exception ex)
+                    {
+                        Log.Debug($"准备组拖 PNG 流失败：{ex.Message}");
+                    }
                 }
-            }
-            if (imageFiles.Count > 0) data.SetFileDropList(imageFiles);
-            if (imageSkipped > 0)
-                Log.Info($"整组拖出：文件列表按上限截断 group={groupId} 上限={MaxGroupDragFiles} 跳过={imageSkipped}");
-            if (top is not null)
-            {
-                data.SetImage(top);
-                // PNG 流给浏览器上传框的降级口（顶图）
-                try
-                {
-                    var buffer = new MemoryStream();
-                    var encoder = new PngBitmapEncoder();
-                    encoder.Frames.Add(BitmapFrame.Create(top));
-                    encoder.Save(buffer);
-                    buffer.Position = 0;
-                    pngs.Add(buffer);
-                    data.SetData("PNG", buffer, false);
-                }
-                catch (Exception ex)
-                {
-                    Log.Debug($"准备组拖 PNG 流失败：{ex.Message}");
-                }
-            }
 
-            var effects = DragDrop.DoDragDrop(source, data, DragDropEffects.Copy);
-            Log.Info($"整组拖出结束 group={groupId} n={members.Count} effects={effects}");
-            return effects;
+                var effects = DragDrop.DoDragDrop(source, data, DragDropEffects.Copy);
+                Log.Info($"整组拖出结束 group={groupId} n={members.Count} effects={effects}");
+                return effects;
+            }
+            finally
+            {
+                foreach (var l in leases) l.Dispose();
+            }
         }
         catch (Exception ex)
         {

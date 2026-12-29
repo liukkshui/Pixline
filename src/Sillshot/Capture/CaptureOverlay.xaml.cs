@@ -36,10 +36,11 @@ public partial class CaptureOverlay : Window
     private const int ProbeSlowLimit = 5;
 
     private readonly BitmapSource _frozen;
-    private readonly double _scale;
+    private double _scale;
     private readonly int _originX;
     private readonly int _originY;
     private bool _dragging;
+    private bool _completed;
     private Point _startPx;
     private Int32Rect _selection;
 
@@ -68,11 +69,34 @@ public partial class CaptureOverlay : Window
     private bool _selectionOnly;
     private BitmapSource? _result;
 
+    /// <summary>完成（提交选区）或取消（Esc/右键/关闭）时触发，仅触发一次。</summary>
+    public event Action<CaptureOverlay, BitmapSource?>? Completed;
+
+    /// <summary>光标移入本屏覆盖层时触发，供多屏协调器切换焦点与清理其余屏悬停框。</summary>
+    public event Action<CaptureOverlay>? PointerEntered;
+
+    /// <summary>当前是否正在拖动选区。</summary>
+    public bool IsDragging => _dragging;
+
+    /// <summary>已选区域对应的屏幕绝对物理像素矩形。</summary>
+    public Int32Rect SelectedScreenRectPx => new(
+        _selection.X + _originX,
+        _selection.Y + _originY,
+        _selection.Width,
+        _selection.Height);
+
+    /// <summary>清理非拖动状态下的悬停嗅探框（光标切去另一块屏时调用）。</summary>
+    public void ClearTransientVisuals()
+    {
+        if (!_dragging) SetSniffed(null);
+    }
+
     /// <param name="frozen">冻结后的物理像素位图（BGRA32，@96 DPI 元数据）。</param>
-    /// <param name="originX">虚拟屏左上角的物理像素 X（多屏时可能为负）。</param>
-    /// <param name="originY">虚拟屏左上角的物理像素 Y。</param>
+    /// <param name="originX">覆盖层左上角的物理像素 X（多屏时可能为负）。</param>
+    /// <param name="originY">覆盖层左上角的物理像素 Y。</param>
     /// <param name="scale">显示器的 dpi/96；覆盖层用它把物理像素换成 DIP。</param>
-    public CaptureOverlay(BitmapSource frozen, int originX, int originY, double scale)
+    /// <param name="selectionOnly">是否仅用于选择矩形区域（如长截图）。</param>
+    public CaptureOverlay(BitmapSource frozen, int originX, int originY, double scale, bool selectionOnly = false)
     {
         if (!(scale > 0) || double.IsInfinity(scale))
             throw new ArgumentOutOfRangeException(nameof(scale), scale, "缩放比例必须是正数");
@@ -82,9 +106,10 @@ public partial class CaptureOverlay : Window
         _scale = scale;
         _originX = originX;
         _originY = originY;
+        _selectionOnly = selectionOnly;
         Frozen.Source = frozen;
 
-        // 物理像素 → DIP。WindowStartupLocation 必须是 Manual，否则会被系统摆到居中/默认位置。
+        // 物理像素 → DIP。真实外框会在 SourceInitialized/Loaded 用 SetWindowPos 按物理像素钉死。
         Left = originX / scale;
         Top = originY / scale;
         Width = frozen.PixelWidth / scale;
@@ -99,6 +124,11 @@ public partial class CaptureOverlay : Window
         Closed += (_, _) =>
         {
             if (IsMouseCaptured) ReleaseMouseCapture();
+            if (!_completed)
+            {
+                _completed = true;
+                Completed?.Invoke(this, null);
+            }
         };
     }
 
@@ -139,23 +169,61 @@ public partial class CaptureOverlay : Window
 
         // 只加 WS_EX_TOOLWINDOW（不列进 Alt+Tab / 任务切换器），刻意不加 WS_EX_NOACTIVATE：
         // 覆盖层要靠键盘焦点收 Esc，不能激活就没法取消。
-        // Alt+Tab 的登记发生在窗口显示之前，所以这个标志必须在 ShowDialog 之前设好。
+        // Alt+Tab 的登记发生在窗口显示之前，所以这个标志必须在 Show/ShowDialog 之前设好。
         var hwnd = new WindowInteropHelper(this).Handle;
         var ex = NativeMethods.GetWindowLongPtr(hwnd, NativeMethods.GWL_EXSTYLE).ToInt64();
         NativeMethods.SetWindowLongPtr(
             hwnd, NativeMethods.GWL_EXSTYLE, new IntPtr(ex | NativeMethods.WS_EX_TOOLWINDOW));
+
+        PlaceOnMonitor();
+    }
+
+    private void PlaceOnMonitor()
+    {
+        var hwnd = new WindowInteropHelper(this).Handle;
+        if (hwnd == IntPtr.Zero) return;
+
+        NativeMethods.SetWindowPos(
+            hwnd, NativeMethods.HWND_TOPMOST,
+            _originX, _originY, _frozen.PixelWidth, _frozen.PixelHeight,
+            NativeMethods.SWP_NOACTIVATE);
+    }
+
+    private void SyncScaleFromDpi(DpiScale dpi)
+    {
+        if (dpi.DpiScaleX <= 0 || double.IsInfinity(dpi.DpiScaleX)) return;
+        if (Math.Abs(dpi.DpiScaleX - _scale) <= 0.001) return;
+
+        _scale = dpi.DpiScaleX;
+        Width = _frozen.PixelWidth / _scale;
+        Height = _frozen.PixelHeight / _scale;
+        if (SelectionMath.IsUsable(_selection))
+            RenderSelection();
+        else
+            RenderDim();
+    }
+
+    protected override void OnDpiChanged(DpiScale oldDpi, DpiScale newDpi)
+    {
+        base.OnDpiChanged(oldDpi, newDpi);
+        SyncScaleFromDpi(newDpi);
+        PlaceOnMonitor();
+    }
+
+    protected override void OnMouseEnter(MouseEventArgs e)
+    {
+        base.OnMouseEnter(e);
+        PointerEntered?.Invoke(this);
     }
 
     private void OnLoaded(object sender, RoutedEventArgs e)
     {
-        Activate();
-        Focus();
+        PlaceOnMonitor();
+        SyncScaleFromDpi(VisualTreeHelper.GetDpi(this));
 
         var dpi = VisualTreeHelper.GetDpi(this);
-        if (Math.Abs(dpi.DpiScaleX - _scale) > 0.01)
-            Log.Error($"覆盖层 DPI 不一致：窗口={dpi.DpiScaleX:F3} 传入={_scale:F3}，选区会偏移");
-        Log.Debug($"覆盖层 {_frozen.PixelWidth}x{_frozen.PixelHeight}px scale={_scale:F3} " +
-                  $"窗口={Left:F1},{Top:F1} {Width:F1}x{Height:F1}dip");
+        Log.Debug($"覆盖层 {_frozen.PixelWidth}x{_frozen.PixelHeight}px @({_originX},{_originY}) " +
+                  $"scale={_scale:F3} dpi={dpi.DpiScaleX:F3} 窗口={Width:F1}x{Height:F1}dip");
     }
 
     protected override void OnMouseLeftButtonDown(MouseButtonEventArgs e)
@@ -274,13 +342,23 @@ public partial class CaptureOverlay : Window
     ///
     /// 拖动中 <c>_sniffed</c> 恒为 null（按下即清空、拖动中不探测），所以拖框路径与 v0.4.0 完全一致。
     /// </summary>
+    private readonly RectangleGeometry _dimOuter = new();
+    private readonly RectangleGeometry _dimHole = new();
+
     private void RenderDim()
     {
-        var outer = new RectangleGeometry(
-            new Rect(0, 0, _frozen.PixelWidth / _scale, _frozen.PixelHeight / _scale));
-
+        if (Dim.Data is not GeometryGroup)
+        {
+            var group = new GeometryGroup { FillRule = FillRule.EvenOdd };
+            group.Children.Add(_dimOuter);
+            group.Children.Add(_dimHole);
+            Dim.Data = group;
+        }
+        var bounds = new Rect(0,0,_frozen.PixelWidth/_scale,_frozen.PixelHeight/_scale);
+        if (_dimOuter.Rect != bounds) _dimOuter.Rect = bounds;
         var hole = SelectionMath.IsUsable(_selection) ? _selection : _sniffed;
-        Dim.Data = hole is null ? outer : outer.WithHole(ToDip(hole.Value));
+        var inner = hole is null ? Rect.Empty : ToDip(hole.Value);
+        if (_dimHole.Rect != inner) _dimHole.Rect = inner;
     }
 
     /// <summary>
@@ -456,24 +534,38 @@ public partial class CaptureOverlay : Window
 
     private void Commit()
     {
-        // _selection 已经是裁过边界的物理像素矩形，CroppedBitmap 不会再越界。
-        var result = new CroppedBitmap(_frozen, _selection);
-        result.Freeze();
-        _result = result;
+        if (_completed) return;
+        // A stored CroppedBitmap would keep its entire monitor alive. Selection-only
+        // results are temporary; a full-screen shot already owns exactly its pixels.
+        if (_selectionOnly)
+        {
+            _result = new CroppedBitmap(_frozen,_selection);
+            _result.Freeze();
+        }
+        else if (_frozen.IsFrozen && _selection.Width == _frozen.PixelWidth &&
+                 _selection.Height == _frozen.PixelHeight)
+            _result = _frozen;
+        else
+            _result = BitmapRegion.Copy(_frozen,_selection);
 
         // 长截图模式只把 _result 当作「用户已确认」的信号，真正的返回值是 ShowDialogAndSelect
         // 换算出的屏幕绝对矩形；这里除了日志分支外与普通截图路径完全一致。
         if (_selectionOnly)
-            Log.Debug($"长截图选区 {_selection.X},{_selection.Y} {_selection.Width}x{_selection.Height}px");
+            Log.Debug($"长截图选区 {_selection.X + _originX},{_selection.Y + _originY} {_selection.Width}x{_selection.Height}px");
         else
-            Log.Debug($"选区 {_selection.X},{_selection.Y} {_selection.Width}x{_selection.Height}px");
+            Log.Debug($"选区 {_selection.X + _originX},{_selection.Y + _originY} {_selection.Width}x{_selection.Height}px");
 
+        _completed = true;
+        Completed?.Invoke(this, _result);
         Close();
     }
 
     private void Cancel()
     {
         _result = null;
+        if (_completed) return;
+        _completed = true;
+        Completed?.Invoke(this, null);
         Close();
     }
 

@@ -67,6 +67,12 @@ public partial class HotkeySnifferWindow : Window
         var key = HotkeySniffer.MainKey(e.Key, e.SystemKey);
         var text = HotkeySniffer.TryMake(Keyboard.Modifiers, key);
 
+        if (key is Key.LeftCtrl or Key.RightCtrl or Key.LeftShift or Key.RightShift or Key.LeftAlt or Key.RightAlt or Key.LWin or Key.RWin)
+        {
+            Hint.Text = $"已按下 {Keyboard.Modifiers} · 请继续按一个主键";
+            e.Handled = true;
+            return;
+        }
         if (text is null)
         {
             // 只有修饰键（Ctrl/Alt/Shift/Win 本身）或单个无修饰主键：提示无效，但继续听。

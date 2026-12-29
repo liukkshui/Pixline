@@ -2,6 +2,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Threading;
 using Sillshot.Core;
+using Sillshot.Core.Storage;
 using Sillshot.Diagnostics;
 using Sillshot.Services;
 using Sillshot.Startup;
@@ -57,9 +58,21 @@ public partial class SettingsPanel : UserControl
     private static readonly int[] MaxShotsOptions = { 5, 10, 15, 20, 25, 30 };
     private static readonly int[] VisibleCountOptions = { 4, 5, 6, 8, 10, 12, 16, 20 };
     private static readonly int[] StackExpandOptions = { 2, 3, 4, 5, 6 };
+    private static readonly string[] StorageModeKeys = { StorageModeValue.Smart, StorageModeValue.Memory };
+    private static readonly int[] DiskLimitMbOptions = { 512, 1024, 2048, 4096, 8192 };
+    private static readonly string[] MemoryProfileKeys =
+    {
+        MemoryProfileValue.Eco,
+        MemoryProfileValue.Balanced,
+        MemoryProfileValue.Performance,
+    };
 
     private AppSettings _settings;
     private readonly Func<AppSettings, bool> _applyHotkeys;
+    private readonly Sillshot.Core.Storage.MediaAssetManager? _assets;
+    private readonly Action? _onClearHistory;
+    private bool _storageModeExplicit;
+    private string _customCacheDir = string.Empty;
 
     /// <summary>页内提示条的自动收起计时器；重复提示时重置，避免旧计时器提前收掉新提示。</summary>
     private DispatcherTimer? _warnTimer;
@@ -98,19 +111,51 @@ public partial class SettingsPanel : UserControl
     public event Action? SettingChanged;
 
     /// <summary>子类内部发"有改动"信号（构造期初始化不调用）。</summary>
-    private void NotifyChanged() => SettingChanged?.Invoke();
+    private void NotifyChanged()
+    {
+        UpdateAppearancePreview();
+        SettingChanged?.Invoke();
+    }
+
+    private void JumpToSection(object sender, RoutedEventArgs e)
+    {
+        if (sender is Button { Tag: string id } && FindName(id) is FrameworkElement title)
+            title.BringIntoView(new Rect(0,-36, title.ActualWidth, 290));
+    }
+
+    private const string NotePreviewText = "窗拍 · 便笺预览  Aa";
+
+    private void UpdateAppearancePreview()
+    {
+        bool dark = LineColor.SelectedIndex is 0 or 2;
+        PreviewSurface.Background = dark ? System.Windows.Media.Brushes.SlateGray : System.Windows.Media.Brushes.Gainsboro;
+        PreviewRope.Background = PreviewClip.Background = dark ? System.Windows.Media.Brushes.White : LineColor.SelectedIndex == 1 ? System.Windows.Media.Brushes.Gray : System.Windows.Media.Brushes.Black;
+        Sillshot.Line.NoteTypography.Apply(
+            PreviewNote,
+            NotePreviewText,
+            NoteFont.SelectedItem as string ?? "Microsoft YaHei UI",
+            NoteFontSizeOptions[Math.Max(0, NoteFontSizeSelect.SelectedIndex)] * 96.0 / 72,
+            _noteBold.IsOn ? FontWeights.Bold : FontWeights.Normal,
+            _noteItalic.IsOn ? FontStyles.Italic : FontStyles.Normal,
+            enforceLineHeight: false);
+        PreviewCard.Height = 22 + HeightLimitOptions[Math.Max(0,HeightLimitSelect.SelectedIndex)];
+    }
 
     public SettingsPanel(
         AppSettings settings,
         Func<AppSettings, bool> applyHotkeys,
         Func<string, bool>? probeAvailable = null,
-        Func<Action>? suspendHotkeys = null)
+        Func<Action>? suspendHotkeys = null,
+        Sillshot.Core.Storage.MediaAssetManager? assets = null,
+        Action? onClearHistory = null)
     {
         InitializeComponent();
         _settings = settings;
         _applyHotkeys = applyHotkeys;
         _probeAvailable = probeAvailable;
         _suspendHotkeys = suspendHotkeys;
+        _assets = assets;
+        _onClearHistory = onClearHistory;
 
         WarnClose.Click += (_, _) => HideWarn();
 
@@ -128,6 +173,8 @@ public partial class SettingsPanel : UserControl
         CaptureKey.Text = settings.HotkeyCapture;
         ToggleKey.Text = settings.HotkeyToggleLine;
         ScrollKey.Text = settings.HotkeyScrollCapture;
+        ScrollDisplayChoice.ItemsSource = new[] { "自动识别", "标准模式", "虚拟屏兼容" };
+        ScrollDisplayChoice.SelectedIndex = settings.ScrollDisplayMode switch { "standard" => 1, "stream" => 2, _ => 0 };
 
         // ---- 启动与关闭 ----
         // SetInitial 而不是 IsOn：构造期要把开关瞬时拨到配置值，
@@ -181,7 +228,20 @@ public partial class SettingsPanel : UserControl
             p == 40 ? $"{p}%（默认）" : $"{p}%（≈{PegLayout.MaxFrameHeight(p):0} DIP）").ToArray();
         HeightLimitSelect.SelectedIndex = NearestIndex(HeightLimitOptions, Math.Clamp(settings.HeightLimitPercent, HeightLimitMin, HeightLimitMax));
 
+        // ---- v1.2.8.2 存储与缓存 ----
+        _storageModeExplicit = settings.StorageModeExplicit;
+        _customCacheDir = settings.CustomCacheDirectory ?? string.Empty;
+        StorageModeSelect.ItemsSource = new[] { "智能缓存（推荐）", "仅内存模式" };
+        StorageModeSelect.SelectedIndex = settings.ResolveEffectiveStorageMode() == Sillshot.Core.Storage.StorageMode.MemoryOnly ? 1 : 0;
+        DiskLimitSelect.ItemsSource = new[] { "512 MB", "1 GB", "2 GB（默认）", "4 GB", "8 GB" };
+        DiskLimitSelect.SelectedIndex = NearestIndex(DiskLimitMbOptions, AppSettings.ClampDiskCacheLimitMb(settings.DiskCacheLimitMb));
+        MemoryProfileSelect.ItemsSource = MemoryProfileKeys.Select(MemoryProfileValue.Describe).ToArray();
+        MemoryProfileSelect.SelectedIndex = Math.Max(0, Array.IndexOf(MemoryProfileKeys, MemoryProfileValue.Normalize(settings.MemoryProfile)));
+        UpdateCacheDirDisplay();
+        RefreshStorageUsageAsync();
+
         // v1.2.3 自动保存：全部控件布线（构造完成后，初始化赋值不再触发）。
+        UpdateAppearancePreview();
         WireAutoSave();
     }
 
@@ -238,10 +298,14 @@ public partial class SettingsPanel : UserControl
         MaxShotsSelect.SelectionChanged += (_, _) => NotifyChanged();
         VisibleCountSelect.SelectionChanged += (_, _) => NotifyChanged();
         StackExpandSelect.SelectionChanged += (_, _) => NotifyChanged();
+        StorageModeSelect.SelectionChanged += (_, _) => { _storageModeExplicit = true; NotifyChanged(); };
+        DiskLimitSelect.SelectionChanged += (_, _) => NotifyChanged();
+        MemoryProfileSelect.SelectionChanged += (_, _) => NotifyChanged();
 
         // 文本框：热键三兄弟 + 数值两兄弟，停顿由宿主防抖处理
         CaptureKey.TextChanged += (_, _) => NotifyChanged();
         ToggleKey.TextChanged += (_, _) => NotifyChanged();
+        ScrollDisplayChoice.SelectionChanged += (_, _) => NotifyChanged();
         ScrollKey.TextChanged += (_, _) => NotifyChanged();
         ClearHours.TextChanged += (_, _) => NotifyChanged();
         Ttl.TextChanged += (_, _) => NotifyChanged();
@@ -306,6 +370,14 @@ public partial class SettingsPanel : UserControl
         LineColorHint.Text = Hints[index];
     }
 
+    private void ResetKeys(object sender, RoutedEventArgs e)
+    {
+        var defaults = new AppSettings();
+        CaptureKey.Text = defaults.HotkeyCapture;
+        ScrollKey.Text = defaults.HotkeyScrollCapture;
+        ToggleKey.Text = defaults.HotkeyToggleLine;
+    }
+
     private void OnSniffCapture(object sender, RoutedEventArgs e) => SniffInto(CaptureKey);
 
     private void OnSniffToggle(object sender, RoutedEventArgs e) => SniffInto(ToggleKey);
@@ -351,6 +423,7 @@ public partial class SettingsPanel : UserControl
             HotkeyCapture = CaptureKey.Text.Trim(),
             HotkeyToggleLine = ToggleKey.Text.Trim(),
             HotkeyScrollCapture = ScrollKey.Text.Trim(),
+            ScrollDisplayMode = ScrollDisplayChoice.SelectedIndex switch { 1 => "standard", 2 => "stream", _ => "auto" },
 
             LaunchAtLogin = _launchAtLogin.IsOn,
             CloseAction = closed,
@@ -368,6 +441,11 @@ public partial class SettingsPanel : UserControl
             MaxShots = CloseActionValue.ClampCapacity(
                 MaxShotsOptions[Math.Clamp(MaxShotsSelect.SelectedIndex, 0, MaxShotsOptions.Length - 1)]),
             VisibleCount = VisibleCountOptions[Math.Clamp(VisibleCountSelect.SelectedIndex, 0, VisibleCountOptions.Length - 1)],
+            HistoryOldestFirst = _settings.HistoryOldestFirst,
+            HistoryThumbnailSize = _settings.HistoryThumbnailSize,
+            HomeWindowWidth = _settings.HomeWindowWidth,
+            HomeWindowHeight = _settings.HomeWindowHeight,
+            HomeWindowMaximized = _settings.HomeWindowMaximized,
             // v1.2.5：叠放展开纵向上限（2–6，Clamp 兜底）
             StackExpandVisibleMax = StackExpandLimit.Clamp(
                 StackExpandOptions[Math.Clamp(StackExpandSelect.SelectedIndex, 0, StackExpandOptions.Length - 1)]),
@@ -389,7 +467,165 @@ public partial class SettingsPanel : UserControl
             LineColorMode = Modes[Math.Clamp(LineColor.SelectedIndex, 0, Modes.Length - 1)],
             LineDwellSeconds = DwellTime.ClampSeconds(
                 DwellOptions[Math.Clamp(DwellSelect.SelectedIndex, 0, DwellOptions.Length - 1)]),
+
+            StorageMode = StorageModeKeys[Math.Clamp(StorageModeSelect.SelectedIndex, 0, StorageModeKeys.Length - 1)],
+            StorageModeExplicit = _storageModeExplicit,
+            MemoryProfile = MemoryProfileKeys[Math.Clamp(MemoryProfileSelect.SelectedIndex, 0, MemoryProfileKeys.Length - 1)],
+            DiskCacheLimitMb = DiskLimitMbOptions[Math.Clamp(DiskLimitSelect.SelectedIndex, 0, DiskLimitMbOptions.Length - 1)],
+            CustomCacheDirectory = _customCacheDir,
         };
+    }
+
+    private void UpdateCacheDirDisplay()
+    {
+        CacheDirText.Text = DiskCacheLayout.ResolveRoot(_customCacheDir);
+    }
+
+    private void OnChangeCacheDir(object sender, RoutedEventArgs e)
+    {
+        var dialog = new Microsoft.Win32.OpenFolderDialog
+        {
+            Title = "选择缓存目录",
+            InitialDirectory = System.IO.Directory.Exists(CacheDirText.Text) ? CacheDirText.Text : string.Empty,
+        };
+        if (dialog.ShowDialog(Window.GetWindow(this)) != true) return;
+        if (!Sillshot.Core.Storage.DiskCacheLayout.TryProbeWritable(dialog.FolderName, out var err))
+        {
+            Warn($"所选目录不可写：{err}");
+            return;
+        }
+        _customCacheDir = dialog.FolderName;
+        UpdateCacheDirDisplay();
+        NotifyChanged();
+    }
+
+    private void OnOpenCacheDir(object sender, RoutedEventArgs e)
+    {
+        var dir = CacheDirText.Text;
+        try
+        {
+            System.IO.Directory.CreateDirectory(dir);
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(dir) { UseShellExecute = true });
+        }
+        catch (Exception ex)
+        {
+            Warn($"无法打开缓存目录：{ex.Message}");
+        }
+    }
+
+    private void OnReleaseMemory(object sender, RoutedEventArgs e)
+    {
+        _assets?.OnMemoryPressure();
+        RefreshStorageUsageAsync();
+    }
+
+    private async void OnRetryStorage(object sender, RoutedEventArgs e)
+    {
+        if (_assets == null) return;
+        RetryStorage.IsEnabled = false;
+        try
+        {
+            await System.Threading.Tasks.Task.Run(_assets.RetryPending);
+            await _assets.FlushPendingWritesAsync(TimeSpan.FromSeconds(15));
+        }
+        finally
+        {
+            RetryStorage.IsEnabled = true;
+            RefreshStorageUsageAsync();
+        }
+    }
+
+    private void OnRefreshStorage(object sender, RoutedEventArgs e) => RefreshStorageUsageAsync();
+
+    private void OnClearCache(object sender, RoutedEventArgs e)
+    {
+        if (_assets is null) return;
+        _assets.ClearRebuildableCache();
+        Warn("已清理可重建缓存，历史记录与原图不受影响。");
+        RefreshStorageUsageAsync();
+    }
+
+    private void OnClearHistory(object sender, RoutedEventArgs e)
+    {
+        if (_onClearHistory is null) return;
+        var res = MessageBox.Show(
+            Window.GetWindow(this),
+            "确定清空本次会话的全部历史记录与已编辑照片吗？此操作无法撤销。",
+            "清空历史记录",
+            MessageBoxButton.OKCancel,
+            MessageBoxImage.Warning,
+            MessageBoxResult.Cancel);
+        if (res != MessageBoxResult.OK) return;
+        _onClearHistory();
+        RefreshStorageUsageAsync();
+    }
+
+    internal void RefreshStorageUsageAsync()
+    {
+        if (_assets is null)
+        {
+            StorageSummaryText.Text = "未启用统计";
+            return;
+        }
+
+        var assets = _assets;
+        System.Threading.Tasks.Task.Run(() => assets.GetUsageSnapshot()).ContinueWith(t =>
+        {
+            if (t.IsFaulted || !Dispatcher.CheckAccess())
+            {
+                if (!t.IsFaulted)
+                    Dispatcher.InvokeAsync(() => ApplyStorageSnapshot(t.Result));
+                return;
+            }
+            ApplyStorageSnapshot(t.Result);
+        });
+    }
+
+    private void ApplyStorageSnapshot(Sillshot.Core.Storage.StorageUsageSnapshot s)
+    {
+        static string Fmt(long bytes)
+        {
+            if (bytes < 1024 * 1024) return $"{bytes / 1024.0:0.#} KB";
+            if (bytes < 1024L * 1024 * 1024) return $"{bytes / (1024.0 * 1024.0):0.#} MB";
+            return $"{bytes / (1024.0 * 1024.0 * 1024.0):0.##} GB";
+        }
+
+        UsageOriginals.Text = Fmt(s.OriginalsBytes);
+        UsageEdited.Text = Fmt(s.EditedBytes);
+        UsageThumbs.Text = Fmt(s.ThumbnailsBytes);
+        UsageDrag.Text = Fmt(s.DragBytes);
+        if (_assets != null)
+        {
+            var health = _assets.Health;
+            StorageHealth.Text = $"原图 / 缩略图预算：{Fmt(health.FullBudget)} / {Fmt(health.ThumbBudget)}\n" +
+                $"写入中及排队：{health.Count} 项 · {Fmt(health.Bytes)} / {Fmt(health.Budget)}   待写入：{health.Retry} 项";
+            RetryStorage.Visibility = s.DiskFallbackActive ? Visibility.Visible : Visibility.Collapsed;
+        }
+        UsageMemory.Text = $"{Fmt(s.FullCacheBytes)} / {Fmt(s.ThumbCacheBytes)}";
+
+        var limitText = s.LimitBytes > 0 ? Fmt(s.LimitBytes) : "不限";
+        StorageSummaryText.Text = $"已使用 {Fmt(s.TotalBytes)} / {limitText}（{s.AssetCount} 项）";
+
+        if (s.DiskFallbackActive && !string.IsNullOrEmpty(s.DiskFallbackReason))
+        {
+            StorageFallbackHint.Text = $"当前已自动降级保留在内存：{s.DiskFallbackReason}";
+            StorageFallbackHint.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            StorageFallbackHint.Visibility = Visibility.Collapsed;
+        }
+
+        if (StorageBarFill.Parent is FrameworkElement host && host.ActualWidth > 0 && s.LimitBytes > 0)
+        {
+            var ratio = Math.Clamp(s.TotalBytes / (double)s.LimitBytes, 0, 1);
+            StorageBarFill.Width = host.ActualWidth * ratio;
+        }
+        else if (s.LimitBytes > 0)
+        {
+            var ratio = Math.Clamp(s.TotalBytes / (double)s.LimitBytes, 0, 1);
+            StorageBarFill.Width = Math.Round(400 * ratio);
+        }
     }
 
     /// <summary>
@@ -410,14 +646,26 @@ public partial class SettingsPanel : UserControl
             !HotkeyGesture.TryParse(next.HotkeyToggleLine, out _, out _) ||
             !HotkeyGesture.TryParse(next.HotkeyScrollCapture, out _, out _))
         {
-            Warn("热键格式不对，例如 Ctrl+Alt+S。");
+            Warn("热键格式不对，例如 Alt+Z。");
             Rollback();
             return false;
         }
 
+        var gestures = new[] { next.HotkeyCapture, next.HotkeyToggleLine, next.HotkeyScrollCapture };
+        if (gestures.Select(key => { HotkeyGesture.TryParse(key, out var mod, out var vk); return (mod,vk); }).Distinct().Count() != 3)
+        {
+            Warn("两个功能使用了同一个快捷键，请分别设置。");
+            return false;
+        }
+        if (_settings.ClearHours == 0 && next.ClearHours > 0 &&
+            MessageBox.Show("定时清空也会移除已钉住的内容。确定启用吗？", "定时清空晾衣绳", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) != MessageBoxResult.Yes)
+        {
+            ClearHours.Text = "0";
+            return false;
+        }
         if (!_applyHotkeys(next))
         {
-            Warn("热键被其他程序占用了，换一个试试。");
+            Warn("设置未应用，请检查热键占用或缓存目录。");
             Rollback();
             return false;
         }

@@ -17,7 +17,7 @@ using Microsoft.Win32;
 namespace Sillshot.Line;
 
 /// <summary>
-/// 挂在绳子上的一个相框。尺寸按图片比例缩进「200 宽 × 实例最大高度」的框里，不拉伸、不裁切；
+/// 挂在绳子上的一个相框。尺寸按图片比例缩进「200 宽 × 实例最大高度」的框里，普通图完整显示，长图和超宽图仅在缩略图内取景；
 /// 顶部夹子（Clip）的中心就是绳子锚点，摆动绕它旋转。
 /// 手势：单击复制、拖动拖出、双击打开、右键/长按菜单。
 /// </summary>
@@ -304,6 +304,8 @@ public partial class PegView : UserControl
     public PegView(Shot shot, ShotStore store, bool allowTempFiles, PegOptions? options = null)
     {
         InitializeComponent();
+        Unloaded += (_,_) => _pan?.Reset();
+        IsVisibleChanged += (_,_) => { if (!IsVisible) _pan?.Reset(); };
         Shot = shot;
         _shotId = shot.Id;
         _store = store;
@@ -327,11 +329,14 @@ public partial class PegView : UserControl
             // 两行预览还能看清，又不会在屏顶占掉一大块。
             NoteFrame.Width = NoteWidth;
             NoteFrame.Height = NoteHeight;
-            NoteText.Text = shot.Text ?? string.Empty;
-            NoteText.FontFamily = new System.Windows.Media.FontFamily(_options.FontFamily);
-            NoteText.FontSize = _options.FontSize;
-            NoteText.FontWeight = _options.Bold ? FontWeights.Bold : FontWeights.Normal;
-            NoteText.FontStyle = _options.Italic ? FontStyles.Italic : FontStyles.Normal;
+            NoteTypography.Apply(
+                NoteText,
+                shot.Text ?? string.Empty,
+                _options.FontFamily,
+                _options.FontSize,
+                _options.Bold ? FontWeights.Bold : FontWeights.Normal,
+                _options.Italic ? FontStyles.Italic : FontStyles.Normal,
+                enforceLineHeight: true);
             // 文字区最大高度 = 便笺高 - 顶部胶带 16 - 上下留白，超出就省略号截断（便笺不滚动）。
             NoteText.MaxHeight = NoteHeight - 16 - 8;
             Width = NoteWidth;
@@ -346,7 +351,7 @@ public partial class PegView : UserControl
             return;
         }
 
-        ApplyImageGeometry(shot.Image);
+        ApplyImageGeometry(shot);
         RefreshPinned();
 
         // 拖入成组的落点（v1.2.6 P2-1/P2-2）：只有图片相框接受"另一张图"落进来。
@@ -404,29 +409,66 @@ public partial class PegView : UserControl
         DropHalo.Visibility = vis;
     }
 
-    /// <summary>
-    /// 按当前位图重算相框尺寸、裁剪矩形与旋转轴（v0.3.5）。
-    /// 构造时调一次；「编辑标注」原地换图后也要再调一次，否则相框还按旧尺寸摆着。
-    /// </summary>
-    private void ApplyImageGeometry(BitmapSource image)
-    {
-        Preview.Source = image;
-        SizeLabel.Text = $"{image.PixelWidth}×{image.PixelHeight}";   // 尺寸标签 11px YaHei UI
+    private Guid? _renderedAssetId;
+    private int _renderedRevision = -1;
 
-        var (frameWidth, frameHeight) = Fit(image.PixelWidth, image.PixelHeight);
+    /// <summary>
+    /// 按当前图片元数据重算相框尺寸、裁剪矩形与旋转轴（优先缩略图，零整图常驻）。
+    /// 构造时调一次；「编辑标注」原地换图后也会再调一次。
+    /// </summary>
+    private System.Threading.CancellationTokenSource? _cover;
+    private async void ApplyImageGeometry(Shot shot)
+    {
+        var pw = shot.PixelWidth;
+        var ph = shot.PixelHeight;
+        if (pw <= 0 || ph <= 0) return;
+
+        _pan?.Reset();
+        var layout = PegThumbnail.Fit(pw, ph, MaxFrameWidth, EffectiveMaxFrameHeight);
+        bool canPan = layout.Crop != PegCrop.None;
+        HasPanPreview = canPan;
+
+        var thumbW = Math.Max(64, (int)Math.Ceiling(layout.Width * 2));
+        var thumbH = Math.Max(64, (int)Math.Ceiling(layout.Height * 2));
+        _cover?.Cancel();
+        _cover?.Dispose();
+        _cover = new();
+        var token = _cover.Token;
+        _pan = null;
+        Preview.Source = null;
+        PanSurface.Fill = null;
+        PanLabel.Text = layout.Crop == PegCrop.Wide ? "↔ 宽图" : "↕ 长图";
+        UpdatePanBadge();
+        SizeLabel.Text = $"{pw}×{ph}";   // 尺寸标签 11px YaHei UI
+
+        var (frameWidth, frameHeight) = (layout.Width, layout.Height);
         Frame.Width = frameWidth;
         Frame.Height = frameHeight;
         Width = frameWidth + ShadowSide * 2;
-        // 高度预算随实例上限走：顶 18 + 实际相框高 + 底 24。相框比上限矮时 PegView 也一起矮，
-        // 夹子/绳子锚点位置才跟得上（FrameTop 不变，所以夹子永远贴着相框顶）。
         Height = FrameTop + frameHeight + ShadowBottom;
-
-        // 图片的圆角裁剪矩形必须按实际尺寸设。XAML 里 RectangleGeometry 的 Rect 默认 0×0，
-        // 不设就整张图被裁没（相框变全透明）；设错了又会漏出方角顶在圆角边框上的白边。
         PreviewClip.Rect = new Rect(0, 0, frameWidth, frameHeight);
-
-        // 旋转轴 = 夹子中心（绳子穿过的位置），否则摆动时夹子会从绳子上滑开。
         Body.RenderTransformOrigin = new Point(0.5, (ClipTop + ClipHeight / 2) / Height);
+
+        _renderedAssetId = shot.Asset?.Id;
+        _renderedRevision = shot.ImageRevision;
+        var asset = shot.Asset;
+        BitmapSource? thumb;
+        try
+        {
+            thumb = asset == null ? shot.GetFullImage()
+                : await asset.GetThumbnailAsync(thumbW, thumbH, layout.Crop, "peg", token);
+        }
+        catch (OperationCanceledException) { return; }
+        if (token.IsCancellationRequested || asset != shot.Asset || _renderedRevision != shot.ImageRevision) return;
+        if (thumb == null) { _renderedRevision = -1; return; }
+        Preview.Source = canPan ? null : thumb;
+        Preview.Visibility = canPan ? Visibility.Collapsed : Visibility.Visible;
+        PanSurface.Visibility = canPan ? Visibility.Visible : Visibility.Collapsed;
+        PanSurface.Fill = PanSurface.OpacityMask = null;
+        PanSurface.Clip = null;
+        PanSurface.RadiusX = PanSurface.RadiusY = layout.IsSpecial ? 0 : 10;
+        _pan = canPan ? new ThumbnailPan(PanSurface, thumb, layout, asset) : null;
+        UpdatePanBadge();
     }
 
     /// <summary>
@@ -438,13 +480,18 @@ public partial class PegView : UserControl
     /// </summary>
     public void RefreshPinned()
     {
-        // v0.3.5：原地换图后（编辑标注），store 里的 Shot.Image 已经变了，
-        // 但本实例的 Preview.Source 还是旧的。这里顺手把位图与尺寸同步一遍——
-        // 对便笺无意义（便笺没有位图），跳过。
-        if (Shot.Kind == ShotKind.Image && Shot.Image is not null &&
-            !ReferenceEquals(Preview.Source, Shot.Image))
+        // 用 AssetId + ImageRevision 判变，绝不触碰 Shot.Image，防止把已落盘的原图拉回内存。
+        if (Shot.Kind == ShotKind.Image)
         {
-            ApplyImageGeometry(Shot.Image);
+            if (Shot.Asset is not null)
+            {
+                if (_renderedAssetId != Shot.Asset.Id || _renderedRevision != Shot.ImageRevision)
+                    ApplyImageGeometry(Shot);
+            }
+            else if (Shot.Image is not null && !ReferenceEquals(_pan?.Image ?? Preview.Source, Shot.Image))
+            {
+                ApplyImageGeometry(Shot);
+            }
         }
 
         // v1.2.6：组内成员的 Pinned 是内部实现（防容量淘汰把组拆散），不是用户主动表达，
@@ -452,6 +499,7 @@ public partial class PegView : UserControl
         if (Shot.Pinned && Shot.GroupId is null)
         {
             ClipRing.Background = PinnedClip;
+            UpdateCountInk();
             ClipRing.BorderBrush = PinnedClip;
             ClipRing.BorderThickness = new Thickness(1);
             return;
@@ -472,6 +520,86 @@ public partial class PegView : UserControl
                 ClipRing.BorderThickness = new Thickness(1);
                 break;
         }
+        UpdateCountInk();
+    }
+
+    private TextBlock? _countText;
+    private Border? _cardPad, _clipPad;
+    internal const double HitPad = 4;
+
+    private void UpdateCountInk()
+    {
+        if (_countText == null || ClipRing.Background is not SolidColorBrush brush) return;
+        var c = brush.Color;
+        double luminance = .2126*c.ScR + .7152*c.ScG + .0722*c.ScB;
+        _countText.Foreground = luminance > .179 ? Brushes.Black : Brushes.White;
+    }
+
+    // Alpha 1 keeps the extra hit area reachable in a layered Windows window.
+    private Border AddHitPad()
+    {
+        var pad = new Border
+        {
+            Background = Freeze(new SolidColorBrush(Color.FromArgb(1,0,0,0))),
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Top,
+            IsHitTestVisible = false
+        };
+        Body.Children.Insert(0,pad);
+        return pad;
+    }
+
+    internal void SetStackCount(int count, bool collapsed)
+    {
+        if (count >= 2)
+        {
+            _countText ??= new TextBlock
+            {
+                FontFamily = new FontFamily("Segoe UI"), FontSize = 12,
+                FontWeight = FontWeights.SemiBold, HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center, IsHitTestVisible = false
+            };
+            _countText.Text = count > 99 ? "99+" : count.ToString();
+            ClipRing.Child = _countText;
+            ClipRing.Width = count < 10 ? 20 : count < 100 ? 26 : 34;
+            UpdateCountInk();
+        }
+        else
+        {
+            ClipRing.Child = null;
+            ClipRing.Width = 14;
+        }
+
+        if (collapsed)
+        {
+            _cardPad ??= AddHitPad();
+            _cardPad.Margin = new Thickness(0,FrameTop-HitPad,0,0);
+            _cardPad.Width = FrameBounds.Width + 2*HitPad;
+            _cardPad.Height = FrameBounds.Height + 2*HitPad;
+            _cardPad.Visibility = Visibility.Visible;
+            if (count >= 2)
+            {
+                _clipPad ??= AddHitPad();
+                _clipPad.Margin = new Thickness(0,ClipTop-HitPad,0,0);
+                _clipPad.Width = ClipRing.Width + 2*HitPad;
+                _clipPad.Height = ClipHeight + 2*HitPad;
+                _clipPad.Visibility = Visibility.Visible;
+            }
+        }
+        if (!collapsed && _cardPad != null) _cardPad.Visibility = Visibility.Collapsed;
+        if (count < 2 && _clipPad != null) _clipPad.Visibility = Visibility.Collapsed;
+    }
+
+    internal bool StackContains(UIElement host, Point point)
+    {
+        var p = host.TranslatePoint(point,Body);
+        var card = FrameBounds;
+        card.Inflate(HitPad,HitPad);
+        if (card.Contains(p)) return true;
+        if (ClipRing.Visibility != Visibility.Visible) return false;
+        var clip = new Rect((Width-ClipRing.Width)/2,ClipTop,ClipRing.Width,ClipHeight);
+        clip.Inflate(HitPad,HitPad);
+        return clip.Contains(p);
     }
 
     // ---------------- 手势 ----------------
@@ -508,6 +636,7 @@ public partial class PegView : UserControl
     protected override void OnMouseEnter(MouseEventArgs e)
     {
         base.OnMouseEnter(e);
+        BrowseAt(e);
         _hovered = true;
         ApplyHoverScale(HoverInMs);
     }
@@ -515,6 +644,7 @@ public partial class PegView : UserControl
     protected override void OnMouseLeave(MouseEventArgs e)
     {
         base.OnMouseLeave(e);
+        EndBrowse();
         _hovered = false;
         ApplyHoverScale(HoverOutMs);
     }
@@ -522,6 +652,7 @@ public partial class PegView : UserControl
     protected override void OnMouseLeftButtonDown(MouseButtonEventArgs e)
     {
         base.OnMouseLeftButtonDown(e);
+        EndBrowse();
         try
         {
             // v1.2.5：Ctrl+单击 = 切换多选。命中即消费，不进入复制/拖拽手势。
@@ -563,6 +694,7 @@ public partial class PegView : UserControl
     protected override void OnMouseMove(MouseEventArgs e)
     {
         base.OnMouseMove(e);
+        BrowseAt(e);
         if (!_pressed) return;
 
         try
@@ -692,17 +824,20 @@ public partial class PegView : UserControl
     }
 
     /// <summary>单击复制位图回剪贴板。</summary>
-    private void CopyImage()
+    private async void CopyImage()
     {
         if (!TryResolveShot(out var shot)) return;
+        using var lease = shot.Asset?.AcquireUsageLock();
+        var full = shot.Asset is { } resource ? await resource.GetFullImageAsync() : shot.GetFullImage();
+        if (full is null) return;
 
-        if (!ClipboardService.TrySetImage(shot.Image, out var error))
+        if (!ClipboardService.TrySetImage(full, out var error))
         {
             Log.Error($"单击复制失败 shot={shot.Id}: {error}");
             return;
         }
 
-        Log.Info($"单击复制成功 shot={shot.Id} {shot.Image.PixelWidth}x{shot.Image.PixelHeight}");
+        Log.Info($"单击复制成功 shot={shot.Id} {full.PixelWidth}x{full.PixelHeight}");
     }
 
     /// <summary>单击复制便笺文本回剪贴板。</summary>
@@ -720,7 +855,7 @@ public partial class PegView : UserControl
         Log.Info($"单击复制文本成功 shot={shot.Id} 长度={text.Length}");
     }
 
-    /// <summary>双击文本便笺：只读窗口显示全文（最小实现：MessageBox）。</summary>
+    /// <summary>双击文本便笺：只读窗口显示全文。</summary>
     private void OpenReadOnlyText()
     {
         if (!TryResolveShot(out var shot)) return;
@@ -728,11 +863,7 @@ public partial class PegView : UserControl
         try
         {
             var text = shot.Text ?? string.Empty;
-            var owner = Window.GetWindow(this);
-            if (owner is null)
-                MessageBox.Show(text, "内容", MessageBoxButton.OK, MessageBoxImage.Information);
-            else
-                MessageBox.Show(owner, text, "内容", MessageBoxButton.OK, MessageBoxImage.Information);
+            UI.AssetViewer.Open((BitmapSource?)null, text);
             Log.Info($"展开便笺全文 shot={shot.Id} 长度={text.Length}");
         }
         catch (Exception ex)
@@ -745,7 +876,7 @@ public partial class PegView : UserControl
     {
         if (!TryResolveShot(out var shot)) return;
 
-        // 文本便笺：双击展开读全文（最小实现用只读 MessageBox 显示）。
+        // 文本便笺：双击展开读全文。
         if (shot.Kind == ShotKind.Text)
         {
             OpenReadOnlyText();
@@ -757,21 +888,16 @@ public partial class PegView : UserControl
         // 就没有可打开的文件。统一在这里防住：不生文件、不崩，明确提示用户先去设置里启用。
         if (!_allowTempFiles)
         {
-            Log.Info($"打开截图被跳过：WriteTempFiles=false shot={shot.Id}");
-            var owner = Window.GetWindow(this);
-            if (owner is null)
-                MessageBox.Show("「打开」需要写入临时文件，请在设置里启用“临时文件”后再试。",
-                    "窗拍", MessageBoxButton.OK, MessageBoxImage.Information);
-            else
-                MessageBox.Show(owner,
-                    "「打开」需要写入临时文件，请在设置里启用“临时文件”后再试。",
-                    "窗拍", MessageBoxButton.OK, MessageBoxImage.Information);
+            if (shot.Asset is not null) UI.AssetViewer.Open(shot.Asset, null);
+            else UI.AssetViewer.Open(shot.GetFullImage(), null);
             return;
         }
 
         try
         {
-            var path = ShotDragService.WriteTemp(shot.Image);
+            using var lease = shot.Asset?.AcquireUsageLock();
+            var path = shot.Asset?.GetOrCreateDragFile(true) ?? (shot.GetFullImage() is { } img ? ShotDragService.WriteTemp(img) : null);
+            if (string.IsNullOrEmpty(path)) return;
             var process = Process.Start(new ProcessStartInfo(path) { UseShellExecute = true });
             Log.Info($"打开截图 shot={shot.Id} path={path} 进程={process?.ProcessName ?? "(shell)"}");
         }
@@ -781,7 +907,7 @@ public partial class PegView : UserControl
         }
     }
 
-    private void SaveAs()
+    private async void SaveAs()
     {
         if (!TryResolveShot(out var shot)) return;
 
@@ -808,8 +934,12 @@ public partial class PegView : UserControl
             var accepted = owner is null ? dialog.ShowDialog() : dialog.ShowDialog(owner);
             if (accepted != true) return;
 
+            using var lease = shot.Asset?.AcquireUsageLock();
+            var full = shot.Asset is { } resource ? await resource.GetFullImageAsync() : shot.GetFullImage();
+            if (full is null) return;
+
             var encoder = new PngBitmapEncoder();
-            encoder.Frames.Add(BitmapFrame.Create(shot.Image));
+            encoder.Frames.Add(BitmapFrame.Create(full));
             using var file = File.Create(dialog.FileName);
             encoder.Save(file);
             Log.Info($"另存为成功 shot={shot.Id} path={dialog.FileName}");
@@ -953,7 +1083,7 @@ public partial class PegView : UserControl
             menu.Items.Add(saveItem);
             menu.Items.Add(new Separator());
             menu.Items.Add(removeItem);
-            menu.IsOpen = true;
+            LineMenu.Show(this, menu);
         }
         catch (Exception ex)
         {
@@ -967,35 +1097,36 @@ public partial class PegView : UserControl
     ///
     /// 取消则什么都不做——原图保持原样。
     /// </summary>
-    private void EditAnnotations()
+    private async void EditAnnotations()
     {
         if (!TryResolveShot(out var shot)) return;
-        if (shot.Kind != ShotKind.Image || shot.Image is null) return;
+        if (shot.Kind != ShotKind.Image) return;
+
+        var lease = shot.Asset?.AcquireUsageLock();
+        var sourceAssetId = shot.Asset?.Id;
+        var editorSource = shot.Asset is { } resource ? await resource.GetFullImageAsync() : shot.GetFullImage();
+        if (editorSource is null)
+        {
+            lease?.Dispose();
+            return;
+        }
 
         try
         {
-            // v1.2.1：编辑器改**非模态**。旧 ShowDialog 会把 UI 线程锁进模态循环，
-            // 编辑期间绳上的相框收不到鼠标事件——"编辑时把绳上的图拖去保存/发给别人"
-            // 完全不可能。非模态后编辑器与绳子并存，两边都能操作；
-            // 编辑结果通过回调交付（确认 = 成品位图，取消 = null）。
-            // 回调里按 id 重新解析：非模态期间这张图可能已被拖走/移除。
-            var editor = new Sillshot.Editor.EditorOverlay(shot.Image);
+            var editor = new Sillshot.Editor.EditorOverlay(editorSource);
             editor.ShowNonModal(edited =>
             {
-                if (edited is null)
-                {
-                    Log.Info($"编辑标注取消 shot={shot.Id}");
-                    return;
-                }
-
                 try
                 {
-                    // v1.0：编辑成品进「已编辑照片」——这是与历史记录分开的第二份清单，
-                    // 历史里留的是原图（截图时已记录），这里只放改出来的结果。
-                    EditedSink?.Invoke(edited);
+                    if (edited is null)
+                    {
+                        Log.Info($"编辑标注取消 shot={shot.Id}");
+                        return;
+                    }
 
-                    // 编辑期间图可能已被移出 store：重新按 id 找一遍，
-                    // 找不到就只进"已编辑照片"，不炸、也不假装覆盖成功。
+                    EditedSink?.Invoke(edited, editorSource);
+                    EditedAssetSink?.Invoke(edited, sourceAssetId);
+
                     if (!TryResolveShot(out var current))
                     {
                         Log.Info($"编辑完成但原图已不在架上，仅存入已编辑照片 shot={shot.Id}");
@@ -1023,22 +1154,23 @@ public partial class PegView : UserControl
                 {
                     Log.Error($"编辑结果落盘失败 shot={shot.Id}", ex);
                 }
+                finally
+                {
+                    lease?.Dispose();
+                    EditorClosed?.Invoke();
+                }
             });
         }
         catch (Exception ex)
         {
+            lease?.Dispose();
             Log.Error($"编辑标注失败 shot={shot.Id}", ex);
         }
     }
 
-    /// <summary>
-    /// 编辑完成后的成品去向（v1.0）。
-    ///
-    /// 做成**静态**事件而不是实例属性：PegView 由 LineWindow 在每次屏幕重建时
-    /// 重新创建，逐个挂接必然漏掉新创建的实例。静态事件只需在 App 启动时挂一次，
-    /// 覆盖全生命周期内所有相框。
-    /// </summary>
-    public static event Action<System.Windows.Media.Imaging.BitmapSource>? EditedSink;
+    public static event Action<BitmapSource, BitmapSource>? EditedSink;
+    public static event Action<BitmapSource, Guid?>? EditedAssetSink;
+    public static event Action? EditorClosed;
 
     /// <summary>
     /// 编辑后是否覆盖绳上原图（v1.0，来自 <see cref="Core.AppSettings.OverwriteOnEdit"/>）。
@@ -1158,17 +1290,33 @@ public partial class PegView : UserControl
 
     // ---------------- 动画/尺寸 ----------------
 
-    /// <summary>
-    /// 按比例缩进「最大宽度 × 实例最大高度」的框；小图保持原尺寸（scale 上限 1），绝不放大、
-    /// 也不裁切（长宽比不变，整张图都在）。最大高度来自设置里的高度百分比。
-    /// </summary>
-    private (double Width, double Height) Fit(int pixelWidth, int pixelHeight)
+    // The fade reveals a neutral backing rather than a white overlay.
+    private ThumbnailPan? _pan;
+    private bool _showBadge = true;
+    private double _coveredTop;
+    internal bool IsBrowsing => _pan?.IsBrowsing == true;
+    internal bool HasPanPreview { get; private set; }
+
+    private void UpdatePanBadge()
     {
-        var maxHeight = EffectiveMaxFrameHeight;
-        if (pixelWidth <= 0 || pixelHeight <= 0) return (MaxFrameWidth, maxHeight);
-        var scale = Math.Min(1.0, Math.Min(MaxFrameWidth / pixelWidth, maxHeight / pixelHeight));
-        return (Math.Max(1, pixelWidth * scale), Math.Max(1, pixelHeight * scale));
+        PanBadge.Visibility = _showBadge && _pan?.IsSpecial == true ? Visibility.Visible : Visibility.Collapsed;
+        SizePill.Visibility = _showBadge && _pan?.IsSpecial != true ? Visibility.Visible : Visibility.Collapsed;
     }
+
+    internal void BrowseAt(MouseEventArgs e)
+    {
+        if (_pan == null || !_showBadge || e.LeftButton != MouseButtonState.Released) return;
+        var p = e.GetPosition(Frame);
+        if (p.X < 0 || p.Y < 0 || p.X > Frame.Width || p.Y > Frame.Height) _pan.Leave();
+        else
+        {
+            // Map just the exposed strip of an expanded card onto its full range.
+            if (_coveredTop > 0)
+                p.Y = Math.Max(0,p.Y-_coveredTop)*Frame.Height/Math.Max(1,Frame.Height-_coveredTop);
+            _pan.Move(p);
+        }
+    }
+    internal void EndBrowse() => _pan?.Leave();
 
     /// <summary>
     /// 实到手的相框高度上限：设置里的值，再夹进条子高度预算（顶 18 + 底 24 之外的部分）。
@@ -1223,6 +1371,7 @@ public partial class PegView : UserControl
     /// </summary>
     public void FreezeSway()
     {
+        _pan?.Reset();
         _pendulum.SetState(0, 0);
         _pullSpring.JumpTo(0);
         Pull.Y = 0;
@@ -1237,7 +1386,9 @@ public partial class PegView : UserControl
     /// </summary>
     public bool StepSway(double dt)
     {
-        var swaySettled = _pendulum.Step(dt);
+        var swaySettled = IsBrowsing
+            ? SwayHost.SettleForPreview(_pendulum, dt)
+            : _pendulum.Step(dt);
         var pullSettled = _pullSpring.Step(dt);
 
         // 滚动期摆动处理（v1.2.6 改写）：早先是"每帧乘 0.80 硬衰减到 0"，
@@ -1253,7 +1404,7 @@ public partial class PegView : UserControl
             _pendulum.SetState(theta, omega);
         }
 
-        var swayDeg = _suppressSway ? ScrollTilt : _pendulum.Theta * 180 / Math.PI;
+        var swayDeg = _suppressSway && !IsBrowsing ? ScrollTilt : _pendulum.Theta * 180 / Math.PI;
         Sway.Angle = swayDeg;
         Pull.Y = _pullSpring.Value;
         UpdateShadowFromSway(swayDeg);
@@ -1294,9 +1445,13 @@ public partial class PegView : UserControl
     private bool _isStackedMember;
 
     /// <summary>由 StackPeg 控制：叠放成员改用轻盈阴影，非顶张隐藏夹子。</summary>
-    internal void SetStackedMemberStyle(bool stacked, bool showClip)
+    internal void SetStackedMemberStyle(bool stacked, bool showClip, bool expanded = false, double coveredTop = 0)
     {
         _isStackedMember = stacked;
+        _coveredTop = coveredTop;
+        _showBadge = !stacked || expanded || showClip;
+        _pan?.Reset();
+        UpdatePanBadge();
         ClipRing.Visibility = showClip ? Visibility.Visible : Visibility.Collapsed;
         if (stacked)
         {

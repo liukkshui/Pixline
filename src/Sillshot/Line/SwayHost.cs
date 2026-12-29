@@ -68,6 +68,23 @@ public sealed class SwayHost
         IsSettled = true;
     }
 
+    // Dampen without overshoot during the hover delay. Clear momentum so leaving
+    // a preview cannot restart the swing, even on a low refresh rate display.
+    internal static bool SettleForPreview(Pendulum pendulum, double dt)
+    {
+        double angle = pendulum.Theta * Math.Exp(-Math.Max(0,dt) / .045);
+        if (Math.Abs(angle) < .001) angle = 0;
+        pendulum.SetState(angle, 0);
+        return angle == 0;
+    }
+
+    internal bool StepPreview(double dt)
+    {
+        IsSettled = SettleForPreview(_pendulum, dt);
+        Angle = _pendulum.Theta * 180 / Math.PI;
+        return IsSettled;
+    }
+
     /// <summary>
     /// 推进一帧。返回 true 表示已停稳。
     /// <paramref name="allowed"/> 为 false 时（例如组处于展开态）按 0.8 衰减角速度收向 0，

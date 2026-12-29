@@ -91,6 +91,30 @@ public sealed class ScreenManager : IDisposable
     public LineWindow? PrimaryLine => _lines.FirstOrDefault(l => l.IsPrimary) ?? _lines.FirstOrDefault();
     public int HotspotCount => _hotspots.Count;
 
+    /// <summary>返回包含指定物理坐标的显示器绳子；找不到时回退主屏绳子。</summary>
+    public LineWindow? LineAtPoint(int physicalX, int physicalY)
+    {
+        foreach (var line in _lines)
+        {
+            var b = line.Geometry.PhysicalBounds;
+            if (physicalX >= b.Left && physicalX < b.Right &&
+                physicalY >= b.Top && physicalY < b.Bottom)
+            {
+                return line;
+            }
+        }
+        return PrimaryLine;
+    }
+
+    /// <summary>返回当前鼠标光标所在显示器的绳子；找不到时回退主屏绳子。</summary>
+    public LineWindow? LineAtCursor()
+    {
+        var cursor = NativeMethods.CursorPhysical();
+        return cursor is { } pt
+            ? LineAtPoint((int)Math.Round(pt.X), (int)Math.Round(pt.Y))
+            : PrimaryLine;
+    }
+
     /// <summary>任一块屏的顶边热区被悬停时触发，参数是该屏的条子。</summary>
     public event Action<LineWindow>? LineRequested;
 
@@ -121,6 +145,8 @@ public sealed class ScreenManager : IDisposable
         Rebuild();
     }
 
+    internal event Action? CaptureDisplayChanged;
+
     private void ScheduleRebuild(string reason)
     {
         if (_disposed) return;
@@ -133,6 +159,7 @@ public sealed class ScreenManager : IDisposable
 
         if (_suspended)
         {
+            CaptureDisplayChanged?.Invoke();
             // 覆盖层开着时不能拆窗口：把这次变化并进“截图结束后重建一次”。
             _rebuildPending = true;
             Log.Debug($"屏幕变化：{reason}，截图结束后再重建");
@@ -205,6 +232,9 @@ public sealed class ScreenManager : IDisposable
 
         var newLines = new List<LineWindow>(screens.Length);
         var newHotspots = new List<EdgeHotspot>(screens.Length);
+        var allBounds = screens
+            .Select(s => new PixelRect(s.Bounds.Left, s.Bounds.Top, s.Bounds.Width, s.Bounds.Height))
+            .ToArray();
         try
         {
             foreach (var screen in screens)
@@ -220,7 +250,7 @@ public sealed class ScreenManager : IDisposable
                     LineColorMode = _lineColorMode,
                     VisibleCount = _visibleCount
                 };
-                var hotspot = new EdgeHotspot(geometry) { DeviceName = screen.DeviceName };
+                var hotspot = new EdgeHotspot(geometry, allBounds) { DeviceName = screen.DeviceName };
                 hotspot.Triggered += () => LineRequested?.Invoke(line);
 
                 newLines.Add(line);
@@ -262,7 +292,7 @@ public sealed class ScreenManager : IDisposable
         ScreensChanged?.Invoke();
     }
 
-    private static string DescribeTopology(Forms.Screen[] screens)
+    internal static string DescribeTopology(Forms.Screen[] screens)
     {
         return string.Join("|", screens
             .OrderBy(s => s.DeviceName, StringComparer.OrdinalIgnoreCase)

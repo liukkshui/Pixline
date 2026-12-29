@@ -74,3 +74,33 @@ public readonly record struct ScreenGeometry
     /// <summary>同一块屏的缩放变了（例如 125% → 150%），物理边界不变。</summary>
     public ScreenGeometry WithScale(double scale) => new(Left, Top, Width, Height, scale);
 }
+
+/// <summary>多显示器拓扑几何判断（纯逻辑，便于单测）。</summary>
+public static class ScreenTopology
+{
+    /// <summary>
+    /// 判断 <paramref name="target"/> 显示器顶边在 <paramref name="cursorX"/> 处
+    /// 是否正与另一块显示器的底边相贴（即主上副下等上下排列的内部共享接缝）。
+    /// 光标跨过该接缝时不应触发下屏的顶边热区弹出晾衣绳。
+    /// </summary>
+    public static bool IsTopEdgeSharedWithAnotherMonitor(
+        PixelRect target,
+        IReadOnlyList<PixelRect> allMonitors,
+        int cursorX,
+        int seamTolerancePx = 4)
+    {
+        if (allMonitors is null || allMonitors.Count <= 1) return false;
+
+        foreach (var other in allMonitors)
+        {
+            if (other == target) continue;
+            if (Math.Abs(other.Bottom - target.Top) <= seamTolerancePx &&
+                cursorX >= other.Left && cursorX < other.Right)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+}

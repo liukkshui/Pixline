@@ -4,6 +4,8 @@ using Xunit;
 public class HotkeyGestureTests
 {
     [Theory]
+    [InlineData("Alt+Z", 0x0001u, 0x5Au)]
+    [InlineData("Alt+C", 0x0001u, 0x43u)]
     [InlineData("Ctrl+Alt+S", 0x0002u | 0x0001u, 0x53u)]
     [InlineData("ctrl+alt+s", 0x0002u | 0x0001u, 0x53u)]
     [InlineData("Win+Shift+T", 0x0008u | 0x0004u, 0x54u)]

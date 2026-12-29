@@ -31,6 +31,7 @@ public sealed class EdgeHotspot : IDisposable
     private const int CooldownMs = 800;
 
     private readonly ScreenGeometry _geometry;
+    private readonly IReadOnlyList<PixelRect>? _allMonitors;
     private readonly DwellTimer _dwell;
     private readonly DispatcherTimer _timer;
     private bool _closed;
@@ -45,9 +46,10 @@ public sealed class EdgeHotspot : IDisposable
 
     public ScreenGeometry Geometry => _geometry;
 
-    public EdgeHotspot(ScreenGeometry geometry)
+    public EdgeHotspot(ScreenGeometry geometry, IReadOnlyList<PixelRect>? allMonitors = null)
     {
         _geometry = geometry;
+        _allMonitors = allMonitors;
         _dwell = new DwellTimer(new SystemClock(), TimeSpan.FromMilliseconds(DwellMs));
 
         _timer = new DispatcherTimer(DispatcherPriority.Input)
@@ -67,8 +69,17 @@ public sealed class EdgeHotspot : IDisposable
         var y = cursor.Value.Y;
         var b = _geometry.PhysicalBounds;
 
-        return x >= b.Left && x < b.Right
-            && y >= b.Top && y < b.Top + HitBandPixels;
+        if (!(x >= b.Left && x < b.Right && y >= b.Top && y < b.Top + HitBandPixels))
+            return false;
+
+        // 主上副下等上下排列时，下屏顶边与上屏底边相贴的共享接缝不是外部顶边，不应误弹副屏绳子。
+        if (_allMonitors is { Count: > 1 } &&
+            ScreenTopology.IsTopEdgeSharedWithAnotherMonitor(b, _allMonitors, (int)Math.Round(x)))
+        {
+            return false;
+        }
+
+        return true;
     }
 
     private void OnPoll(object? sender, EventArgs e)

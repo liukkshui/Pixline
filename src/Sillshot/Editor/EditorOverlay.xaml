@@ -256,6 +256,7 @@
                             </Button.ContextMenu>
                             <Path Style="{StaticResource IconPath}" Data="{StaticResource IcoRect}" />
                         </Button>
+                        <Button Style="{StaticResource ToolButton}" Width="18" Padding="0" Click="OpenShapeOptions" ToolTip="展开形状选项" AutomationProperties.Name="形状选项"><Path Data="M0 0 L3 3 L6 0" Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" StrokeThickness="1.4"/></Button>
                     </StackPanel>
 
                     <!-- 2. 箭头：画箭头本身；头型 / 线型 / 形态在该按钮的二级菜单里 -->
@@ -267,6 +268,7 @@
                             </Button.ContextMenu>
                             <Path Style="{StaticResource IconPath}" Data="{StaticResource IcoArrow}" />
                         </Button>
+                        <Button Style="{StaticResource ToolButton}" Width="18" Padding="0" Click="OpenArrowOptions" ToolTip="展开箭头选项" AutomationProperties.Name="箭头选项"><Path Data="M0 0 L3 3 L6 0" Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" StrokeThickness="1.4"/></Button>
                         <!-- 保留原控件名（代码里要改它们的 ToolTip 与菜单），但不再单独占位：
                              它们作为箭头按钮的「隐形子项」存在，仅用于承载菜单。 -->
                         <Button x:Name="BtnArrowhead" Visibility="Collapsed" Click="OnOpenArrowheadMenu">
@@ -289,6 +291,7 @@
                             </Button.ContextMenu>
                             <Path Style="{StaticResource IconPath}" Data="{StaticResource IcoPen}" />
                         </Button>
+                        <Button Style="{StaticResource ToolButton}" Width="18" Padding="0" Click="OpenPenOptions" ToolTip="展开画笔选项" AutomationProperties.Name="画笔选项"><Path Data="M0 0 L3 3 L6 0" Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" StrokeThickness="1.4"/></Button>
                         <Button x:Name="ToolPenHighlight" Visibility="Collapsed" Click="OnToolPenHighlight">
                             <Path Style="{StaticResource IconPath}" Data="{StaticResource IcoHighlighter}" />
                         </Button>
@@ -316,6 +319,7 @@
                             </Button.ContextMenu>
                             <Path Style="{StaticResource IconPath}" Data="{StaticResource IcoText}" />
                         </Button>
+                        <Button Style="{StaticResource ToolButton}" Width="18" Padding="0" Click="OpenTextOptions" ToolTip="展开文字与序号选项" AutomationProperties.Name="文字与序号选项"><Path Data="M0 0 L3 3 L6 0" Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" StrokeThickness="1.4"/></Button>
                         <Button x:Name="ToolSerial" Visibility="Collapsed" Click="OnToolSerial" />
                         <Button x:Name="BtnFontDown" Visibility="Collapsed" Click="OnFontDown" />
                         <Button x:Name="BtnFontUp" Visibility="Collapsed" Click="OnFontUp" />
@@ -369,6 +373,10 @@
 
                     <Border Style="{StaticResource ToolDivider}"/>
 
+                    <StackPanel Orientation="Horizontal" Margin="0,0,4,0">
+                        <Button Style="{StaticResource ToolButton}" ToolTip="复制成品 (Ctrl+C)" Click="CopyOutput" AutomationProperties.Name="复制成品"><Path Style="{StaticResource IconPath}" Data="M8 8H20V21H8Z M15 5V3H3V16H5"/></Button>
+                        <Button Style="{StaticResource ToolButton}" ToolTip="另存为 PNG" Click="SaveOutput" AutomationProperties.Name="保存成品"><Path Style="{StaticResource IconPath}" Data="M12 3V15 M7 10L12 15 17 10 M4 16V21H20V16"/></Button>
+                    </StackPanel>
                     <!-- 9. 取消 / 完成 -->
                     <StackPanel Orientation="Horizontal">
                         <Button x:Name="BtnCancel" ToolTip="取消 (Esc)" Style="{StaticResource ToolButton}" Click="OnCancel">

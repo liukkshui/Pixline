@@ -1,4 +1,5 @@
 using System.Windows.Media.Imaging;
+using Sillshot.Core.Storage;
 
 namespace Sillshot.Core;
 
@@ -10,12 +11,27 @@ public sealed class Shot
 
     private BitmapSource _image = null!;
 
-    /// <summary>位图。文本条目为 null（构造时用 null! 绕过 required）。</summary>
+    /// <summary>统一媒体资产句柄（启用 MediaAssetManager 时非空）。</summary>
+    public ImageAssetHandle? Asset { get; private set; }
+
+    /// <summary>位图版本号：每次就地换图递增，供 UI 零解码判断是否需要重画缩略图。</summary>
+    public int ImageRevision { get; private set; }
+
+    /// <summary>像素宽度（不触发原图解码）。</summary>
+    public int PixelWidth => Asset?.PixelWidth ?? _image?.PixelWidth ?? 0;
+
+    /// <summary>像素高度（不触发原图解码）。</summary>
+    public int PixelHeight => Asset?.PixelHeight ?? _image?.PixelHeight ?? 0;
+
+    /// <summary>位图。文本条目为 null（构造时用 null! 绕过 required）；托管资产时按需取原图。</summary>
     public required BitmapSource Image
     {
-        get => _image;
+        get => Asset is not null ? Asset.GetFullImage()! : _image;
         init => _image = value;
     }
+
+    /// <summary>按需获取完整原图；UI 列表/缩略图请优先走 <see cref="Asset"/>.GetThumbnail。</summary>
+    public BitmapSource? GetFullImage() => Asset is not null ? Asset.GetFullImage() : _image;
 
     /// <summary>
     /// 就地换掉这张图的位图（v0.3.5「编辑标注」用）。
@@ -23,9 +39,20 @@ public sealed class Shot
     /// </summary>
     internal void SwapImageInternal(BitmapSource image)
     {
+        Asset = null;
         _image = image;
         // 位图已换，旧临时拖拽 PNG 已过时，下次拖出需按新图重新落盘。
         TempPath = null;
+        ImageRevision++;
+    }
+
+    /// <summary>就地换掉这张图的媒体资产句柄。</summary>
+    internal void SwapAssetInternal(ImageAssetHandle asset)
+    {
+        Asset = asset;
+        _image = null!;
+        TempPath = null;
+        ImageRevision++;
     }
 
     public DateTime CreatedAt { get; init; }
@@ -35,11 +62,16 @@ public sealed class Shot
     public ShotKind Kind { get; init; } = ShotKind.Image;
     public string? Text { get; init; }
 
-    // 按实际像素格式估算，而不是假定 32bpp：24bpp 会高估 1/3，8bpp 灰度会高估 4 倍，
-    // 那样内存预算会提前淘汰好好的截图。文本条目不占像素，归零。
-    public long ApproxBytes => Kind == ShotKind.Image && Image is not null
-        ? (long)Image.PixelWidth * Image.PixelHeight * ((Image.Format.BitsPerPixel + 7) / 8)
-        : 0;
+    // 智能缓存模式下原图内存由 MediaAssetManager 统一管理，此处归零避免 ShotStore 旧预算提前误删。
+    public long ApproxBytes => Kind != ShotKind.Image
+        ? 0
+        : Asset is { IsSmartCacheManaged: true }
+            ? 0
+            : Asset is not null
+                ? Asset.ApproxFullBytes
+                : _image is not null
+                    ? (long)_image.PixelWidth * _image.PixelHeight * ((_image.Format.BitsPerPixel + 7) / 8)
+                    : 0;
 
     public string? TempPath { get; set; }
 

@@ -27,6 +27,7 @@
 
         <!-- 撤销：没有全局 Ctrl+Z（窗口是 WS_EX_NOACTIVATE，永不拿键盘焦点），所以给一个可点的 ↩。
              v1.2.4：胶囊按钮（13 圆角）+ 按下回缩（浮层语义与编辑器一致）。 -->
+        <Border x:Name="SelectedCountBadge" HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,14,58,0" Background="#ED202024" CornerRadius="10" Padding="10,4" IsHitTestVisible="False" Visibility="Collapsed"><TextBlock x:Name="SelectedCountText" Foreground="White" FontSize="12"/></Border>
         <Button x:Name="UndoButton" Width="34" Height="26" Margin="0,16,10,0"
                 HorizontalAlignment="Right" VerticalAlignment="Top"
                 Visibility="Collapsed" Click="OnUndoClick" ToolTip="撤销上一次移除"

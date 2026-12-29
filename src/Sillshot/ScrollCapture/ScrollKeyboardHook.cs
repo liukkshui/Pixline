@@ -56,6 +56,10 @@ public sealed class ScrollKeyboardHook : IDisposable
     private const int VK_ESCAPE = 0x1B;
 
     /// <summary>按 A（一键到底）。</summary>
+    public Action? AlignRequested { get; set; }
+    public Action? UndoRequested { get; set; }
+    public Action? PauseRequested { get; set; }
+    public Action? UpRequested { get; set; }
     public Action? AutoRequested { get; set; }
 
     /// <summary>按 Enter（完成）。</summary>
@@ -70,7 +74,14 @@ public sealed class ScrollKeyboardHook : IDisposable
     /// 是否拦截按键。只在长截图进行中为 true——否则会干扰用户的正常 Ctrl+A 等操作。
     /// 钩子本身常驻安装（装/卸有成本），但按键是否被吞由这个开关决定。
     /// </summary>
-    public bool Enabled { get; set; } = true;
+    internal Func<bool>? CanHandle { get; set; }
+    private readonly HashSet<int> _held = new();
+    private bool _enabled;
+    public bool Enabled
+    {
+        get => _enabled;
+        set { _enabled = value; if (!value) _held.Clear(); }
+    }
 
     public ScrollKeyboardHook()
     {
@@ -84,7 +95,7 @@ public sealed class ScrollKeyboardHook : IDisposable
         }
         else
         {
-            Log.Info("长截图键盘钩子已安装（仅 A / Enter / Esc）");
+            Log.Info("长截图键盘钩子已安装（A / 空格 / Ctrl+Z / Enter / Esc）");
         }
     }
 
@@ -94,7 +105,9 @@ public sealed class ScrollKeyboardHook : IDisposable
         if (code >= 0 && Enabled)
         {
             var msg = wParam.ToInt32();
-            if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN)
+            if (msg is 0x0101 or 0x0105) // WM_KEYUP / WM_SYSKEYUP
+                _held.Remove(Marshal.ReadInt32(lParam));
+            if ((msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) && CanHandle?.Invoke() == true)
             {
                 try
                 {
@@ -103,22 +116,34 @@ public sealed class ScrollKeyboardHook : IDisposable
 
                     switch (vk)
                     {
+                        case 0x5A when (GetAsyncKeyState(0x11) & 0x8000) != 0 && !AnyModifierDown(ignoreControl: true):
+                            if (_held.Add(vk)) UndoRequested?.Invoke();
+                            return new IntPtr(1);
+                        case 0x4D when !AnyModifierDown():
+                            if (_held.Add(vk)) AlignRequested?.Invoke();
+                            return new IntPtr(1);
+                        case 0x20 when !AnyModifierDown():
+                            if (_held.Add(vk)) PauseRequested?.Invoke();
+                            return new IntPtr(1);
+                        case VK_A when (GetAsyncKeyState(0x10) & 0x8000) != 0 && !AnyModifierDown(ignoreShift:true):
+                            if (_held.Add(vk)) UpRequested?.Invoke();
+                            return new IntPtr(1);
                         case VK_A:
                             // 只有在没有按住 Ctrl/Alt/Shift 时才当作「一键到底」，
                             // 否则 Ctrl+A 这类正常快捷键会被我们吃掉。
                             if (!AnyModifierDown())
                             {
-                                AutoRequested?.Invoke();
+                                if (_held.Add(vk)) AutoRequested?.Invoke();
                                 return new IntPtr(1);   // 吞掉
                             }
                             break;
 
                         case VK_RETURN:
-                            Confirmed?.Invoke();
+                            if (_held.Add(vk)) Confirmed?.Invoke();
                             return new IntPtr(1);
 
                         case VK_ESCAPE:
-                            Cancelled?.Invoke();
+                            if (_held.Add(vk)) Cancelled?.Invoke();
                             return new IntPtr(1);
                     }
                 }
@@ -134,12 +159,12 @@ public sealed class ScrollKeyboardHook : IDisposable
     }
 
     /// <summary>Ctrl / Alt / Shift / Win 是否有按下的。</summary>
-    private static bool AnyModifierDown()
+    private static bool AnyModifierDown(bool ignoreControl = false, bool ignoreShift = false)
     {
         const int VK_CONTROL = 0x11, VK_MENU = 0x12, VK_SHIFT = 0x10, VK_LWIN = 0x5B, VK_RWIN = 0x5C;
         foreach (var vk in new[] { VK_CONTROL, VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN })
         {
-            if ((GetAsyncKeyState(vk) & 0x8000) != 0) return true;
+            if ((!ignoreShift || vk != VK_SHIFT) && (!ignoreControl || vk != VK_CONTROL) && (GetAsyncKeyState(vk) & 0x8000) != 0) return true;
         }
         return false;
     }

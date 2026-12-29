@@ -1,6 +1,7 @@
 namespace Sillshot.Core;
 
 using System.Windows.Media.Imaging;
+using Sillshot.Core.Storage;
 
 /// <summary>
 /// 一条「已编辑照片」记录（v1.0）。
@@ -15,10 +16,28 @@ using System.Windows.Media.Imaging;
 /// </summary>
 public sealed class EditedEntry
 {
+    private BitmapSource _image = null!;
+
     public Guid Id { get; init; } = Guid.NewGuid();
 
-    /// <summary>编辑后的成品位图。</summary>
-    public required BitmapSource Image { get; init; }
+    /// <summary>统一媒体资产句柄（启用 MediaAssetManager 时非空）。</summary>
+    public ImageAssetHandle? Asset { get; init; }
+
+    /// <summary>像素宽度（不触发原图解码）。</summary>
+    public int PixelWidth => Asset?.PixelWidth ?? _image?.PixelWidth ?? 0;
+
+    /// <summary>像素高度（不触发原图解码）。</summary>
+    public int PixelHeight => Asset?.PixelHeight ?? _image?.PixelHeight ?? 0;
+
+    /// <summary>编辑后的成品位图；托管资产时按需取原图。</summary>
+    public required BitmapSource Image
+    {
+        get => Asset is not null ? Asset.GetFullImage()! : _image;
+        init => _image = value;
+    }
+
+    /// <summary>按需获取完整原图。</summary>
+    public BitmapSource? GetFullImage() => Asset is not null ? Asset.GetFullImage() : _image;
 
     /// <summary>编辑完成的时间。</summary>
     public DateTime EditedAt { get; init; } = DateTime.Now;
@@ -30,12 +49,14 @@ public sealed class EditedEntry
     public Guid? SourceHistoryId { get; init; }
 
     /// <summary>按实际像素格式估算内存占用。</summary>
-    public long ApproxBytes => Image is null
-        ? 0
-        : (long)Image.PixelWidth * Image.PixelHeight * ((Image.Format.BitsPerPixel + 7) / 8);
+    public long ApproxBytes => Asset is not null
+        ? Asset.ApproxFullBytes
+        : _image is null
+            ? 0
+            : (long)_image.PixelWidth * _image.PixelHeight * ((_image.Format.BitsPerPixel + 7) / 8);
 
-    /// <summary>界面显示用的摘要。</summary>
-    public string Describe() => Image is null ? "(空)" : $"{Image.PixelWidth} × {Image.PixelHeight}";
+    /// <summary>界面显示用的摘要（不触发原图解码）。</summary>
+    public string Describe() => PixelWidth <= 0 || PixelHeight <= 0 ? "(空)" : $"{PixelWidth} × {PixelHeight}";
 }
 
 /// <summary>
@@ -54,10 +75,12 @@ public sealed class EditedStore
 
     private readonly List<EditedEntry> _entries = new();
     private readonly int _capacity;
+    private readonly MediaAssetManager? _assetManager;
 
-    public EditedStore(int capacity = DefaultCapacity)
+    public EditedStore(int capacity = DefaultCapacity, MediaAssetManager? assetManager = null)
     {
         _capacity = Math.Max(1, capacity);
+        _assetManager = assetManager;
     }
 
     /// <summary>条目变动时触发。</summary>
@@ -77,6 +100,12 @@ public sealed class EditedStore
     {
         ArgumentNullException.ThrowIfNull(image);
 
+        if (_assetManager is not null)
+        {
+            var asset = _assetManager.RegisterImage(image, MediaKind.EditedImage);
+            return Add(asset, sourceHistoryId);
+        }
+
         var entry = new EditedEntry
         {
             Image = image,
@@ -84,14 +113,39 @@ public sealed class EditedStore
             SourceHistoryId = sourceHistoryId,
         };
 
+        Append(entry);
+        return entry;
+    }
+
+    /// <summary>直接加入已编辑图片的媒体资产句柄。</summary>
+    public EditedEntry Add(ImageAssetHandle asset, Guid? sourceHistoryId = null)
+    {
+        ArgumentNullException.ThrowIfNull(asset);
+        asset.Retain();
+
+        var entry = new EditedEntry
+        {
+            Image = null!,
+            Asset = asset,
+            EditedAt = DateTime.Now,
+            SourceHistoryId = sourceHistoryId,
+        };
+
+        Append(entry);
+        return entry;
+    }
+
+    private void Append(EditedEntry entry)
+    {
         _entries.Add(entry);
         while (_entries.Count > _capacity)
         {
+            var removed = _entries[0];
             _entries.RemoveAt(0);
+            removed.Asset?.Release();
         }
 
         Changed?.Invoke(this, EventArgs.Empty);
-        return entry;
     }
 
     /// <summary>按 id 移除一条。</summary>
@@ -100,7 +154,9 @@ public sealed class EditedStore
         var idx = _entries.FindIndex(e => e.Id == id);
         if (idx < 0) return false;
 
+        var removed = _entries[idx];
         _entries.RemoveAt(idx);
+        removed.Asset?.Release();
         Changed?.Invoke(this, EventArgs.Empty);
         return true;
     }
@@ -110,6 +166,7 @@ public sealed class EditedStore
     {
         if (_entries.Count == 0) return;
 
+        foreach (var entry in _entries) entry.Asset?.Release();
         _entries.Clear();
         Changed?.Invoke(this, EventArgs.Empty);
     }

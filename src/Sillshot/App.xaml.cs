@@ -16,16 +16,22 @@ namespace Sillshot;
 
 public partial class App : Application
 {
+    private const string WakeEventName = @"Local\Sillshot.ShowHome";
     private Mutex? _mutex;
+    private EventWaitHandle? _wakeEvent;
+    private RegisteredWaitHandle? _wakeRegistration;
     private TrayIcon? _tray;
     private HotkeyService? _hotkeys;
     private ScrollCapture.ScrollCaptureRunner? _scrollRunner;
+    private Sillshot.Core.Storage.MediaAssetManager? _assets;
     private ShotStore? _store;
     private ScreenManager? _screens;
     private FullScreenWatcher? _fullScreen;
     private SessionWatcher? _session;
     private ClipboardWatcher? _clipboardWatcher;
     private System.Timers.Timer? _clearTimer;
+    private DispatcherTimer? _maintenanceTimer;
+    private DispatcherTimer? _idleMemoryTimer;
 
     /// <summary>历史记录（v1.0）：只放原图与文字，纯内存，不跨重启。</summary>
     private HistoryStore? _history;
@@ -83,6 +89,15 @@ public partial class App : Application
 
     protected override void OnStartup(StartupEventArgs e)
     {
+        // 开机自启时工作目录可能是 C:\Windows\System32，统一校准回程序所在目录。
+        try
+        {
+            var exeDir = System.IO.Path.GetDirectoryName(Environment.ProcessPath);
+            if (!string.IsNullOrEmpty(exeDir) && System.IO.Directory.Exists(exeDir))
+                Environment.CurrentDirectory = exeDir;
+        }
+        catch { /* 切目录失败不阻止启动 */ }
+
         // 只读诊断/自检，必须在单实例互斥之前：主实例在跑也该能独立执行，不弹“已经在运行”。
         if (e.Args.Any(a => string.Equals(a, "--screens", StringComparison.OrdinalIgnoreCase)))
         {
@@ -126,9 +141,45 @@ public partial class App : Application
         _mutex = new Mutex(true, @"Local\Sillshot.SingleInstance", out var created);
         if (!created)
         {
-            MessageBox.Show("窗拍已经在运行了。", "Sillshot", MessageBoxButton.OK, MessageBoxImage.Information);
-            Shutdown();
-            return;
+            if (_launchMinimized)
+            {
+                // 系统重复拉起自启实例时静默退出，不弹干扰框。
+                Shutdown(0);
+                return;
+            }
+
+            try
+            {
+                using var wake = EventWaitHandle.OpenExisting(WakeEventName);
+                wake.Set();
+                Shutdown(0);
+                return;
+            }
+            catch
+            {
+                MessageBox.Show("窗拍已经在运行了。", "Sillshot", MessageBoxButton.OK, MessageBoxImage.Information);
+                Shutdown();
+                return;
+            }
+        }
+
+        try
+        {
+            _wakeEvent = new EventWaitHandle(false, EventResetMode.AutoReset, WakeEventName);
+            _wakeRegistration = ThreadPool.RegisterWaitForSingleObject(
+                _wakeEvent,
+                (_, timedOut) =>
+                {
+                    if (timedOut) return;
+                    Dispatcher.InvokeAsync(ShowHomeWindow);
+                },
+                null,
+                Timeout.Infinite,
+                executeOnlyOnce: false);
+        }
+        catch (Exception ex)
+        {
+            Log.Error("注册单实例唤醒事件失败", ex);
         }
 
         DispatcherUnhandledException += (_, args) =>
@@ -151,8 +202,8 @@ public partial class App : Application
 
         _settings = SettingsStore.Load(_settingsPath);
 
-        // 自启项可能还指着升级前的旧目录（跑老版本 = 用户以为补丁没生效），启动时就地校正。
-        Sillshot.Startup.AutoStart.SyncIfEnabled();
+        // 按设置同步自启项：若启用但缺失/路径过期/被 StartupApproved 禁用，就地补写修复。
+        Sillshot.Startup.AutoStart.SyncWithSetting(_settings.LaunchAtLogin);
 
         // 启动埋点（v0.5.0 诊断）：托盘/拖放这类 Shell 交互出问题时，日志里必须有
         // "程序起来了、走到哪一步了"的痕迹，否则只能靠猜。这几行是排障基线，不要删。
@@ -172,24 +223,40 @@ public partial class App : Application
 
         // v1.0：托盘里加「打开首页」——首页是主界面，但用户可能关掉了它
         // （收起到托盘），需要一条回去的路。
-        _tray.OpenHome = () => Dispatcher.InvokeAsync(ShowHomeWindow);
+        _tray.OpenHome = () => Dispatcher.InvokeAsync(() => { ShowHomeWindow(); _home?.OpenLibrary(false); });
+        _tray.ScrollKey = () => _settings.HotkeyScrollCapture;
+        _tray.ScrollRequested += () => Dispatcher.InvokeAsync(StartScrollCapture);
+        _tray.EditedRequested += () => Dispatcher.InvokeAsync(() => { ShowHomeWindow(); _home?.OpenLibrary(true); });
+
+        // v1.2.8.2：统一图片存储与缓存管理器（原图异步落盘 + 缩略图 + LRU 热点原图）。
+        var effectiveMode = _settings.ResolveEffectiveStorageMode();
+        var profile = Sillshot.Core.Storage.MemoryProfileValue.Parse(_settings.MemoryProfile);
+        var diskLimitBytes = AppSettings.ClampDiskCacheLimitMb(_settings.DiskCacheLimitMb) * 1024L * 1024L;
+        _assets = new Sillshot.Core.Storage.MediaAssetManager(
+            effectiveMode,
+            profile,
+            diskLimitBytes,
+            string.IsNullOrWhiteSpace(_settings.CustomCacheDirectory) ? null : _settings.CustomCacheDirectory,
+            cleanOrphansOnStart: true);
+        _assets.DiskFallbackOccurred += reason => Log.Error($"智能缓存已自动降级保留内存：{reason}");
 
         // 队列上限 / 清理时限即时生效：直接写进 store（改小当场淘汰、改 ttl 当场清超龄）。
         var store = new ShotStore(
             maxShots: CloseActionValue.ClampCapacity(_settings.LineCapacity),
             ttl: TimeSpan.FromMinutes(_settings.TtlMinutes),
             memoryBudgetBytes: 256L * 1024 * 1024,
-            clock: new SystemClock());
+            clock: new SystemClock(),
+            assetManager: _assets);
         _store = store;
 
-        // v1.0：首页用的两份内存清单。与绳子独立——历史记录记「发生过什么」，
-        // 已编辑照片记「改出来什么」，两者都不参与绳子的容量淘汰。
-        _history = new HistoryStore();
-        _editedStore = new EditedStore();
+        // v1.0：首页用的两份会话清单，共享同一个 MediaAssetManager 避免重复编码/落盘。
+        _history = new HistoryStore(assetManager: _assets);
+        _editedStore = new EditedStore(assetManager: _assets);
 
-        // v1.0：编辑完成的成品进「已编辑照片」。
-        // 用静态事件挂一次即可覆盖所有屏幕重建后新建的相框。
-        Sillshot.Line.PegView.EditedSink += image => _editedStore?.Add(image);
+        // 编辑完成的成品进「已编辑照片」：优先按 AssetId 匹配来源历史记录（避免原图淘汰重载后 ReferenceEquals 失效）。
+        Sillshot.Line.PegView.EditedAssetSink += OnPegEditedAsset;
+        Sillshot.Line.PegView.EditorClosed += OnEditorClosed;
+        Sillshot.Line.LineWindow.AnyRetracted += OnLineRetracted;
         Sillshot.Line.PegView.OverwriteOnEdit = _settings.OverwriteOnEdit;
         // 复制文本到别处 → 自动挂一张便笺上绳；每 400ms 轮询剪贴板序列号。
         _clipboardWatcher = new ClipboardWatcher(store);
@@ -198,6 +265,7 @@ public partial class App : Application
         // 临时 PNG 只在拖出/打开截图时生成；启动清一次 24h 前的，别让缓存无限长。
         ShotDragService.CleanCache();
         StartClearTimer();
+        StartStorageSchedulers();
 
         // 每块屏一条线 + 一个顶边热区；屏幕/缩放变化由它防抖重建。
         // 相框/便笺的渲染选项（高度上限、字体字号粗细倾斜）在这里从设置构造一次，
@@ -205,6 +273,7 @@ public partial class App : Application
         var pegOptions = BuildPegOptions(_settings);
         var screens = new ScreenManager(store, _settings.WriteTempFiles, _settings.LineColorMode, _settings.VisibleCount, pegOptions);
         _screens = screens;
+        screens.CaptureDisplayChanged += () => _scrollRunner?.CheckDisplays();
         screens.LineRequested += line => line.SlideIn();
         screens.ScreensChanged += () =>
             Log.Info($"显示器布局已更新：{screens.Lines.Count} 条线 / {screens.HotspotCount} 个热区");
@@ -329,6 +398,7 @@ public partial class App : Application
         {
             if (!_home.IsVisible) _home.Show();
             if (_home.WindowState == WindowState.Minimized) _home.WindowState = WindowState.Normal;
+            _home.EnsureWithinCurrentWorkArea();
             _home.Activate();
             return;
         }
@@ -347,8 +417,35 @@ public partial class App : Application
                     // 首页保存设置后：落盘 + 就地应用（复用与旧设置窗同一条路径）
                     SettingsStore.Save(next, _settingsPath);
                     _settings = next;
+                },
+                _assets,
+                () =>
+                {
+                    _history?.Clear();
+                    _editedStore?.Clear();
                 });
 
+            _home.QuickCapture = StartCapture;
+            _home.QuickScrollCapture = BeginScrollCapture;
+            _home.RehangAsset = (asset, fallback, text) =>
+            {
+                if (_store is null) return false;
+                Shot item;
+                if (asset is not null) item = _store.AddAsset(asset);
+                else if (fallback is not null) item = _store.Add(fallback);
+                else item = _store.AddText(text ?? string.Empty);
+                if (!_store.Shots.Contains(item)) return false;
+                _screens?.PrimaryLine?.SlideIn();
+                return true;
+            };
+            _home.Rehang = (image, text) =>
+            {
+                if (_store is null) return false;
+                var item = image is null ? _store.AddText(text!) : _store.Add(image);
+                if (!_store.Shots.Contains(item)) return false;
+                _screens?.PrimaryLine?.SlideIn();
+                return true;
+            };
             _home.Closed += (_, _) => _home = null;
             _home.Show();
             Log.Info("首页已打开");
@@ -381,7 +478,7 @@ public partial class App : Application
         if (_hotkeys is null) return false;
         if (_hotkeys.Register(1, next.HotkeyCapture) &&
             _hotkeys.Register(2, next.HotkeyToggleLine) &&
-            _hotkeys.Register(5, next.HotkeyScrollCapture))
+            _hotkeys.Register(5, next.HotkeyScrollCapture) && ApplyStorageConfig(next))
         {
             ApplyRuntimeConfig(next);
             _settings = next;
@@ -486,6 +583,71 @@ public partial class App : Application
         Sillshot.Line.PegView.OverwriteOnEdit = next.OverwriteOnEdit;
     }
 
+    private bool ApplyStorageConfig(AppSettings next)
+    {
+        if (_assets is null) return true;
+        var mode = next.ResolveEffectiveStorageMode();
+        var profile = Sillshot.Core.Storage.MemoryProfileValue.Parse(next.MemoryProfile);
+        var limitBytes = AppSettings.ClampDiskCacheLimitMb(next.DiskCacheLimitMb) * 1024L * 1024L;
+        var dir = string.IsNullOrWhiteSpace(next.CustomCacheDirectory) ? null : next.CustomCacheDirectory;
+        if (!_assets.UpdateConfiguration(mode, profile, limitBytes, dir, out var error))
+        {
+            Log.Error($"应用存储配置失败：{error}");
+            System.Windows.MessageBox.Show($"未更改原存储设置：{error}", "存储设置");
+            return false;
+        }
+        return true;
+    }
+
+    private void OnPegEditedAsset(System.Windows.Media.Imaging.BitmapSource edited, Guid? sourceAssetId)
+    {
+        var sourceHistoryId = sourceAssetId is { } aid
+            ? _history?.Entries.LastOrDefault(x => x.Asset?.Id == aid)?.Id
+            : null;
+        _editedStore?.Add(edited, sourceHistoryId);
+    }
+
+    private void OnEditorClosed() => _assets?.OnEditorClosed();
+
+    private void OnLineRetracted() => _assets?.OnLineRetracted();
+
+    private void StartStorageSchedulers()
+    {
+        _idleMemoryTimer?.Stop();
+        _idleMemoryTimer = new DispatcherTimer(DispatcherPriority.Background)
+        {
+            Interval = TimeSpan.FromSeconds(15),
+        };
+        var nextRetry = DateTime.UtcNow.AddMinutes(1);
+        _idleMemoryTimer.Tick += (_, _) =>
+        {
+            if (_assets is null) return;
+            if (_assets.DiskFallbackActive && DateTime.UtcNow >= nextRetry)
+            {
+                nextRetry = DateTime.UtcNow.AddMinutes(2);
+                var manager = _assets;
+                _ = System.Threading.Tasks.Task.Run(manager.RetryPending);
+            }
+            var idle = NativeMethods.GetSystemIdleTime();
+            if (idle is { } t && t >= TimeSpan.FromSeconds(60))
+                _assets.OnIdleCleanup(TimeSpan.FromSeconds(60));
+            if (NativeMethods.IsMemoryPressureHigh(out var load, out var avail))
+            {
+                Log.Info($"系统内存紧张（load={load}% avail={avail / (1024 * 1024)}MB），回收可重建缓存");
+                _assets.OnMemoryPressure();
+            }
+        };
+        _idleMemoryTimer.Start();
+
+        _maintenanceTimer?.Stop();
+        _maintenanceTimer = new DispatcherTimer(DispatcherPriority.Background)
+        {
+            Interval = TimeSpan.FromMinutes(30),
+        };
+        _maintenanceTimer.Tick += (_, _) => System.Threading.Tasks.Task.Run(() => _assets?.OnPeriodicMaintenance());
+        _maintenanceTimer.Start();
+    }
+
     /// <summary>相框/便笺渲染相关设置是否变了（决定要不要重建条子）。</summary>
     private static bool PegOptionsChanged(AppSettings before, AppSettings after) =>
         before.HeightLimitPercent != after.HeightLimitPercent ||
@@ -551,11 +713,7 @@ public partial class App : Application
                 NativeMethods.DwmFlush();
             }
 
-            var (image, x, y) = ScreenCapture.CaptureVirtualScreen();
-            // 虚拟屏中心所在显示器的缩放。单屏假设；混合 DPI 多屏由 Task 11 的按屏覆盖层接管。
-            var scale = Dpi.ScaleAt(x + image.PixelWidth / 2, y + image.PixelHeight / 2);
-            var overlay = new CaptureOverlay(image, x, y, scale);
-            var shot = overlay.ShowDialogAndCapture();
+            var shot = MultiMonitorCaptureSession.Capture(out var screenBounds);
             if (shot is null)
             {
                 Log.Info("截图取消");
@@ -564,7 +722,7 @@ public partial class App : Application
             {
                 // v0.3.5：截图直接落库并挂到绳子上，**不再**自动进编辑器。
                 // 想标注的图，到绳上右键 →「编辑标注…」再进编辑器。
-                AcceptCapture(shot);
+                AcceptCapture(shot, screenBounds);
             }
         }
         catch (Exception ex)
@@ -593,12 +751,22 @@ public partial class App : Application
     /// onShot / onCancel 两条出口上，**不能**在 finally 里立刻恢复
     /// （那样 Topmost 的条子会压在还开着的覆盖层上面）。
     /// </summary>
-    private void StartScrollCapture()
+    private void StartScrollCapture() => BeginScrollCapture(null);
+
+    private void BeginScrollCapture(Action? onFinished)
     {
-        if (_capturing) return;
+        if (_capturing) { onFinished?.Invoke(); return; }
 
         _capturing = true;
         var hidden = new List<LineWindow>();
+        bool completed = false;
+        void Finish()
+        {
+            if (completed) return;
+            completed = true;
+            try { RestoreAfterScrollCapture(hidden); }
+            finally { onFinished?.Invoke(); }
+        }
         try
         {
             _screens?.SuspendForCapture();
@@ -613,55 +781,54 @@ public partial class App : Application
                 }
             }
 
-            if (hidden.Count > 0)
+            if (hidden.Count > 0 || onFinished != null)
             {
                 Dispatcher.Invoke(() => { }, DispatcherPriority.Render);
                 Interop.NativeMethods.DwmFlush();
             }
 
-            var (image, x, y) = Capture.ScreenCapture.CaptureVirtualScreen();
-            var scale = Interop.Dpi.ScaleAt(x + image.PixelWidth / 2, y + image.PixelHeight / 2);
-
-            var overlay = new Capture.CaptureOverlay(image, x, y, scale);
-            var rectPx = overlay.ShowDialogAndSelect();
+            var rectPx = Capture.MultiMonitorCaptureSession.SelectRegion();
             if (rectPx is null)
             {
                 Log.Info("长截图取消（未框选）");
-                RestoreAfterScrollCapture(hidden);
+                Finish();
                 return;
             }
 
-            var scale2 = Interop.Dpi.ScaleAt(
-                rectPx.Value.X + rectPx.Value.Width / 2,
-                rectPx.Value.Y + rectPx.Value.Height / 2);
+            var midX = rectPx.Value.X + rectPx.Value.Width / 2;
+            var midY = rectPx.Value.Y + rectPx.Value.Height / 2;
+            var scale2 = Interop.Dpi.ScaleAt(midX, midY);
 
             // 单屏校验：跨屏时缩放不一致，无法对齐。
-            var midY = rectPx.Value.Y + rectPx.Value.Height / 2;
             var leftScale = Interop.Dpi.ScaleAt(rectPx.Value.X, midY);
             var rightScale = Interop.Dpi.ScaleAt(rectPx.Value.X + rectPx.Value.Width - 1, midY);
             if (Math.Abs(leftScale - rightScale) > 0.01)
             {
                 Log.Error("长截图选区跨越了不同缩放的显示器");
                 MessageBox.Show("长截图需要在单块屏幕内", "窗拍", MessageBoxButton.OK, MessageBoxImage.Warning);
-                RestoreAfterScrollCapture(hidden);
+                Finish();
                 return;
             }
 
+            var targetScreen = System.Windows.Forms.Screen.FromPoint(new System.Drawing.Point(midX, midY)).Bounds;
+            var targetBounds = new PixelRect(targetScreen.Left, targetScreen.Top, targetScreen.Width, targetScreen.Height);
+
             _scrollRunner ??= new ScrollCapture.ScrollCaptureRunner();
+            _scrollRunner.DisplayMode = _settings.ScrollDisplayMode;
             _scrollRunner.Start(
                 rectPx.Value,
                 scale2,
                 shot =>
                 {
-                    AcceptCapture(shot);
-                    RestoreAfterScrollCapture(hidden);
+                    try { AcceptCapture(shot, targetBounds); }
+                    finally { Finish(); }
                 },
-                () => RestoreAfterScrollCapture(hidden));
+                Finish);
         }
         catch (Exception ex)
         {
             Log.Error("长截图取选区失败", ex);
-            RestoreAfterScrollCapture(hidden);
+            Finish();
         }
     }
 
@@ -682,15 +849,16 @@ public partial class App : Application
     /// 注意两个事实：① 关掉开关只是不弹条子，图照样上绳；② Add 可能当场被挤掉
     /// （钉住的图占满上限/超预算），那时既不弹也不假装挂上了。
     /// </summary>
-    private void AcceptCapture(System.Windows.Media.Imaging.BitmapSource shot)
+    private void AcceptCapture(System.Windows.Media.Imaging.BitmapSource shot, PixelRect? targetMonitorBounds = null)
     {
         Log.Info($"截图完成 {shot.PixelWidth}x{shot.PixelHeight}");
 
-        // v1.0：进历史记录（只放原图，编辑成品另有 EditedStore）。
-        // 放在入绳之前：即使这张图因为队列上限被当场淘汰，它也该留在历史里。
-        _history?.AddImage(shot);
+        // 一图一档：先统一注册一次 MediaAssetManager，再共享给历史记录与晾衣绳，避免双倍写盘。
+        Sillshot.Core.Storage.ImageAssetHandle? handle = _assets?.RegisterImage(shot);
+        if (handle is not null) _history?.AddAsset(handle);
+        else _history?.AddImage(shot);
 
-        var added = _store!.Add(shot);
+        var added = handle is not null ? _store!.AddAsset(handle) : _store!.Add(shot);
         if (!_store.Shots.Contains(added))
         {
             Log.Error($"截图未入架：{shot.PixelWidth}x{shot.PixelHeight} 被上限/内存预算当场淘汰");
@@ -711,7 +879,13 @@ public partial class App : Application
         }
 
         // 用户得看见新图落下来；但「截图后自动弹出」关掉时只上图、不弹条子。
-        if (ShouldAutoShowOnScreenshot()) _screens?.PrimaryLine?.SlideIn();
+        if (ShouldAutoShowOnScreenshot())
+        {
+            var line = targetMonitorBounds is { } b
+                ? _screens?.LineAtPoint(b.Left + b.Width / 2, b.Top + b.Height / 2)
+                : _screens?.LineAtCursor();
+            line?.SlideIn();
+        }
     }
 
     /// <summary>
@@ -743,7 +917,7 @@ public partial class App : Application
         watcher.TextHung += () =>
         {
             if (!ShouldAutoShowOnCopy()) return;
-            Dispatcher.InvokeAsync(() => _screens?.PrimaryLine?.SlideIn());
+            Dispatcher.InvokeAsync(() => _screens?.LineAtCursor()?.SlideIn());
         };
 
         // v1.2.6：外部复制的照片也上绳。开关与「复制的照片也挂到绳子上」绑定，
@@ -753,18 +927,18 @@ public partial class App : Application
         watcher.ImageHung += () =>
         {
             if (!ShouldAutoShowOnCopy()) return;
-            Dispatcher.InvokeAsync(() => _screens?.PrimaryLine?.SlideIn());
+            Dispatcher.InvokeAsync(() => _screens?.LineAtCursor()?.SlideIn());
         };
     }
 
     /// <summary>
-    /// 只有主屏那条线响应“显示/隐藏”（托盘与 Ctrl+Alt+T 热键共用）；
-    /// 其余屏靠自己的热区呼出。调用方需确保在 UI 线程上执行。
+    /// 优先响应当前光标所在显示器的绳子“显示/隐藏”（托盘与热键共用）；
+    /// 光标屏找不到时回退主屏。调用方需确保在 UI 线程上执行。
     /// </summary>
     private void TogglePrimaryLine()
     {
         if (_screens is null) return;
-        var line = _screens.PrimaryLine;
+        var line = _screens.LineAtCursor();
         if (line is null) return;
         if (line.IsOpen) line.SlideOut();
         else line.SlideIn();
@@ -772,16 +946,28 @@ public partial class App : Application
 
     protected override void OnExit(ExitEventArgs e)
     {
-        // 停掉定时清除，避免退出途中再次触发。
+        // 停掉定时清除与存储调度，避免退出途中再次触发。
         _clearTimer?.Dispose();
         _clearTimer = null;
+        _idleMemoryTimer?.Stop();
+        _idleMemoryTimer = null;
+        _maintenanceTimer?.Stop();
+        _maintenanceTimer = null;
+
+        Sillshot.Line.PegView.EditedAssetSink -= OnPegEditedAsset;
+        Sillshot.Line.PegView.EditorClosed -= OnEditorClosed;
+        Sillshot.Line.LineWindow.AnyRetracted -= OnLineRetracted;
 
         // 停掉剪贴板监听，避免退出途中回写再次上绳。
         _clipboardWatcher?.Dispose();
         _clipboardWatcher = null;
 
-        // 关机/退出时整条绳子（含钉住）全清：隐私——离开即不留下任何截图。
+        // 关机/退出时整条绳子（含钉住）、历史记录与本地会话缓存全清。
         _store?.RemoveAll();
+        _history?.Clear();
+        _editedStore?.Clear();
+        _assets?.Dispose();
+        _assets = null;
 
         // 停掉全局弹簧渲染循环与长截图全局键盘钩子。
         Sillshot.UI.Apple.SpringLoop.StopAll();
@@ -813,6 +999,10 @@ public partial class App : Application
         _screens = null;
         _hotkeys?.Dispose();
         _tray?.Dispose();
+        _wakeRegistration?.Unregister(null);
+        _wakeRegistration = null;
+        _wakeEvent?.Dispose();
+        _wakeEvent = null;
         _mutex?.Dispose();
         base.OnExit(e);
     }

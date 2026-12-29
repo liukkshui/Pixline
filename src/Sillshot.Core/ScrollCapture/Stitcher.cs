@@ -320,7 +320,9 @@ public sealed class Stitcher
         // 模式，只保留第一次，其余删除。固定底栏的特征正是这样：
         // 它在长图里以固定间隔反复出现，且每一份逐像素完全相同。
         // 真实滚动内容几乎不可能满足这个条件（文字/图片每处都不同）。
-        var height = CollapseRepeatedStaticRows();
+        // 旧引擎仅在输出副本上清理，重复导出不得修改会话。
+        var output = _canvas.AsSpan(0, _contentH * _w * 4).ToArray();
+        var height = CollapseRepeatedStaticRows(output);
         if (height <= 0) height = _contentH;
 
         if (Environment.GetEnvironmentVariable("SILLSHOT_DUMP_LONG") is { } dd20)
@@ -337,7 +339,7 @@ public sealed class Stitcher
         var bmp = new System.Windows.Media.Imaging.WriteableBitmap(
             _w, height, 96, 96, System.Windows.Media.PixelFormats.Bgra32, null);
         bmp.WritePixels(
-            new System.Windows.Int32Rect(0, 0, _w, height), _canvas, _w * 4, 0);
+            new System.Windows.Int32Rect(0, 0, _w, height), output, _w * 4, 0);
         bmp.Freeze();
         return bmp;
     }
@@ -355,7 +357,7 @@ public sealed class Stitcher
     /// 只保留第一份，其余删除。删除后画布变短——这正是我们想要的：
     /// 那些重复的底栏本来就不该出现在长图里。
     /// </summary>
-    private int CollapseRepeatedStaticRows()
+    private int CollapseRepeatedStaticRows(byte[] output)
     {
         var h = _contentH;
         // v0.5.20：这个提前返回曾是本功能失效的直接原因。
@@ -380,7 +382,7 @@ public sealed class Stitcher
             var off = y * rowBytes;
             for (var i = 0; i < rowBytes; i++)
             {
-                hv ^= _canvas[off + i];
+                hv ^= output[off + i];
                 hv *= 1099511628211UL;
             }
             hashes[y] = hv;
@@ -460,7 +462,7 @@ public sealed class Stitcher
             var copyRows = start - src2;
             if (copyRows > 0)
             {
-                Buffer.BlockCopy(_canvas, src2 * rowBytes, _canvas, dst * rowBytes, copyRows * rowBytes);
+                Buffer.BlockCopy(output, src2 * rowBytes, output, dst * rowBytes, copyRows * rowBytes);
                 dst += copyRows;
             }
             src2 = start + len;
@@ -468,11 +470,10 @@ public sealed class Stitcher
         if (src2 < h)
         {
             var tail = h - src2;
-            Buffer.BlockCopy(_canvas, src2 * rowBytes, _canvas, dst * rowBytes, tail * rowBytes);
+            Buffer.BlockCopy(output, src2 * rowBytes, output, dst * rowBytes, tail * rowBytes);
             dst += tail;
         }
 
-        _contentH = dst;
         return dst;
     }
 

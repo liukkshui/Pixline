@@ -1,6 +1,7 @@
 namespace Sillshot.Core;
 
 using System.Windows.Media.Imaging;
+using Sillshot.Core.Storage;
 
 /// <summary>历史记录条目的种类。与 <see cref="ShotKind"/> 同构，但独立定义以解耦。</summary>
 public enum HistoryKind
@@ -21,12 +22,30 @@ public enum HistoryKind
 /// </summary>
 public sealed class HistoryEntry
 {
+    private BitmapSource? _image;
+
     public Guid Id { get; init; } = Guid.NewGuid();
 
     public HistoryKind Kind { get; init; } = HistoryKind.Image;
 
-    /// <summary>截图位图；文字条目为 null。</summary>
-    public BitmapSource? Image { get; init; }
+    /// <summary>统一媒体资产句柄（启用 MediaAssetManager 时非空）。</summary>
+    public ImageAssetHandle? Asset { get; init; }
+
+    /// <summary>像素宽度（不触发原图解码）。</summary>
+    public int PixelWidth => Asset?.PixelWidth ?? _image?.PixelWidth ?? 0;
+
+    /// <summary>像素高度（不触发原图解码）。</summary>
+    public int PixelHeight => Asset?.PixelHeight ?? _image?.PixelHeight ?? 0;
+
+    /// <summary>截图位图；文字条目为 null；托管资产时按需取原图。</summary>
+    public BitmapSource? Image
+    {
+        get => Asset is not null ? Asset.GetFullImage() : _image;
+        init => _image = value;
+    }
+
+    /// <summary>按需获取完整原图。</summary>
+    public BitmapSource? GetFullImage() => Asset is not null ? Asset.GetFullImage() : _image;
 
     /// <summary>文字内容；图片条目为 null。</summary>
     public string? Text { get; init; }
@@ -34,14 +53,18 @@ public sealed class HistoryEntry
     public DateTime CreatedAt { get; init; } = DateTime.Now;
 
     /// <summary>按实际像素格式估算内存占用；文字条目按字符数粗略估算（约 2 字节/字符）。</summary>
-    public long ApproxBytes => Kind == HistoryKind.Image && Image is not null
-        ? (long)Image.PixelWidth * Image.PixelHeight * ((Image.Format.BitsPerPixel + 7) / 8)
+    public long ApproxBytes => Kind == HistoryKind.Image
+        ? Asset is not null
+            ? Asset.ApproxFullBytes
+            : _image is not null
+                ? (long)_image.PixelWidth * _image.PixelHeight * ((_image.Format.BitsPerPixel + 7) / 8)
+                : 0
         : (Text?.Length ?? 0) * 2L;
 
-    /// <summary>界面显示用的摘要（文字截断、图片给尺寸）。</summary>
+    /// <summary>界面显示用的摘要（文字截断、图片给尺寸，不触发原图解码）。</summary>
     public string Describe() => Kind == HistoryKind.Text
         ? (Text ?? "").Replace('\n', ' ')
-        : Image is null ? "(空)" : $"{Image.PixelWidth} × {Image.PixelHeight}";
+        : PixelWidth <= 0 || PixelHeight <= 0 ? "(空)" : $"{PixelWidth} × {PixelHeight}";
 }
 
 /// <summary>
@@ -79,10 +102,12 @@ public sealed class HistoryStore
 
     private readonly List<HistoryEntry> _entries = new();
     private readonly int _capacity;
+    private readonly MediaAssetManager? _assetManager;
 
-    public HistoryStore(int capacity = DefaultCapacity)
+    public HistoryStore(int capacity = DefaultCapacity, MediaAssetManager? assetManager = null)
     {
         _capacity = Math.Max(1, capacity);
+        _assetManager = assetManager;
     }
 
     /// <summary>条目变动时触发（新增/清空/移除）。</summary>
@@ -98,10 +123,32 @@ public sealed class HistoryStore
     {
         ArgumentNullException.ThrowIfNull(image);
 
+        if (_assetManager is not null)
+        {
+            var asset = _assetManager.RegisterImage(image);
+            return AddAsset(asset);
+        }
+
         var entry = new HistoryEntry
         {
             Kind = HistoryKind.Image,
             Image = image,
+            CreatedAt = DateTime.Now,
+        };
+        Append(entry);
+        return entry;
+    }
+
+    /// <summary>直接加入统一媒体资产句柄（与 ShotStore 共享，零重复落盘）。</summary>
+    public HistoryEntry AddAsset(ImageAssetHandle asset)
+    {
+        ArgumentNullException.ThrowIfNull(asset);
+        asset.Retain();
+
+        var entry = new HistoryEntry
+        {
+            Kind = HistoryKind.Image,
+            Asset = asset,
             CreatedAt = DateTime.Now,
         };
         Append(entry);
@@ -132,7 +179,9 @@ public sealed class HistoryStore
         // 万一将来允许批量导入，一次加很多条也能正确收敛。
         while (_entries.Count > _capacity)
         {
+            var removed = _entries[0];
             _entries.RemoveAt(0);
+            removed.Asset?.Release();
         }
 
         Changed?.Invoke(this, EventArgs.Empty);
@@ -144,7 +193,9 @@ public sealed class HistoryStore
         var idx = _entries.FindIndex(e => e.Id == id);
         if (idx < 0) return false;
 
+        var removed = _entries[idx];
         _entries.RemoveAt(idx);
+        removed.Asset?.Release();
         Changed?.Invoke(this, EventArgs.Empty);
         return true;
     }
@@ -154,6 +205,7 @@ public sealed class HistoryStore
     {
         if (_entries.Count == 0) return;
 
+        foreach (var entry in _entries) entry.Asset?.Release();
         _entries.Clear();
         Changed?.Invoke(this, EventArgs.Empty);
     }
