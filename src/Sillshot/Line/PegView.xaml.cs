@@ -209,6 +209,19 @@ public partial class PegView : UserControl
         if (!Body.Children.Contains(_selectionBadge)) Body.Children.Add(_selectionBadge);
     }
 
+    /// <summary>本实例所在屏幕的自适应比例因子。</summary>
+    internal double ScreenScale => Math.Clamp(_options.ScreenScale, 0.66, 1.08);
+    internal double ClipScale => Math.Clamp(0.32 + 0.68 * ScreenScale, 0.76, 1.06);
+    internal double EffectiveFrameTop => Math.Round(FrameTop * ClipScale, 1);
+    internal double EffectiveClipMarginTop => Math.Round(4.0 * ClipScale, 1);
+    internal double AnchorYInPeg => EffectiveClipMarginTop + ClipControl.EffectivePivotY;
+    internal double EffectiveShadowSide => Math.Round(ShadowSide * ScreenScale, 1);
+    internal double EffectiveShadowBottom => Math.Round(ShadowBottom * ScreenScale, 1);
+    private double EffectiveMaxFrameWidth => Math.Round(MaxFrameWidth * ScreenScale);
+    internal double EffectiveNoteWidth => Math.Round(NoteWidth * ScreenScale);
+    internal double EffectiveNoteHeight => Math.Round(NoteHeight * ScreenScale);
+    private double EffectiveNoteFontSize => Math.Max(9.0, Math.Round(_options.FontSize * Math.Max(0.86, ScreenScale), 1));
+
     /// <summary>相框本体相对 PegView 的矩形；命中测试/拖拽都以它为准。</summary>
     public Rect FrameBounds
     {
@@ -217,11 +230,20 @@ public partial class PegView : UserControl
             // 文本便笺走 NoteCard。
             if (Shot.Kind == ShotKind.Text)
             {
-                return new Rect((Width - NoteCard.Width) / 2, FrameTop, NoteCard.Width, NoteCard.Height);
+                return new Rect((Width - NoteCard.Width) / 2, EffectiveFrameTop, NoteCard.Width, NoteCard.Height);
             }
 
-            return new Rect((Width - Frame.Width) / 2, FrameTop, Frame.Width, Frame.Height);
+            return new Rect((Width - Frame.Width) / 2, EffectiveFrameTop, Frame.Width, Frame.Height);
         }
+    }
+
+    /// <summary>紧凑视觉命中矩形（仅覆盖夹子顶边至卡片底边，不含外围透明阴影留边）。</summary>
+    internal DipRect GetVisualHitRect(double canvasLeft, double canvasTop)
+    {
+        var fb = FrameBounds;
+        var top = EffectiveClipMarginTop;
+        var bottom = fb.Bottom;
+        return new DipRect(canvasLeft + fb.Left, canvasTop + top, fb.Width, Math.Max(0, bottom - top));
     }
 
     /// <summary>
@@ -321,27 +343,41 @@ public partial class PegView : UserControl
         _longPress.Tick += OnLongPressTick;
 
         // 文本便笺：新版干净纸张 + 真实右下角折角 + 六色配色 + 长文本渐隐浏览。
+        ClipControl.ClipScale = ClipScale;
+        ClipControl.Margin = new Thickness(0, EffectiveClipMarginTop, 0, 0);
+        Frame.Margin = new Thickness(0, EffectiveFrameTop, 0, 0);
+        NoteCard.Margin = new Thickness(0, EffectiveFrameTop, 0, 0);
+        DropHalo.Margin = new Thickness(0, EffectiveFrameTop, 0, 0);
+        CopiedBadge.Margin = new Thickness(0, EffectiveFrameTop + 8, 0, 0);
+        if (ScreenScale < 0.92)
+        {
+            var badgeScale = new ScaleTransform(Math.Max(0.82, ScreenScale), Math.Max(0.82, ScreenScale));
+            badgeScale.Freeze();
+            SizePill.LayoutTransform = badgeScale;
+            PanBadge.LayoutTransform = badgeScale;
+        }
+
         if (shot.Kind == ShotKind.Text)
         {
             Frame.Visibility = Visibility.Collapsed;
             NoteCard.Visibility = Visibility.Visible;
 
-            NoteCard.Width = NoteWidth;
-            NoteCard.Height = NoteHeight;
+            NoteCard.Width = EffectiveNoteWidth;
+            NoteCard.Height = EffectiveNoteHeight;
             NoteCard.OverflowChanged += () => HasPanPreview = NoteCard.IsOverflow;
             NoteCard.SetColor(shot.NoteColorKey);
             NoteCard.SetContent(
                 shot.Text ?? string.Empty,
                 _options.FontFamily,
-                _options.FontSize,
+                EffectiveNoteFontSize,
                 _options.Bold ? FontWeights.Bold : FontWeights.Normal,
                 _options.Italic ? FontStyles.Italic : FontStyles.Normal);
             HasPanPreview = NoteCard.IsOverflow;
-            Width = NoteWidth + ShadowSide * 2;
-            Height = FrameTop + NoteHeight + ShadowBottom;
+            Width = EffectiveNoteWidth + EffectiveShadowSide * 2;
+            Height = EffectiveFrameTop + EffectiveNoteHeight + EffectiveShadowBottom;
 
             RefreshPinned();
-            Body.RenderTransformOrigin = new Point(0.5, (ClipTop + ClipHeight / 2) / Height);
+            Body.RenderTransformOrigin = new Point(0.5, AnchorYInPeg / Height);
             return;
         }
 
@@ -418,7 +454,7 @@ public partial class PegView : UserControl
         if (pw <= 0 || ph <= 0) return;
 
         _pan?.Reset();
-        var layout = PegThumbnail.Fit(pw, ph, MaxFrameWidth, EffectiveMaxFrameHeight);
+        var layout = PegThumbnail.Fit(pw, ph, EffectiveMaxFrameWidth, EffectiveMaxFrameHeight);
         bool canPan = layout.Crop != PegCrop.None;
         HasPanPreview = canPan;
 
@@ -438,10 +474,10 @@ public partial class PegView : UserControl
         var (frameWidth, frameHeight) = (layout.Width, layout.Height);
         Frame.Width = frameWidth;
         Frame.Height = frameHeight;
-        Width = frameWidth + ShadowSide * 2;
-        Height = FrameTop + frameHeight + ShadowBottom;
+        Width = frameWidth + EffectiveShadowSide * 2;
+        Height = EffectiveFrameTop + frameHeight + EffectiveShadowBottom;
         PreviewClip.Rect = new Rect(0, 0, frameWidth, frameHeight);
-        Body.RenderTransformOrigin = new Point(0.5, (ClipTop + ClipHeight / 2) / Height);
+        Body.RenderTransformOrigin = new Point(0.5, AnchorYInPeg / Height);
 
         _renderedAssetId = shot.Asset?.Id;
         _renderedRevision = shot.ImageRevision;
@@ -500,7 +536,7 @@ public partial class PegView : UserControl
             NoteCard.SetContent(
                 Shot.Text ?? string.Empty,
                 _options.FontFamily,
-                _options.FontSize,
+                EffectiveNoteFontSize,
                 _options.Bold ? FontWeights.Bold : FontWeights.Normal,
                 _options.Italic ? FontStyles.Italic : FontStyles.Normal);
             HasPanPreview = NoteCard.IsOverflow;
@@ -573,7 +609,7 @@ public partial class PegView : UserControl
         card.Inflate(HitPad, HitPad);
         if (card.Contains(p)) return true;
         if (ClipControl.Visibility != Visibility.Visible) return false;
-        var clip = new Rect((Width - ClipControl.Width) / 2, ClipTop, ClipControl.Width, ClipHeight);
+        var clip = new Rect((Width - ClipControl.Width) / 2, EffectiveClipMarginTop, ClipControl.Width, ClipControl.Height);
         clip.Inflate(HitPad, HitPad);
         return clip.Contains(p);
     }
@@ -1432,7 +1468,7 @@ public partial class PegView : UserControl
     /// 百分比填到 90/100 时相框会长出条子总高、被窗口裁掉，这里兜底而不是让 UI 去截。
     /// </summary>
     private double EffectiveMaxFrameHeight =>
-        Math.Clamp(_options.MaxFrameHeight, ShadowBottom + 1, MaxFrameHeightBudget);
+        Math.Clamp(Math.Round(_options.MaxFrameHeight * ScreenScale), 36, MaxFrameHeightBudget * ScreenScale);
 
     /// <summary>
     /// 新截图落下：像真衣服挂在绳上那样，来回晃几下再停。

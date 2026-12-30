@@ -131,6 +131,56 @@ public sealed class StackPeg : Border
     /// <summary>挂载中心 X（DIP）：LayoutPegs 每次排布时回填，横向滚动位移按它重算。</summary>
     public double MountCenterX { get; set; }
 
+    internal double ScreenScale => Math.Clamp(_options.ScreenScale, 0.66, 1.08);
+    private double EffLayerOffsetX => Math.Round(LayerOffsetX * ScreenScale, 1);
+    private double EffLayerOffsetY => Math.Round(LayerOffsetY * ScreenScale, 1);
+    internal double AnchorYInStack => _pegs.FirstOrDefault()?.AnchorYInPeg ?? Math.Round(16.0 * (0.32 + 0.68 * ScreenScale), 1);
+
+    /// <summary>紧凑视觉命中矩形（剔除左右透明阴影留边与底部多余空白）。</summary>
+    internal DipRect GetVisualHitRect(double canvasLeft, double canvasTop)
+    {
+        if (_pegs.Count == 0)
+        {
+            var w = ActualWidth > 0 ? ActualWidth : Width;
+            var h = ActualHeight > 0 ? ActualHeight : Height;
+            return new DipRect(canvasLeft, canvasTop, w, h);
+        }
+
+        if (State == StackState.Expanded)
+        {
+            var minX = double.MaxValue;
+            var minY = double.MaxValue;
+            var maxX = double.MinValue;
+            var maxY = double.MinValue;
+            foreach (var peg in _pegs)
+            {
+                if (peg.Visibility != Visibility.Visible) continue;
+                var px = (Width - peg.Width) / 2.0 + peg.Margin.Left;
+                var py = peg.Margin.Top;
+                var r = peg.GetVisualHitRect(canvasLeft + px, canvasTop + py);
+                minX = Math.Min(minX, r.Left);
+                minY = Math.Min(minY, r.Top);
+                maxX = Math.Max(maxX, r.Right);
+                maxY = Math.Max(maxY, r.Bottom);
+            }
+            if (minX < maxX && minY < maxY)
+            {
+                if (_previewCard.Visibility == Visibility.Visible) maxY += 26;
+                return new DipRect(minX, minY, maxX - minX, maxY - minY);
+            }
+        }
+
+        var topPeg = _pegs[0];
+        var baseLeft = canvasLeft + (Width - topPeg.Width) / 2.0;
+        var baseRect = topPeg.GetVisualHitRect(baseLeft, canvasTop);
+        var extraLayers = Math.Clamp(_pegs.Count - 1, 0, 2);
+        return new DipRect(
+            baseRect.Left,
+            baseRect.Top,
+            baseRect.Width + EffLayerOffsetX * extraLayers,
+            baseRect.Height + EffLayerOffsetY * extraLayers);
+    }
+
     public StackPeg(ShotStore store, IReadOnlyList<Guid> memberIds, PegOptions options)
     {
         _store = store;
@@ -296,22 +346,22 @@ public sealed class StackPeg : Border
     {
         if (_pegs.Count == 0)
         {
-            Width = PegView.MaxFrameWidth + PegView.ShadowSide * 2;
-            Height = PegView.FrameTop + 88 + PegView.ShadowBottom;
+            Width = Math.Round(PegView.MaxFrameWidth * ScreenScale) + Math.Round(PegView.ShadowSide * ScreenScale) * 2;
+            Height = Math.Round((PegView.FrameTop + 88 + PegView.ShadowBottom) * ScreenScale);
             UpdateSwayOrigin();
             return;
         }
 
         Width = _pegs.Max(p => p.Width);
-        Height = _pegs.Take(3).Max(p => p.Height) + LayerOffsetY * 2 + PegView.ShadowBottom;
+        Height = _pegs.Take(3).Max(p => p.Height) + EffLayerOffsetY * 2 + Math.Round(PegView.ShadowBottom * ScreenScale);
 
         for (var i = 0; i < _pegs.Count; i++)
         {
             var peg = _pegs[i];
             peg.Visibility = i < 3 ? Visibility.Visible : Visibility.Collapsed;
 
-            var dx = LayerOffsetX * i;
-            var dy = LayerOffsetY * i;
+            var dx = EffLayerOffsetX * i;
+            var dy = EffLayerOffsetY * i;
             var tilt = (i - 1) * LayerTilt;   // 顶 0°，中 +1.2°，底 −1.2°
 
             peg.HorizontalAlignment = HorizontalAlignment.Center;
@@ -324,7 +374,7 @@ public sealed class StackPeg : Border
             {
                 Angle = tilt,
                 CenterX = peg.Width / 2,
-                CenterY = PegView.ClipTop + PegView.ClipHeight / 2,
+                CenterY = peg.AnchorYInPeg,
             };
             ClearAnimations(peg);
         }
@@ -350,11 +400,12 @@ public sealed class StackPeg : Border
     private void UpdateSwayOrigin()
     {
         var w = Width > 0 ? Width : ActualWidth;
+        var anchorY = AnchorYInStack;
         _swayTransform.CenterX = w / 2;
-        _swayTransform.CenterY = PegView.ClipTop + PegView.ClipHeight / 2;
+        _swayTransform.CenterY = anchorY;
         // 悬停缩放绕整组中心：绕夹子放大会让下半截往右下方跑，看着像在挪位。
         _hoverScale.CenterX = w / 2;
-        _hoverScale.CenterY = ActualHeight > 0 ? ActualHeight / 2 : PegView.ClipTop + PegView.ClipHeight / 2;
+        _hoverScale.CenterY = ActualHeight > 0 ? ActualHeight / 2 : anchorY;
     }
 
     // ---------------- 收起态悬停（v1.2.6 P1-3） ----------------
@@ -577,11 +628,16 @@ public sealed class StackPeg : Border
 
         var top = Canvas.GetTop(this);
         if (double.IsNaN(top) || top < 0) top = 0;
-        var avail = SystemParameters.WorkArea.Height - top - 12;
-        var fixedH = PegView.FrameTop + TopFrameHeight() + PegView.ShadowBottom + 34;
+        // 使用当前所在显示器的真实逻辑高度（而非主屏 WorkArea），并将展开上限控制在屏幕高度 62% 内。
+        var screenH = _parentWindow?.Geometry.DipHeight ?? _options.ScreenDipHeight;
+        if (double.IsNaN(screenH) || screenH <= 0) screenH = SystemParameters.WorkArea.Height;
+        var avail = Math.Max(140, screenH * 0.62 - top);
+        var fixedH = (_pegs.FirstOrDefault()?.EffectiveFrameTop ?? PegView.FrameTop * ScreenScale)
+                     + TopFrameHeight()
+                     + Math.Round(PegView.ShadowBottom * ScreenScale) + 28;
 
         var fit = (int)Math.Floor(Math.Max(0, avail - fixedH) / step) + 1;
-        var take = Math.Clamp(Math.Max(userMax, fit), 2, MaxExpandVisible);
+        var take = Math.Clamp(Math.Min(userMax, Math.Max(2, fit)), 2, MaxExpandVisible);
 
         // VisibleCount 变了要先 SetLength 重算 offset 上限。
         _viewport.VisibleCount = take;
@@ -597,10 +653,10 @@ public sealed class StackPeg : Border
     private void LayoutExpanded()
     {
         var windowCount = _viewport.Count;
-        var maxW = _pegs.Count > 0 ? _pegs.Max(p => p.Width) : PegView.MaxFrameWidth;
+        var maxW = _pegs.Count > 0 ? _pegs.Max(p => p.Width) : Math.Round(PegView.MaxFrameWidth * ScreenScale);
         var step = ExpandStep();
 
-        Width = maxW + PegView.ShadowSide * 2;
+        Width = maxW + Math.Round(PegView.ShadowSide * ScreenScale) * 2;
         var maxBottom = 0.0;
 
         for (var i = 0; i < _pegs.Count; i++)
@@ -655,7 +711,7 @@ public sealed class StackPeg : Border
     {
         if (_pegs.Count == 0) return 88;
         var peg = _pegs[0];
-        return peg.Shot.Kind == ShotKind.Text ? PegView.NoteHeight : peg.FrameBounds.Height;
+        return peg.Shot.Kind == ShotKind.Text ? peg.EffectiveNoteHeight : peg.FrameBounds.Height;
     }
 
     /// <summary>
@@ -698,8 +754,8 @@ public sealed class StackPeg : Border
             {
                 // 从收起态真实位置（最多前 3 层错位 + 微旋转）自然抽出展开。
                 var collapsedLayer = Math.Min(row, 2);
-                var collapsedX = LayerOffsetX * collapsedLayer;
-                var collapsedY = LayerOffsetY * collapsedLayer;
+                var collapsedX = EffLayerOffsetX * collapsedLayer;
+                var collapsedY = EffLayerOffsetY * collapsedLayer;
                 var expandedY = row * step;
 
                 startX = collapsedX;
@@ -760,8 +816,8 @@ public sealed class StackPeg : Border
             var peg = _pegs[i];
             if (!prevExpandedTop.TryGetValue(peg, out var oldTop)) continue;
 
-            var targetX = LayerOffsetX * i;
-            var targetY = LayerOffsetY * i;
+            var targetX = EffLayerOffsetX * i;
+            var targetY = EffLayerOffsetY * i;
             var targetTilt = (i - 1) * LayerTilt;
 
             var fromX = -targetX;

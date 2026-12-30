@@ -49,10 +49,24 @@ public sealed class RopeVisual : FrameworkElement
     private Point[] _pegs = Array.Empty<Point>();
     private LineTone _tone = LineTone.Light;
     private double _bounceOffset;
+    private double _baseY = AnchorY;
     private StreamGeometry? _cachedGeometry;
     private double _cachedWidth = -1;
     private double _cachedBounce = double.NaN;
     private string _cachedPegKey = string.Empty;
+
+    /// <summary>当前绳索的水平基准高度（DIP），默认 28，小屏随屏幕比例自适应上移。</summary>
+    public double BaseY
+    {
+        get => _baseY;
+        set
+        {
+            if (Math.Abs(_baseY - value) <= 0.05) return;
+            _baseY = value;
+            _cachedGeometry = null;
+            InvalidateVisual();
+        }
+    }
 
     public LineTone Tone
     {
@@ -91,10 +105,10 @@ public sealed class RopeVisual : FrameworkElement
         for (var i = 0; i < centers.Count; i++)
         {
             var sagY = sags is { Count: > 0 } ? sags[i] : Sag;
-            _pegs[i] = new Point(centers[i], AnchorY + sagY);
+            _pegs[i] = new Point(centers[i], _baseY + sagY);
         }
         Width = width;
-        Height = AnchorY + MaxSag + 10;
+        Height = _baseY + MaxSag + 10;
         _cachedGeometry = null;
         InvalidateVisual();
     }
@@ -148,17 +162,17 @@ public sealed class RopeVisual : FrameworkElement
             if (_pegs.Length == 0)
             {
                 // 默认空绳静止时保持完全笔直水平线；刚清空的瞬间允许柔和回弹并收敛回直线。
-                ctx.BeginFigure(new Point(0, AnchorY), false, false);
+                ctx.BeginFigure(new Point(0, _baseY), false, false);
                 if (Math.Abs(_bounceOffset) < 0.02)
                 {
-                    ctx.LineTo(new Point(w, AnchorY), true, false);
+                    ctx.LineTo(new Point(w, _baseY), true, false);
                 }
                 else
                 {
-                    var midY = AnchorY + _bounceOffset * 1.333;
+                    var midY = _baseY + _bounceOffset * 1.333;
                     ctx.QuadraticBezierTo(
                         new Point(w / 2.0, midY),
-                        new Point(w, AnchorY),
+                        new Point(w, _baseY),
                         true, true);
                 }
             }
@@ -196,7 +210,7 @@ public sealed class RopeVisual : FrameworkElement
 
     private List<Point> BuildOrderedKeys(double w)
     {
-        var keys = new List<Point>(_pegs.Length + 2) { new(0, EdgeY) };
+        var keys = new List<Point>(_pegs.Length + 2) { new(0, _baseY) };
         foreach (var p in _pegs.OrderBy(p => p.X))
         {
             if (p.X <= 1.0 || p.X >= w - 1.0) continue;
@@ -212,7 +226,7 @@ public sealed class RopeVisual : FrameworkElement
                 keys.Add(candidate);
             }
         }
-        keys.Add(new Point(w, EdgeY));
+        keys.Add(new Point(w, _baseY));
         return keys;
     }
 

@@ -45,6 +45,18 @@ public sealed record PegOptions
     /// <summary>是否启用视觉动态效果。</summary>
     public bool EnableDynamicEffects { get; init; } = true;
 
+    /// <summary>当前显示器的自适应比例因子（由 <see cref="ForScreen"/> 计算）。</summary>
+    public double ScreenScale { get; init; } = 1.0;
+
+    /// <summary>当前显示器的逻辑高度（DIP），用于限制叠放组展开上限。</summary>
+    public double ScreenDipHeight { get; init; } = 1080.0;
+
+    public PegOptions ForScreen(ScreenGeometry geometry) => this with
+    {
+        ScreenScale = PegLayout.ComputeScreenScale(geometry.DipWidth, geometry.DipHeight),
+        ScreenDipHeight = geometry.DipHeight,
+    };
+
     public static PegOptions Default { get; } = new();
 
     /// <summary>

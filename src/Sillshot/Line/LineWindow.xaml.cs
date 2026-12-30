@@ -187,6 +187,12 @@ public partial class LineWindow : Window
     /// 每条线的所有相框共用一份快照；改设置要靠重建窗口生效（构造函数里已按它算好尺寸）。
     /// </summary>
     private readonly PegOptions _options;
+    private PegOptions _effectiveOptions;
+
+    private double ScreenScale => _effectiveOptions.ScreenScale;
+    private double EffectiveRopeY => Math.Round(19.0 + 9.0 * ScreenScale);
+    private double EffectiveRopeBandTop => Math.Max(4.0, EffectiveRopeY - 12.0 * ScreenScale);
+    private double EffectiveRopeBandBottom => EffectiveRopeY + 14.0 * ScreenScale;
 
     public LineWindow(ScreenGeometry geometry, ShotStore store, PegOptions? options = null)
     {
@@ -194,6 +200,8 @@ public partial class LineWindow : Window
         _store = store;
         _options = options ?? PegOptions.Default;
         Geometry = geometry;
+        _effectiveOptions = _options.ForScreen(geometry);
+        _rope.BaseY = EffectiveRopeY;
         _viewport = new Sillshot.Core.ViewportPage(VisibleCount);
         _shelf = new ShelfScroll(this);
 
@@ -351,14 +359,28 @@ public partial class LineWindow : Window
         base.OnDpiChanged(oldDpi, newDpi);
 
         var scale = newDpi.DpiScaleX > 0 ? newDpi.DpiScaleX : Geometry.Scale;
+        var prevScale = _effectiveOptions.ScreenScale;
         Geometry = Geometry.WithScale(scale);
+        _effectiveOptions = _options.ForScreen(Geometry);
+        _rope.BaseY = EffectiveRopeY;
         Width = Geometry.DipWidth;
         Height = Geometry.DipHeight;
         Log.Info($"line DPI 变化 device={DeviceName} {oldDpi.DpiScaleX:0.###}→{newDpi.DpiScaleX:0.###} " +
-                 $"dip={Width:0.##}x{Height:0.##}");
+                 $"dip={Width:0.##}x{Height:0.##} uiScale={_effectiveOptions.ScreenScale:0.###}");
 
         ApplyPlacement(log: true);
-        LayoutPegs();
+        if (Math.Abs(_effectiveOptions.ScreenScale - prevScale) > 0.01)
+        {
+            foreach (var peg in _pegById.Values.ToList()) Stage.Children.Remove(peg);
+            _pegById.Clear();
+            foreach (var stack in _stackById.Values.ToList()) DetachStackPeg(stack);
+            _stackById.Clear();
+            RebuildPegs();
+        }
+        else
+        {
+            LayoutPegs();
+        }
     }
 
     private void OnStoreChanged(object? sender, EventArgs e)
@@ -498,7 +520,7 @@ public partial class LineWindow : Window
                 var shot = _store.Shots.First(s => s.Id == sid);
                 if (!_pegById.TryGetValue(sid, out var peg))
                 {
-                    peg = new PegView(shot, _store, AllowTempFiles, _options) { Tone = _tone };
+                    peg = new PegView(shot, _store, AllowTempFiles, _effectiveOptions) { Tone = _tone };
                     peg.AnimationNeeded += StartTicking;
                     peg.SelectionToggleRequested += OnSelectionToggleRequested;
                     peg.StackMenuRequested = GetStackMenuAction;
@@ -523,7 +545,7 @@ public partial class LineWindow : Window
                 var members = groups.First(g => g.GroupId == gid).Members;
                 if (!_stackById.TryGetValue(gid, out var stack))
                 {
-                    stack = new StackPeg(_store, members.Select(m => m.Id).ToList(), _options)
+                    stack = new StackPeg(_store, members.Select(m => m.Id).ToList(), _effectiveOptions)
                     {
                         GroupId = gid,
                         Tone = _tone,
@@ -616,7 +638,7 @@ public partial class LineWindow : Window
         {
             if (el is PegView peg)
             {
-                mounts.Add((peg, peg.FrameBounds.Width + PegView.ShadowSide * 2, peg.Height));
+                mounts.Add((peg, peg.FrameBounds.Width + peg.EffectiveShadowSide * 2, peg.Height));
             }
             else if (el is StackPeg stack && Stage.Children.Contains(stack))
             {
@@ -630,21 +652,22 @@ public partial class LineWindow : Window
         _mountBaseTops.Clear();
         if (mounts.Count == 0)
         {
+            _rope.BaseY = EffectiveRopeY;
             _rope.Layout(width, Array.Empty<double>());
             UpdateChrome();
-                LogPegLayout(width);
+            LogPegLayout(width);
             return;
         }
 
-        const double side = 24;
+        var side = Math.Round(24.0 * ScreenScale);
         var maxMount = mounts.Max(m => m.MountWidth);
         var usable = Math.Max(0, width - side * 2 - maxMount);
 
         // 展开的组需要横向呼吸空间：与相邻占位的最小间距放大（规划 5.1）。
-        var expandedBonus = mounts.Any(m => m.View is StackPeg { IsExpanded: true }) ? 60 : 0;
+        var expandedBonus = mounts.Any(m => m.View is StackPeg { IsExpanded: true }) ? Math.Round(60.0 * ScreenScale) : 0;
 
         // 空间不够时允许相框叠压（步长缩小），但绝不飞到屏幕外；空间富余时也不摊得太开。
-        const double maxSpacing = 260;
+        var maxSpacing = Math.Round(260.0 * ScreenScale);
         var spacing = mounts.Count > 1 ? Math.Min(maxSpacing, usable / (mounts.Count - 1)) : 0;
         // 整排水平居中，并在窄屏时保底间距，避免摆动时两两叠压。
         var minSpacing = maxMount * 1.2 + expandedBonus;
@@ -655,16 +678,17 @@ public partial class LineWindow : Window
         }
         else
         {
-            _lastSlotSpacing = Math.Max(140, maxMount * 1.2);
+            _lastSlotSpacing = Math.Max(Math.Round(140.0 * ScreenScale), maxMount * 1.2);
         }
         var rowWidth = (mounts.Count - 1) * spacing + maxMount;
         var startX = Math.Max(side, (width - rowWidth) / 2);
 
         var centers = new List<double>(mounts.Count);
-        // 悬垂：挂载越多（weight 越大）绳子中段坠得越柔和自然。
+        // 悬垂：挂载越多（weight 越大）绳子中段坠得越柔和自然，并随屏幕比例缩放。
         var weight = _store.Shots.Count;
-        var maxSag = SuspensionLine.MaxSag(width, weight, baseSag: 4.8, capacity: 28);
+        var maxSag = SuspensionLine.MaxSag(width, weight, baseSag: 4.8 * ScreenScale, capacity: 28);
         var sags = new double[mounts.Count];
+        _rope.BaseY = EffectiveRopeY;
         for (var i = 0; i < mounts.Count; i++)
         {
             var (view, mountW, mountH) = mounts[i];
@@ -681,9 +705,14 @@ public partial class LineWindow : Window
 
             // 展开组从挂载点纵向向下长出：顶部对齐绳锚，向下延伸由 StackPeg 自己的
             // Height 承载（LayoutExpanded 已按窗口张数算好）。
-            var anchorInMount = PegView.ClipTop + PegView.ClipHeight / 2;
+            var anchorInMount = view switch
+            {
+                PegView pegView => pegView.AnchorYInPeg,
+                StackPeg stackPeg => stackPeg.AnchorYInStack,
+                _ => PegView.ClipTop + PegView.ClipHeight / 2,
+            };
             sags[i] = SuspensionLine.SagAt(width / 2, maxSag, width, center);
-            var baseTop = RopeVisual.AnchorY + sags[i] - anchorInMount;
+            var baseTop = EffectiveRopeY + sags[i] - anchorInMount;
             _mountBaseTops[view] = baseTop;
             Canvas.SetTop(view, baseTop + _ropeBounce.Value);
         }
@@ -1330,58 +1359,52 @@ public partial class LineWindow : Window
         if (cursor.Value.X < b.Left || cursor.Value.X >= b.Right || cursor.Value.Y < b.Top)
             return false;
 
-        // 叠放集展开时：不能把全屏宽度都拉高到展开图集底缘，否则图集左右空白区也无法自动收起；
-        // 只保留顶部绳带、展开图集、其他可见相框/叠放位及撤销按钮作为保活命中区。
-        if (_expandedStack is { IsExpanded: true } expanded &&
-            Stage.Children.Contains(expanded))
+        // 统一精确保活判定（空绳、常态卡片、收起态/展开态图集共用）：
+        // 仅保留顶部窄绳带、各可见卡片/图集的紧凑视觉矩形及撤销/垃圾桶工具按钮为保活区，
+        // 其余左右空白处、卡片间隙与矮图下方空白区一律判定为已离开，及时触发自动收起。
+        var dipX = (cursor.Value.X - b.Left) / g.Scale;
+        var screenDipY = (cursor.Value.Y - b.Top) / g.Scale;
+        var dipY = screenDipY - Slide.Y;
+
+        if (IsOpen && Slide.Y < -0.5 && screenDipY <= EffectiveRopeBandBottom + 10.0)
+            return true;
+
+        var activeRects = new List<DipRect>();
+        foreach (var peg in _ordered)
         {
-            var dipX = (cursor.Value.X - b.Left) / g.Scale;
-            var dipY = (cursor.Value.Y - b.Top) / g.Scale - Slide.Y;
-            var activeRects = new List<DipRect>();
-
-            static void AddElementRect(List<DipRect> list, FrameworkElement el)
-            {
-                var left = Canvas.GetLeft(el);
-                var top = Canvas.GetTop(el);
-                var width = el.ActualWidth > 0 ? el.ActualWidth : el.Width;
-                var height = el.ActualHeight > 0 ? el.ActualHeight : el.Height;
-                if (double.IsNaN(left) || double.IsNaN(top) ||
-                    double.IsNaN(width) || double.IsNaN(height) ||
-                    width <= 0 || height <= 0) return;
-                list.Add(new DipRect(left, top, width, height));
-            }
-
-            AddElementRect(activeRects, expanded);
-            foreach (var peg in _ordered)
-            {
-                if (peg.Visibility == Visibility.Visible && Stage.Children.Contains(peg))
-                    AddElementRect(activeRects, peg);
-            }
-            foreach (var stack in _stackById.Values)
-            {
-                if (!ReferenceEquals(stack, expanded) &&
-                    stack.Visibility == Visibility.Visible &&
-                    Stage.Children.Contains(stack))
-                {
-                    AddElementRect(activeRects, stack);
-                }
-            }
-            if (UndoButton.Visibility == Visibility.Visible)
-            {
-                activeRects.Add(new DipRect(
-                    g.DipWidth - ChromeMarginRight - UndoWidth,
-                    UndoTop,
-                    UndoWidth,
-                    UndoHeight));
-            }
-
-            return PegLayout.IsCursorInExpandedLine(
-                dipX, dipY, g.DipWidth, RopeBandBottom, activeRects);
+            if (peg.Visibility != Visibility.Visible || !Stage.Children.Contains(peg)) continue;
+            var left = Canvas.GetLeft(peg);
+            var top = Canvas.GetTop(peg);
+            if (double.IsNaN(left) || double.IsNaN(top)) continue;
+            activeRects.Add(peg.GetVisualHitRect(left, top));
+        }
+        foreach (var stack in _stackById.Values)
+        {
+            if (stack.Visibility != Visibility.Visible || !Stage.Children.Contains(stack)) continue;
+            var left = Canvas.GetLeft(stack);
+            var top = Canvas.GetTop(stack);
+            if (double.IsNaN(left) || double.IsNaN(top)) continue;
+            activeRects.Add(stack.GetVisualHitRect(left, top));
+        }
+        if (UndoButton.Visibility == Visibility.Visible)
+        {
+            activeRects.Add(new DipRect(
+                g.DipWidth - ChromeMarginRight - UndoWidth,
+                UndoTop,
+                UndoWidth,
+                UndoHeight));
+        }
+        if (TrashZone.Visibility == Visibility.Visible)
+        {
+            activeRects.Add(new DipRect(
+                g.DipWidth - ChromeMarginRight - TrashWidth,
+                TrashTop,
+                TrashWidth,
+                TrashHeight));
         }
 
-        // 未展开时维持原有判定：屏幕顶边到条子当前底缘（滑动中按 Slide.Y 算实际位置）。
-        var bottomPx = b.Top + (int)Math.Ceiling((LineHeight + Slide.Y) * g.Scale);
-        return cursor.Value.Y < bottomPx;
+        return PegLayout.IsCursorInExpandedLine(
+            dipX, dipY, g.DipWidth, EffectiveRopeBandBottom, activeRects, pad: 8.0);
     }
 
     private void OnRetractTick(object? sender, EventArgs e)
@@ -1755,7 +1778,7 @@ public partial class LineWindow : Window
     }
 
     /// <summary>当前鼠标在窗口内的 DIP 坐标是否落在允许滚动的绳带 y 范围。</summary>
-    private bool IsInRopeBand(Point p) => p.Y >= RopeBandTop && p.Y <= RopeBandBottom;
+    private bool IsInRopeBand(Point p) => p.Y >= EffectiveRopeBandTop && p.Y <= EffectiveRopeBandBottom;
 
     /// <summary>
     /// 全局滚轮钩子用：给定**物理屏幕坐标**，判断这次滚轮是否该由本窗口消费。
@@ -1785,7 +1808,7 @@ public partial class LineWindow : Window
             return true;
 
         // 绳带上下各留 2 DIP 容差，手感更宽容。
-        return dipY >= RopeBandTop - 2 && dipY <= RopeBandBottom + 2;
+        return dipY >= EffectiveRopeBandTop - 2 && dipY <= EffectiveRopeBandBottom + 2;
     }
 
     /// <summary>全局滚轮钩子用：把一次滚轮转成本窗口的视口滚动。正增量=上滚=看更早的内容。</summary>
@@ -1958,7 +1981,7 @@ public partial class LineWindow : Window
         if (e.LeftButton != MouseButtonState.Pressed) return;
         if (IsInsidePeg(e.OriginalSource) || IsInsideStack(e.OriginalSource)) return;
         var p = e.GetPosition(Root);
-        if (p.Y < RopeBandTop || p.Y > RopeBandBottom) { _shelf.OnDragEnd(); return; }
+        if (p.Y < EffectiveRopeBandTop || p.Y > EffectiveRopeBandBottom) { _shelf.OnDragEnd(); return; }
         _shelf.OnDragMove(p);
     }
 
@@ -1980,7 +2003,7 @@ public partial class LineWindow : Window
     {
         // 仅在绳带命中时才滚（触点落根窗口内绳带 y 范围）。
         var origin = e.ManipulationOrigin;
-        if (origin.Y < RopeBandTop || origin.Y > RopeBandBottom)
+        if (origin.Y < EffectiveRopeBandTop || origin.Y > EffectiveRopeBandBottom)
         {
             e.Handled = false;
             return;

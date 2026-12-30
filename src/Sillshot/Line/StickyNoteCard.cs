@@ -349,10 +349,13 @@ public sealed class StickyNoteCard : Grid
         creaseGeo.Freeze();
         _creaseLine.Data = creaseGeo;
 
-        // 舒适内边距：避开顶部金属夹子与右下卷边折角。
-        _textClipHost.Margin = new Thickness(12, 22, 12, 14);
-        var innerW = Math.Max(20, w - 24);
-        var innerH = Math.Max(20, h - 36);
+        // 舒适内边距（按卡片实际尺寸自适应，避免小屏缩小后正文过于拥挤）。
+        var padX = Math.Round(Math.Clamp(w * 0.075, 8.5, 13.0), 1);
+        var padTop = Math.Round(Math.Clamp(h * 0.18, 15.0, 22.0), 1);
+        var padBot = Math.Round(Math.Clamp(h * 0.115, 9.5, 14.5), 1);
+        _textClipHost.Margin = new Thickness(padX, padTop, padX, padBot);
+        var innerW = Math.Max(20, w - padX * 2);
+        var innerH = Math.Max(20, h - padTop - padBot);
         _textScrollCanvas.Width = innerW;
         _textScrollCanvas.Height = innerH;
         _textBlock.Width = innerW;

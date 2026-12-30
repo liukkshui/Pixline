@@ -34,8 +34,27 @@ public sealed class MetalClipControl : FrameworkElement
     private bool _isHovered;
     private double _openAngle;
     private double _goldBlend;
+    private double _clipScale = 1.0;
     private LineTone _ropeTone = LineTone.Light;
     private readonly AnimatableProxy _animProxy;
+
+    public double ClipScale
+    {
+        get => _clipScale;
+        set
+        {
+            var next = Math.Clamp(value, 0.76, 1.06);
+            if (Math.Abs(_clipScale - next) <= 0.005) return;
+            _clipScale = next;
+            Width = EffectiveWidthForCount(_stackCount);
+            Height = Math.Round(ClipHeight * _clipScale, 1);
+            InvalidateVisual();
+        }
+    }
+
+    public double EffectivePivotY => PivotY * _clipScale;
+
+    public double EffectiveWidthForCount(int count) => Math.Round(WidthForCount(count) * _clipScale, 1);
 
     public MetalClipTone Tone
     {
@@ -57,7 +76,7 @@ public sealed class MetalClipControl : FrameworkElement
             var next = Math.Max(0, value);
             if (_stackCount == next) return;
             _stackCount = next;
-            var targetW = WidthForCount(_stackCount);
+            var targetW = EffectiveWidthForCount(_stackCount);
             if (Math.Abs(Width - targetW) > 0.1) Width = targetW;
             InvalidateVisual();
         }
@@ -214,10 +233,11 @@ public sealed class MetalClipControl : FrameworkElement
 
     protected override void OnRender(DrawingContext dc)
     {
-        var w = Width > 0 ? Width : DefaultWidth;
-        var h = Height > 0 ? Height : ClipHeight;
-        var pivot = new Point(w / 2.0, PivotY);
+        var w = Width > 0 ? Width : EffectiveWidthForCount(_stackCount);
+        var h = Height > 0 ? Height : Math.Round(ClipHeight * _clipScale, 1);
+        var pivot = new Point(w / 2.0, EffectivePivotY);
         var p = ResolvePalette();
+        var s = _clipScale;
 
         var pushedScale = false;
         if (_openAngle > 0.01)
@@ -227,58 +247,61 @@ public sealed class MetalClipControl : FrameworkElement
             pushedScale = true;
         }
 
-        var bodyW = Math.Max(11.0, w - 1.6);
+        var bodyW = Math.Max(9.5, w - 1.6 * s);
         var bodyLeft = (w - bodyW) / 2.0;
-        var bodyRect = new Rect(bodyLeft, 1.0, bodyW, h - 2.0);
+        var bodyRect = new Rect(bodyLeft, 1.0 * s, bodyW, h - 2.0 * s);
+        var corner = 3.0 * s;
 
         // 1. 下部卡片接触阴影（柔和收拢，不发脏）。
-        var contactRect = new Rect(bodyLeft - 0.3, 13.5, bodyW + 0.6, h - 11.8);
-        dc.DrawRoundedRectangle(ContactShadowBrush, null, contactRect, 3.2, 3.2);
+        var contactRect = new Rect(bodyLeft - 0.3 * s, 13.5 * s, bodyW + 0.6 * s, Math.Max(2, h - 11.8 * s));
+        dc.DrawRoundedRectangle(ContactShadowBrush, null, contactRect, 3.2 * s, 3.2 * s);
 
         // 2. 一体成型 CNC 倒角金属扁夹主体。
-        dc.DrawRoundedRectangle(p.FrontFill, p.OutlinePen, bodyRect, 3.0, 3.0);
+        dc.DrawRoundedRectangle(p.FrontFill, p.OutlinePen, bodyRect, corner, corner);
 
         // 3. 纵向柔和金属拉丝光泽带（极克制）。
         dc.DrawRoundedRectangle(p.SheenBrush, null,
-            new Rect(bodyLeft + 1.2, 1.8, Math.Max(2.4, bodyW * 0.36), h - 3.6), 1.8, 1.8);
+            new Rect(bodyLeft + 1.2 * s, 1.8 * s, Math.Max(2.0, bodyW * 0.36), Math.Max(2, h - 3.6 * s)), 1.8 * s, 1.8 * s);
 
         // 4. 内缩 0.65 DIP 的 CNC 微倒角高光内框与顶部反光丝。
-        var innerRect = new Rect(bodyRect.Left + 0.65, bodyRect.Top + 0.65, bodyRect.Width - 1.3, bodyRect.Height - 1.3);
-        dc.DrawRoundedRectangle(null, p.InnerBevelPen, innerRect, 2.35, 2.35);
+        var inset = 0.65 * s;
+        var innerRect = new Rect(bodyRect.Left + inset, bodyRect.Top + inset, Math.Max(2, bodyRect.Width - inset * 2), Math.Max(2, bodyRect.Height - inset * 2));
+        dc.DrawRoundedRectangle(null, p.InnerBevelPen, innerRect, 2.35 * s, 2.35 * s);
         dc.DrawLine(p.TopHighlightPen,
-            new Point(bodyRect.Left + 2.4, bodyRect.Top + 0.55),
-            new Point(bodyRect.Right - 2.4, bodyRect.Top + 0.55));
+            new Point(bodyRect.Left + 2.4 * s, bodyRect.Top + 0.55 * s),
+            new Point(bodyRect.Right - 2.4 * s, bodyRect.Top + 0.55 * s));
 
         // 5. 普通银色 / 钉住金色：对称防滑微凹压槽双细线。
         if (_stackCount < 2)
         {
-            var grooveY = h - 6.0;
-            var gx1 = bodyLeft + 3.0;
-            var gx2 = bodyLeft + bodyW - 3.0;
+            var grooveY = h - 6.0 * s;
+            var gx1 = bodyLeft + 3.0 * s;
+            var gx2 = bodyLeft + bodyW - 3.0 * s;
             if (gx2 > gx1)
             {
                 dc.DrawLine(p.GrooveDarkPen, new Point(gx1, grooveY), new Point(gx2, grooveY));
-                dc.DrawLine(p.GrooveLightPen, new Point(gx1, grooveY + 0.65), new Point(gx2, grooveY + 0.65));
+                dc.DrawLine(p.GrooveLightPen, new Point(gx1, grooveY + 0.65 * s), new Point(gx2, grooveY + 0.65 * s));
             }
         }
 
         // 6. 悬停轻微提亮（不做开合）。
         if (_isHovered)
         {
-            dc.DrawRoundedRectangle(HoverGlintBrush, null, bodyRect, 3.0, 3.0);
+            dc.DrawRoundedRectangle(HoverGlintBrush, null, bodyRect, corner, corner);
         }
 
         // 7. 多选状态：克制冰蓝边缘高亮，不破坏金属材质。
         if (_isSelected)
         {
-            dc.DrawRoundedRectangle(SelectionTintBrush, SelectionEdgePen, bodyRect, 3.0, 3.0);
+            dc.DrawRoundedRectangle(SelectionTintBrush, SelectionEdgePen, bodyRect, corner, corner);
         }
 
         // 8. 图集数字：严格水平+垂直居中绘制清晰白色无衬线数字，不显示 ×。
         if (_stackCount >= 2)
         {
             var label = _stackCount > 99 ? "99+" : _stackCount.ToString(CultureInfo.InvariantCulture);
-            var fontSize = label.Length switch { >= 3 => 9.0, 2 => 10.0, _ => 11.0 };
+            var baseFont = label.Length switch { >= 3 => 9.0, 2 => 10.0, _ => 11.0 };
+            var fontSize = Math.Max(8.0, baseFont * Math.Max(0.86, s));
             var dpi = VisualTreeHelper.GetDpi(this).PixelsPerDip;
             var ft = new FormattedText(
                 label,
