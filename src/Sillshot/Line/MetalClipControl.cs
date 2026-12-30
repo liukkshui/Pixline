@@ -25,8 +25,8 @@ public enum MetalClipTone
 public sealed class MetalClipControl : FrameworkElement
 {
     public const double DefaultWidth = 14.0;
-    public const double ClipHeight = 24.0;
-    public const double PivotY = 12.0;
+    public const double ClipHeight = 26.0;
+    public const double PivotY = 10.5;
 
     private MetalClipTone _tone = MetalClipTone.NormalSilver;
     private int _stackCount;
@@ -252,8 +252,8 @@ public sealed class MetalClipControl : FrameworkElement
         var bodyRect = new Rect(bodyLeft, 1.0 * s, bodyW, h - 2.0 * s);
         var corner = 3.0 * s;
 
-        // 1. 下部卡片接触阴影（柔和收拢，不发脏）。
-        var contactRect = new Rect(bodyLeft - 0.3 * s, 13.5 * s, bodyW + 0.6 * s, Math.Max(2, h - 11.8 * s));
+        // 1. 下部卡片接触阴影（仅贴于卡片表面，不悬空落在绳子与照片间的透明缝隙里）。
+        var contactRect = new Rect(bodyLeft - 0.3 * s, 17.2 * s, bodyW + 0.6 * s, Math.Max(2, h - 15.6 * s));
         dc.DrawRoundedRectangle(ContactShadowBrush, null, contactRect, 3.2 * s, 3.2 * s);
 
         // 2. 一体成型 CNC 倒角金属扁夹主体。
@@ -274,7 +274,7 @@ public sealed class MetalClipControl : FrameworkElement
         // 5. 普通银色 / 钉住金色：对称防滑微凹压槽双细线。
         if (_stackCount < 2)
         {
-            var grooveY = h - 6.0 * s;
+            var grooveY = h - 5.2 * s;
             var gx1 = bodyLeft + 3.0 * s;
             var gx2 = bodyLeft + bodyW - 3.0 * s;
             if (gx2 > gx1)

@@ -20,7 +20,8 @@ internal sealed class ThumbnailPan
     private readonly ImageAssetHandle? _asset;
     private BitmapSource? _panPreview;
     private bool _showingPanPreview;
-    private double _reveal;
+    private double _leadReveal = 1;  // 1 = 首端圆角闭合清晰；0 = 首端开放渐隐（滑离起点时）
+    private double _trailReveal;     // 0 = 尾端开放渐隐；1 = 尾端圆角闭合清晰（滑到终点时）
     private readonly DispatcherTimer _timer;
     private bool _inside, _waiting;
     private double _position, _target;
@@ -51,12 +52,19 @@ internal sealed class ThumbnailPan
         }
         _mask = !layout.IsSpecial ? null : new LinearGradientBrush
         {
-            StartPoint = new Point(0,0),
-            EndPoint = layout.Vertical ? new Point(0,1) : new Point(1,0),
+            StartPoint = new Point(0, 0),
+            EndPoint = layout.Vertical ? new Point(0, 1) : new Point(1, 0),
             GradientStops = new GradientStopCollection
             {
-                new(Colors.Black,0),new(Colors.Black,.70),
-                new(Colors.Black,.80),new(Colors.Black,.90),new(Colors.Black,1)
+                // 首端（长图上边 / 宽图左边）：index 0, 1, 2
+                new(Colors.Black, 0.00),
+                new(Colors.Black, 0.07),
+                new(Colors.Black, 0.16),
+                // 尾端（长图下边 / 宽图右边）：index 3, 4, 5, 6
+                new(Colors.Black, 0.72),
+                new(Colors.Black, 0.82),
+                new(Colors.Black, 0.91),
+                new(Colors.Black, 1.00),
             }
         };
         Render();
@@ -150,7 +158,7 @@ internal sealed class ThumbnailPan
         _inside = _waiting = false;
         _target = _layout.Rest;
         _timer.Stop();
-        if (_position != _target || _reveal != 0) Animate();
+        if (_position != _target || _trailReveal != 0 || _leadReveal != 1) Animate();
         else ReleasePreview();
     }
 
@@ -158,7 +166,8 @@ internal sealed class ThumbnailPan
     {
         _timer.Stop();
         _inside = _waiting = false;
-        _reveal = 0;
+        _leadReveal = 1;
+        _trailReveal = 0;
         _target = _position = _layout.Rest;
         ReleasePreview();
         Render();
@@ -177,7 +186,7 @@ internal sealed class ThumbnailPan
         {
             _waiting = false;
             _timer.Stop();
-            if (_target != _position || _reveal != EdgeTarget)
+            if (_target != _position || _trailReveal != TrailEdgeTarget || _leadReveal != LeadEdgeTarget)
             {
                 EnsurePanPreview();
                 Animate();
@@ -189,11 +198,16 @@ internal sealed class ThumbnailPan
         _last = now;
         _position += (_target-_position)*amount;
         if (Math.Abs(_position-_target) < .0005) _position = _target;
-        // Ease the edge independently so leaving the end does not snap it open.
-        double edge = EdgeTarget;
-        _reveal += (edge-_reveal)*amount;
-        if (Math.Abs(edge-_reveal) < .002) _reveal = edge;
-        if (_position == _target && _reveal == edge)
+        // 双端渐隐与圆角独立平滑过渡：长图上/下边与宽图左/右边均无突兀跳变。
+        double leadTarget = LeadEdgeTarget;
+        _leadReveal += (leadTarget - _leadReveal) * amount;
+        if (Math.Abs(leadTarget - _leadReveal) < .002) _leadReveal = leadTarget;
+
+        double trailTarget = TrailEdgeTarget;
+        _trailReveal += (trailTarget - _trailReveal) * amount;
+        if (Math.Abs(trailTarget - _trailReveal) < .002) _trailReveal = trailTarget;
+
+        if (_position == _target && _leadReveal == leadTarget && _trailReveal == trailTarget)
         {
             _timer.Stop();
             if (!_inside && Math.Abs(_position - _layout.Rest) < .0005)
@@ -202,7 +216,8 @@ internal sealed class ThumbnailPan
         Render();
     }
 
-    private double EdgeTarget => _inside && IsSpecial && _position >= .995 ? 1 : 0;
+    private double LeadEdgeTarget => !_inside || !IsSpecial || _position <= .005 ? 1 : 0;
+    private double TrailEdgeTarget => _inside && IsSpecial && _position >= .995 ? 1 : 0;
 
     private void Render()
     {
@@ -236,15 +251,22 @@ internal sealed class ThumbnailPan
                 ? new Rect(0,start,1,fraction) : new Rect(start,0,fraction,1);
         }
         if (_mask == null) return;
-        // Extend only the trailing corners outside the painted rectangle.
-        // The transparent frame lets its shadow follow the image alpha.
-        double extra = 10 * (1-_reveal);
-        _edgeClip!.Rect = new Rect(0,0,
-            _layout.Width + (_layout.Vertical ? 0 : extra),
-            _layout.Height + (_layout.Vertical ? extra : 0));
-        SetAlpha(2,.85,_reveal);
-        SetAlpha(3,.50,_reveal);
-        SetAlpha(4,0,_reveal);
+        // 开放端将裁剪矩形往外延伸 12px，把该侧圆角完全推出绘制区外；
+        // 外层 Frame 已设为无边框透明，阴影会 100% 跟随图像 Alpha 自然淡出。
+        double leadExtra = 12 * (1 - _leadReveal);
+        double trailExtra = 12 * (1 - _trailReveal);
+        _edgeClip!.Rect = _layout.Vertical
+            ? new Rect(0, -leadExtra, _layout.Width, _layout.Height + leadExtra + trailExtra)
+            : new Rect(-leadExtra, 0, _layout.Width + leadExtra + trailExtra, _layout.Height);
+
+        // 首端（长图顶边 / 宽图左边）渐隐
+        SetAlpha(0, 0.00, _leadReveal);
+        SetAlpha(1, 0.55, _leadReveal);
+        SetAlpha(2, 1.00, _leadReveal);
+        // 尾端（长图底边 / 宽图右边）渐隐
+        SetAlpha(4, 0.80, _trailReveal);
+        SetAlpha(5, 0.42, _trailReveal);
+        SetAlpha(6, 0.00, _trailReveal);
     }
 
     private void SetAlpha(int index,double opacity,double reveal)

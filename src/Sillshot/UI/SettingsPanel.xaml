@@ -297,6 +297,21 @@
                             <ColumnDefinition Width="Auto"/>
                         </Grid.ColumnDefinitions>
                         <StackPanel VerticalAlignment="Center">
+                            <TextBlock Text="全屏或游戏时暂停自动弹出" Style="{StaticResource RowTitle}"/>
+                            <TextBlock Text="打游戏（含无边框全屏与锁鼠）或全屏看视频时屏蔽顶边与复制弹出，快捷键仍可用" Style="{StaticResource RowSub}"/>
+                        </StackPanel>
+                        <ContentControl x:Name="PauseInFullscreenGameHost" Grid.Column="1"
+                                        HorizontalAlignment="Right" VerticalAlignment="Center" Focusable="False"/>
+                    </Grid>
+
+                    <Border Style="{StaticResource RowDivider}"/>
+
+                    <Grid Style="{StaticResource SettingRow}">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <StackPanel VerticalAlignment="Center">
                             <TextBlock Text="弹出停留时间" Style="{StaticResource RowTitle}"/>
                             <TextBlock Text="自动弹出后至少停留这么久，期间不会误收起" Style="{StaticResource RowSub}"/>
                         </StackPanel>

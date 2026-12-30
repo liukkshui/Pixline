@@ -172,6 +172,9 @@ public sealed class AppSettings
     /// <summary>全局动态效果开关（开 / 关；关闭时与系统减少动画一致自动简化）。</summary>
     public bool EnableDynamicEffects { get; set; } = true;
 
+    /// <summary>全屏应用或打游戏（含无边框全屏与锁鼠状态）时自动暂停顶边与复制自动弹出。</summary>
+    public bool PauseInFullscreenGame { get; set; } = true;
+
     /// <summary>解析实际生效的存储模式（兼顾老版本关闭临时文件的隐私偏好）。</summary>
     public StorageMode ResolveEffectiveStorageMode()
     {

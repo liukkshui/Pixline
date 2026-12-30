@@ -93,6 +93,7 @@ public partial class SettingsPanel : UserControl
     private readonly GlassToggle _imageToLine = new();
     private readonly GlassToggle _copyAfterCapture = new();
     private readonly GlassToggle _overwriteOnEdit = new();
+    private readonly GlassToggle _pauseInFullscreenGame = new();
     private readonly GlassToggle _noteBold = new();
     private readonly GlassToggle _noteItalic = new();
     private readonly GlassToggle _dynamicEffects = new();
@@ -385,7 +386,7 @@ public partial class SettingsPanel : UserControl
         {
             var anchorY = Sillshot.Line.RopeVisual.AnchorY + sags[i];
             Canvas.SetLeft(cards[i], xs[i] - cardWidths[i] / 2.0);
-            Canvas.SetTop(cards[i], anchorY + 2.0);
+            Canvas.SetTop(cards[i], anchorY + 7.0);
 
             var clip = _previewClips[i];
             Canvas.SetLeft(clip, xs[i] - clip.Width / 2.0);
@@ -442,6 +443,7 @@ public partial class SettingsPanel : UserControl
         _imageToLine.SetInitial(settings.ImageToLine);
         _copyAfterCapture.SetInitial(settings.CopyAfterCapture);
         _overwriteOnEdit.SetInitial(settings.OverwriteOnEdit);
+        _pauseInFullscreenGame.SetInitial(settings.PauseInFullscreenGame);
 
         DwellSelect.ItemsSource = DwellOptions.Select(s =>
             Math.Abs(s - DwellTime.DefaultSeconds) < 0.01 ? $"{s:0.0} 秒（默认）" : $"{s:0.0} 秒").ToArray();
@@ -543,6 +545,7 @@ public partial class SettingsPanel : UserControl
         _imageToLine.CheckedChanged += (_, _) => NotifyChanged();
         _copyAfterCapture.CheckedChanged += (_, _) => NotifyChanged();
         _overwriteOnEdit.CheckedChanged += (_, _) => NotifyChanged();
+        _pauseInFullscreenGame.CheckedChanged += (_, _) => NotifyChanged();
         _noteBold.CheckedChanged += (_, _) => NotifyChanged();
         _noteItalic.CheckedChanged += (_, _) => NotifyChanged();
         _dynamicEffects.CheckedChanged += (_, _) => NotifyChanged();
@@ -586,6 +589,7 @@ public partial class SettingsPanel : UserControl
         Mount(ImageToLineHost, _imageToLine);
         Mount(CopyAfterCaptureHost, _copyAfterCapture);
         Mount(OverwriteOnEditHost, _overwriteOnEdit);
+        Mount(PauseInFullscreenGameHost, _pauseInFullscreenGame);
         Mount(NoteBoldHost, _noteBold);
         Mount(NoteItalicHost, _noteItalic);
         Mount(DynamicEffectsHost, _dynamicEffects);
@@ -695,6 +699,7 @@ public partial class SettingsPanel : UserControl
             ImageToLine = _imageToLine.IsOn,
             CopyAfterCapture = _copyAfterCapture.IsOn,
             OverwriteOnEdit = _overwriteOnEdit.IsOn,
+            PauseInFullscreenGame = _pauseInFullscreenGame.IsOn,
 
             LineCapacity = CloseActionValue.ClampCapacity(
                 MaxShotsOptions[Math.Clamp(MaxShotsSelect.SelectedIndex, 0, MaxShotsOptions.Length - 1)]),

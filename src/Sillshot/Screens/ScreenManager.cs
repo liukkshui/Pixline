@@ -37,6 +37,9 @@ public sealed class ScreenManager : IDisposable
     private bool _pendingForce;
     private bool _hasTopology;
     private string _topology = "";
+    private bool _hotspotsGloballyPaused;
+    private Func<PixelRect, bool>? _monitorSuppressedPredicate;
+    private Func<PixelRect, bool>? _hotspotRealtimeCheck;
 
     public ScreenManager(ShotStore store, bool allowTempFiles = true, string lineColorMode = LineColorModeValue.Auto, int visibleCount = 5, PegOptions? pegOptions = null)
     {
@@ -250,7 +253,11 @@ public sealed class ScreenManager : IDisposable
                     LineColorMode = _lineColorMode,
                     VisibleCount = _visibleCount
                 };
-                var hotspot = new EdgeHotspot(geometry, allBounds) { DeviceName = screen.DeviceName };
+                var hotspot = new EdgeHotspot(geometry, allBounds)
+                {
+                    DeviceName = screen.DeviceName,
+                    IsSuppressed = _hotspotRealtimeCheck,
+                };
                 hotspot.Triggered += () => LineRequested?.Invoke(line);
 
                 newLines.Add(line);
@@ -307,17 +314,38 @@ public sealed class ScreenManager : IDisposable
 
     private void ShowHotspots()
     {
-        foreach (var hotspot in _hotspots) hotspot.Show();
+        if (_hotspotsGloballyPaused)
+        {
+            foreach (var hotspot in _hotspots) hotspot.Hide();
+            return;
+        }
+        foreach (var hotspot in _hotspots)
+        {
+            var suppressed = _monitorSuppressedPredicate?.Invoke(hotspot.Geometry.PhysicalBounds) == true;
+            if (suppressed) hotspot.Hide();
+            else hotspot.Show();
+        }
+    }
+
+    /// <summary>配置顶边热区触发前的零延迟实时拦截校验（例如实时复核全屏游戏/锁鼠）。</summary>
+    public void SetHotspotRealtimeSuppression(Func<PixelRect, bool>? check)
+    {
+        _hotspotRealtimeCheck = check;
+        foreach (var hotspot in _hotspots) hotspot.IsSuppressed = check;
+    }
+
+    /// <summary>按显示器粒度更新热区抑制（仅屏蔽运行全屏游戏/视频的屏幕，不误伤办公副屏）。</summary>
+    public void SetMonitorSuppression(Func<PixelRect, bool>? isMonitorSuppressed)
+    {
+        _monitorSuppressedPredicate = isMonitorSuppressed;
+        if (!_suspended) ShowHotspots();
     }
 
     /// <summary>全屏/锁屏/会话断开时禁用全部热区（复用 Hide/Show，不新增开关逻辑）。</summary>
     public void SetHotspotsEnabled(bool enabled)
     {
-        foreach (var hotspot in _hotspots)
-        {
-            if (enabled) hotspot.Show();
-            else hotspot.Hide();
-        }
+        _hotspotsGloballyPaused = !enabled;
+        if (!_suspended) ShowHotspots();
     }
 
     private void DisposeAll()

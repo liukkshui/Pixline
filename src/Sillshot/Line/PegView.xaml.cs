@@ -29,9 +29,9 @@ public partial class PegView : UserControl
     // 这里的式子与构造函数里的 Height 赋值必须一致——写死一个常数会让框变矮了、PegView 还按旧高度排，
     // 夹子与相框脱开、绳子穿不到框上。
     public const double MaxFrameWidth = 200;
-    public const double FrameTop = 18;
-    public const double ClipTop = 5;
-    public const double ClipHeight = 22;
+    public const double FrameTop = 21;
+    public const double ClipTop = 3.5;
+    public const double ClipHeight = 26;
     public const double ShadowSide = 12;
     public const double ShadowBottom = 24;
 
@@ -213,7 +213,7 @@ public partial class PegView : UserControl
     internal double ScreenScale => Math.Clamp(_options.ScreenScale, 0.66, 1.08);
     internal double ClipScale => Math.Clamp(0.32 + 0.68 * ScreenScale, 0.76, 1.06);
     internal double EffectiveFrameTop => Math.Round(FrameTop * ClipScale, 1);
-    internal double EffectiveClipMarginTop => Math.Round(4.0 * ClipScale, 1);
+    internal double EffectiveClipMarginTop => Math.Round(3.5 * ClipScale, 1);
     internal double AnchorYInPeg => EffectiveClipMarginTop + ClipControl.EffectivePivotY;
     internal double EffectiveShadowSide => Math.Round(ShadowSide * ScreenScale, 1);
     internal double EffectiveShadowBottom => Math.Round(ShadowBottom * ScreenScale, 1);
@@ -474,6 +474,9 @@ public partial class PegView : UserControl
         var (frameWidth, frameHeight) = (layout.Width, layout.Height);
         Frame.Width = frameWidth;
         Frame.Height = frameHeight;
+        // 长图/超宽图需要开放式渐隐边缘，彻底移除外层 Border 描边与开放侧圆角，避免残留黑灰框线。
+        Frame.BorderThickness = layout.IsSpecial ? new Thickness(0) : new Thickness(0.6);
+        Frame.CornerRadius = layout.IsSpecial ? new CornerRadius(0) : new CornerRadius(10);
         Width = frameWidth + EffectiveShadowSide * 2;
         Height = EffectiveFrameTop + frameHeight + EffectiveShadowBottom;
         PreviewClip.Rect = new Rect(0, 0, frameWidth, frameHeight);
@@ -582,16 +585,16 @@ public partial class PegView : UserControl
         if (collapsed)
         {
             _cardPad ??= AddHitPad();
-            _cardPad.Margin = new Thickness(0, FrameTop - HitPad, 0, 0);
+            _cardPad.Margin = new Thickness(0, EffectiveFrameTop - HitPad, 0, 0);
             _cardPad.Width = FrameBounds.Width + 2 * HitPad;
             _cardPad.Height = FrameBounds.Height + 2 * HitPad;
             _cardPad.Visibility = Visibility.Visible;
             if (count >= 2)
             {
                 _clipPad ??= AddHitPad();
-                _clipPad.Margin = new Thickness(0, ClipTop - HitPad, 0, 0);
+                _clipPad.Margin = new Thickness(0, EffectiveClipMarginTop - HitPad, 0, 0);
                 _clipPad.Width = ClipControl.Width + 2 * HitPad;
-                _clipPad.Height = ClipHeight + 2 * HitPad;
+                _clipPad.Height = ClipControl.Height + 2 * HitPad;
                 _clipPad.Visibility = Visibility.Visible;
             }
         }

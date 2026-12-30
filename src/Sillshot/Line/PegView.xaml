@@ -14,10 +14,10 @@
             </TransformGroup>
         </Grid.RenderTransform>
 
-        <!-- 照片相框：柔和接触阴影 + 极细暗色对比度轮廓（避免深色图出现白边）。 -->
+        <!-- 照片相框：柔和接触阴影 + 极细暗色对比度轮廓（长图/宽图在代码里自动去掉外框以保留开放渐隐边缘）。 -->
         <Border x:Name="Frame" CornerRadius="10" Background="Transparent"
                 BorderThickness="0.6" BorderBrush="#26000000"
-                HorizontalAlignment="Center" VerticalAlignment="Top" Margin="0,18,0,0">
+                HorizontalAlignment="Center" VerticalAlignment="Top" Margin="0,21,0,0">
             <Border.Effect>
                 <DropShadowEffect x:Name="FrameShadow"
                                   BlurRadius="20" ShadowDepth="5"
@@ -59,7 +59,7 @@
         <!-- 新版便笺纸张（无生硬顶部深色横条，带真实右下卷边折角与长文本渐隐浏览）。 -->
         <local:StickyNoteCard x:Name="NoteCard" Visibility="Collapsed"
                               HorizontalAlignment="Center" VerticalAlignment="Top"
-                              Margin="0,18,0,0"/>
+                              Margin="0,21,0,0"/>
 
         <!-- 复制成功轻量浮层反馈（不改变卡片布局，失败绝不显示）。 -->
         <Border x:Name="CopiedBadge" Visibility="Collapsed" IsHitTestVisible="False"
@@ -73,15 +73,15 @@
         </Border>
 
         <!-- 极简对称单层金属扁夹：直接挂在 Body 内，随卡片绕同一绳锚整体刚性摆动。
-             转轴中心 PivotY = 12.0，Margin.Top = 4.0 → 中心精准落在 y = 16，与绳锚严丝合缝。 -->
+             转轴中心 PivotY = 10.5，Margin.Top = 3.5 → 锚点落在 y = 14，与卡片顶边 y = 21 留出清爽呼吸间距。 -->
         <local:MetalClipControl x:Name="ClipControl"
                                 VerticalAlignment="Top" HorizontalAlignment="Center"
-                                Margin="0,4,0,0"/>
+                                Margin="0,3.5,0,0"/>
 
         <!-- 拖入落点吸附轮廓（另一张相框拖到本相框上时亮起柔和蓝色轮廓）。 -->
         <Border x:Name="DropHalo" CornerRadius="10" BorderThickness="2"
                 HorizontalAlignment="Center" VerticalAlignment="Top"
-                Margin="0,18,0,0" IsHitTestVisible="False" Visibility="Collapsed"
+                Margin="0,21,0,0" IsHitTestVisible="False" Visibility="Collapsed"
                 Width="{Binding Width, ElementName=Frame}"
                 Height="{Binding Height, ElementName=Frame}">
             <Border.BorderBrush>

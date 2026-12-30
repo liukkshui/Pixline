@@ -216,12 +216,14 @@ public class SettingsStoreTests
             Assert.Equal(NoteColorModeValue.Auto, legacy.NoteColorMode);
             Assert.Equal(NotePalette.Butter, legacy.FixedNoteColor);
             Assert.True(legacy.EnableDynamicEffects);
+            Assert.True(legacy.PauseInFullscreenGame);
 
             var updated = SettingsStore.CloneWith(legacy, s =>
             {
                 s.NoteColorMode = NoteColorModeValue.Fixed;
                 s.FixedNoteColor = NotePalette.Mint;
                 s.EnableDynamicEffects = false;
+                s.PauseInFullscreenGame = false;
             });
             SettingsStore.Save(updated, path);
 
@@ -229,6 +231,7 @@ public class SettingsStoreTests
             Assert.Equal(NoteColorModeValue.Fixed, reloaded.NoteColorMode);
             Assert.Equal(NotePalette.Mint, reloaded.FixedNoteColor);
             Assert.False(reloaded.EnableDynamicEffects);
+            Assert.False(reloaded.PauseInFullscreenGame);
         }
         finally { File.Delete(path); }
     }

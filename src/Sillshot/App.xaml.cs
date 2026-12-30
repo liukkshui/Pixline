@@ -60,12 +60,40 @@ public partial class App : Application
     private AppSettings _settings = new();
     private string _settingsPath = SettingsStore.GetDefaultPath();
 
-    private void OnFullScreenChanged(bool hidden)
+    private void OnFullScreenStatusChanged(FullscreenStatus status)
+    {
+        SyncFullscreenSuppression(status, retractSuppressedLines: true);
+    }
+
+    private void SyncFullscreenSuppression(FullscreenStatus status, bool retractSuppressedLines)
     {
         if (_screens is null) return;
-        _screens.SetHotspotsEnabled(!hidden);
-        if (hidden)
-            foreach (var line in _screens.Lines) line.SlideOut();
+        if (!_settings.PauseInFullscreenGame)
+        {
+            _screens.SetMonitorSuppression(null);
+            return;
+        }
+
+        _screens.SetMonitorSuppression(bounds => status.IsMonitorSuppressed(bounds));
+        if (retractSuppressedLines && status.IsSuppressed)
+        {
+            foreach (var line in _screens.Lines)
+            {
+                if (status.IsMonitorSuppressed(line.Geometry.PhysicalBounds) && line.IsOpen)
+                    line.SlideOut();
+            }
+        }
+    }
+
+    private bool IsMonitorPausedForFullscreenGame(PixelRect monitorBounds)
+    {
+        if (!_settings.PauseInFullscreenGame) return false;
+        if (_fullScreen is { Status.IsSuppressed: true } watcher &&
+            watcher.Status.IsMonitorSuppressed(monitorBounds))
+        {
+            return true;
+        }
+        return FullScreenWatcher.QueryStatusNow().IsMonitorSuppressed(monitorBounds);
     }
 
     private void OnSessionLocked()
@@ -82,9 +110,13 @@ public partial class App : Application
 
     private void OnSessionUnlocked()
     {
-        // 同上：SystemEvents 线程上只能查 IsFullScreenNow()（纯 P/Invoke），UI 操作仍要 marshal。
-        var fullScreen = FullScreenWatcher.IsFullScreenNow();
-        Dispatcher.InvokeAsync(() => _screens?.SetHotspotsEnabled(!fullScreen));
+        // 同上：SystemEvents 线程上只能查 QueryStatusNow()（纯 P/Invoke），UI 操作仍要 marshal。
+        var status = FullScreenWatcher.QueryStatusNow();
+        Dispatcher.InvokeAsync(() =>
+        {
+            _screens?.SetHotspotsEnabled(true);
+            SyncFullscreenSuppression(status, retractSuppressedLines: false);
+        });
     }
 
     protected override void OnStartup(StartupEventArgs e)
@@ -276,7 +308,16 @@ public partial class App : Application
         var screens = new ScreenManager(store, _settings.WriteTempFiles, _settings.LineColorMode, _settings.VisibleCount, pegOptions);
         _screens = screens;
         screens.CaptureDisplayChanged += () => _scrollRunner?.CheckDisplays();
-        screens.LineRequested += line => line.SlideIn();
+        screens.SetHotspotRealtimeSuppression(IsMonitorPausedForFullscreenGame);
+        screens.LineRequested += line =>
+        {
+            if (IsMonitorPausedForFullscreenGame(line.Geometry.PhysicalBounds))
+            {
+                Log.Debug($"全屏/游戏免打扰：屏蔽热区自动弹出 device={line.DeviceName}");
+                return;
+            }
+            line.SlideIn();
+        };
         screens.ScreensChanged += () =>
             Log.Info($"显示器布局已更新：{screens.Lines.Count} 条线 / {screens.HotspotCount} 个热区");
 
@@ -334,9 +375,10 @@ public partial class App : Application
             else Log.Error("调试重建热键被占用：Ctrl+Alt+F10");
         }
 
-        // 全屏/演示模式检测 + 会话锁屏监听：切走时把条子收起来、热区藏掉。
+        // 全屏/游戏/演示模式检测 + 会话锁屏监听：按显示器精准屏蔽热区、收起对应屏条子。
         _fullScreen = new FullScreenWatcher();
-        _fullScreen.Changed += OnFullScreenChanged;
+        _fullScreen.StatusChanged += OnFullScreenStatusChanged;
+        SyncFullscreenSuppression(_fullScreen.Status, retractSuppressedLines: false);
         _session = new SessionWatcher();
         _session.Locked += OnSessionLocked;
         _session.Unlocked += OnSessionUnlocked;
@@ -587,6 +629,7 @@ public partial class App : Application
         }
         Sillshot.Line.PegView.OverwriteOnEdit = next.OverwriteOnEdit;
         Sillshot.UI.Apple.Motion.DynamicEffectsEnabled = next.EnableDynamicEffects;
+        SyncFullscreenSuppression(_fullScreen?.Status ?? FullscreenStatus.None, retractSuppressedLines: false);
     }
 
     private bool ApplyStorageConfig(AppSettings next)
@@ -926,7 +969,12 @@ public partial class App : Application
         watcher.TextHung += () =>
         {
             if (!ShouldAutoShowOnCopy()) return;
-            Dispatcher.InvokeAsync(() => _screens?.LineAtCursor()?.SlideIn());
+            Dispatcher.InvokeAsync(() =>
+            {
+                var line = _screens?.LineAtCursor();
+                if (line is null || IsMonitorPausedForFullscreenGame(line.Geometry.PhysicalBounds)) return;
+                line.SlideIn();
+            });
         };
 
         // v1.2.6：外部复制的照片也上绳；统一接入 MediaAssetManager 磁盘缓存与首页历史记录。
@@ -944,11 +992,16 @@ public partial class App : Application
         var isFixedNote = NoteColorModeValue.Normalize(_settings.NoteColorMode) == NoteColorModeValue.Fixed;
         var fixedNoteKey = NotePalette.NormalizeKey(_settings.FixedNoteColor);
         watcher.NoteColorProvider = isFixedNote ? () => fixedNoteKey : null;
-        // 拉不拉出条子沿用「复制内容后自动弹出晾衣绳」——用户不需要记第二个开关。
+        // 拉不拉出条子沿用「复制内容后自动弹出晾衣绳」——游戏/全屏时静默入库不弹绳遮挡画面。
         watcher.ImageHung += () =>
         {
             if (!ShouldAutoShowOnCopy()) return;
-            Dispatcher.InvokeAsync(() => _screens?.LineAtCursor()?.SlideIn());
+            Dispatcher.InvokeAsync(() =>
+            {
+                var line = _screens?.LineAtCursor();
+                if (line is null || IsMonitorPausedForFullscreenGame(line.Geometry.PhysicalBounds)) return;
+                line.SlideIn();
+            });
         };
     }
 
@@ -1011,7 +1064,7 @@ public partial class App : Application
         }
         if (_fullScreen is not null)
         {
-            _fullScreen.Changed -= OnFullScreenChanged;
+            _fullScreen.StatusChanged -= OnFullScreenStatusChanged;
             _fullScreen.Dispose();
             _fullScreen = null;
         }

@@ -45,11 +45,13 @@ public sealed class StickyNoteCard : Grid
     };
 
     private string _colorKey = NotePalette.Butter;
+    private string? _lastRenderedText;
     private bool _isOverflow;
     private double _overflowHeight;
     private double _scrollPos;
     private double _scrollTarget;
-    private double _reveal;
+    private double _topFade;    // 0 = 顶部全清；1 = 顶部柔雾渐隐（已向下滚动）
+    private double _botFade;    // 0 = 底部全清；1 = 底部柔雾渐隐（下方还有正文）
     private bool _inside;
     private bool _waiting;
     private long _lastTick;
@@ -70,14 +72,19 @@ public sealed class StickyNoteCard : Grid
         _shadowLayer.Effect = _paperShadow;
         _fadeMask = new LinearGradientBrush
         {
+            MappingMode = BrushMappingMode.Absolute,
             StartPoint = new Point(0, 0),
-            EndPoint = new Point(0, 1),
+            EndPoint = new Point(0, 96),
             GradientStops = new GradientStopCollection
             {
-                new(Colors.Black, 0.0),
-                new(Colors.Black, 0.72),
-                new(Color.FromArgb(0xB8, 0, 0, 0), 0.86),
-                new(Color.FromArgb(0x10, 0, 0, 0), 1.0),
+                // 顶部动态柔雾渐入渐出（index 0, 1, 2）
+                new(Colors.Black, 0.00),
+                new(Colors.Black, 0.09),
+                new(Colors.Black, 0.22),
+                // 底部动态柔雾渐入渐出（index 3, 4, 5）
+                new(Colors.Black, 0.74),
+                new(Colors.Black, 0.88),
+                new(Colors.Black, 1.00),
             }
         };
 
@@ -148,6 +155,9 @@ public sealed class StickyNoteCard : Grid
     public void SetContent(string? rawText, string fontFamily, double fontSizeDip, FontWeight weight, FontStyle style)
     {
         var text = rawText ?? string.Empty;
+        var textChanged = _lastRenderedText is not null && !string.Equals(_lastRenderedText, text, StringComparison.Ordinal);
+        _lastRenderedText = text;
+
         NoteTypography.Apply(_textBlock, text, fontFamily, fontSizeDip, weight, style, enforceLineHeight: false);
 
         // 保留原始换行和空格；短文本适当居中，多行或较长文本左对齐。
@@ -159,6 +169,15 @@ public sealed class StickyNoteCard : Grid
 
         ResetPan();
         RebuildGeometryAndOverflow();
+
+        if (textChanged && IsLoaded && !Motion.Reduced)
+        {
+            var fade = new System.Windows.Media.Animation.DoubleAnimation(0.25, 1.0, Motion.Dur(160))
+            {
+                EasingFunction = new System.Windows.Media.Animation.CubicEase { EasingMode = System.Windows.Media.Animation.EasingMode.EaseOut }
+            };
+            _textClipHost.BeginAnimation(OpacityProperty, fade);
+        }
     }
 
     public void OnPointerMove(Point localPoint)
@@ -191,7 +210,8 @@ public sealed class StickyNoteCard : Grid
         if (!_inside) return;
         _inside = _waiting = false;
         _scrollTarget = 0;
-        if (_scrollPos > 0.5 || _reveal > 0.01) StartPanLoop();
+        var targetBot = _isOverflow ? 1.0 : 0.0;
+        if (_scrollPos > 0.5 || _topFade > 0.01 || Math.Abs(_botFade - targetBot) > 0.01) StartPanLoop();
         else _panTimer?.Stop();
     }
 
@@ -201,7 +221,8 @@ public sealed class StickyNoteCard : Grid
         _inside = _waiting = false;
         _scrollTarget = 0;
         _scrollPos = 0;
-        _reveal = 0;
+        _topFade = 0;
+        _botFade = _isOverflow ? 1.0 : 0.0;
         _scrollTransform.Y = 0;
         UpdateFadeMask();
     }
@@ -218,7 +239,8 @@ public sealed class StickyNoteCard : Grid
         if (Motion.Reduced)
         {
             _scrollPos = _scrollTarget;
-            _reveal = _scrollTarget >= _overflowHeight * 0.96 ? 1 : 0;
+            _topFade = _isOverflow && _scrollPos > 1.5 ? 1.0 : 0.0;
+            _botFade = _isOverflow && _scrollPos < _overflowHeight - 1.5 ? 1.0 : 0.0;
             _scrollTransform.Y = -_scrollPos;
             UpdateFadeMask();
             return;
@@ -243,21 +265,32 @@ public sealed class StickyNoteCard : Grid
         var dt = Math.Max(1, now - _lastTick);
         _lastTick = now;
         var amount = SystemParameters.ClientAreaAnimation && !Motion.Reduced
-            ? 1.0 - Math.Exp(-dt / 45.0)
+            ? 1.0 - Math.Exp(-dt / 60.0)
             : 1.0;
 
         _scrollPos += (_scrollTarget - _scrollPos) * amount;
-        if (Math.Abs(_scrollPos - _scrollTarget) < 0.4) _scrollPos = _scrollTarget;
+        if (Math.Abs(_scrollPos - _scrollTarget) < 0.35) _scrollPos = _scrollTarget;
 
-        var revealTarget = _inside && _isOverflow && _overflowHeight > 0 && _scrollPos >= _overflowHeight - 2 ? 1.0 : 0.0;
-        _reveal += (revealTarget - _reveal) * amount;
-        if (Math.Abs(_reveal - revealTarget) < 0.01) _reveal = revealTarget;
+        // 顶部/底部柔雾渐隐按滚动位置平滑过渡，避免任何一刀硬切。
+        var topFadeTarget = _isOverflow && _scrollPos > 1.5 ? Math.Clamp(_scrollPos / 12.0, 0.0, 1.0) : 0.0;
+        var remainBot = Math.Max(0.0, _overflowHeight - _scrollPos);
+        var botFadeTarget = _isOverflow && remainBot > 1.5 ? Math.Clamp(remainBot / 12.0, 0.0, 1.0) : 0.0;
+
+        _topFade += (topFadeTarget - _topFade) * amount;
+        if (Math.Abs(_topFade - topFadeTarget) < 0.01) _topFade = topFadeTarget;
+
+        _botFade += (botFadeTarget - _botFade) * amount;
+        if (Math.Abs(_botFade - botFadeTarget) < 0.01) _botFade = botFadeTarget;
 
         _scrollTransform.Y = -_scrollPos;
         UpdateFadeMask();
 
-        if (Math.Abs(_scrollPos - _scrollTarget) < 0.4 && Math.Abs(_reveal - revealTarget) < 0.01)
+        if (Math.Abs(_scrollPos - _scrollTarget) < 0.35 &&
+            Math.Abs(_topFade - topFadeTarget) < 0.01 &&
+            Math.Abs(_botFade - botFadeTarget) < 0.01)
+        {
             _panTimer?.Stop();
+        }
     }
 
     private void UpdateFadeMask()
@@ -268,10 +301,18 @@ public sealed class StickyNoteCard : Grid
             return;
         }
         _textClipHost.OpacityMask = _fadeMask;
-        var a2 = (byte)Math.Round(184 + (255 - 184) * _reveal);
-        var a3 = (byte)Math.Round(16 + (255 - 16) * _reveal);
-        _fadeMask.GradientStops[2].Color = Color.FromArgb(a2, 0, 0, 0);
-        _fadeMask.GradientStops[3].Color = Color.FromArgb(a3, 0, 0, 0);
+
+        // 顶部渐隐：_topFade = 0 → 全不透明(255)；_topFade = 1 → 顶部平滑羽化至 0 完全透明。
+        var top0 = (byte)Math.Round(255 * (1.0 - _topFade));
+        var top1 = (byte)Math.Round(255 - 125 * _topFade);
+        _fadeMask.GradientStops[0].Color = Color.FromArgb(top0, 0, 0, 0);
+        _fadeMask.GradientStops[1].Color = Color.FromArgb(top1, 0, 0, 0);
+
+        // 底部渐隐：_botFade = 1 → 底部平滑羽化至 0 完全透明；_botFade = 0 → 末行全清(255)。
+        var bot1 = (byte)Math.Round(255 - 130 * _botFade);
+        var bot0 = (byte)Math.Round(255 * (1.0 - _botFade));
+        _fadeMask.GradientStops[4].Color = Color.FromArgb(bot1, 0, 0, 0);
+        _fadeMask.GradientStops[5].Color = Color.FromArgb(bot0, 0, 0, 0);
     }
 
     private void RebuildGeometryAndOverflow()
@@ -349,13 +390,15 @@ public sealed class StickyNoteCard : Grid
         creaseGeo.Freeze();
         _creaseLine.Data = creaseGeo;
 
-        // 舒适内边距（按卡片实际尺寸自适应，避免小屏缩小后正文过于拥挤）。
-        var padX = Math.Round(Math.Clamp(w * 0.075, 8.5, 13.0), 1);
-        var padTop = Math.Round(Math.Clamp(h * 0.18, 15.0, 22.0), 1);
-        var padBot = Math.Round(Math.Clamp(h * 0.115, 9.5, 14.5), 1);
+        // 紧凑舒适内边距：刚好避开夹子下缘与右下折角，避免上下空出过多空白。
+        var padX = Math.Round(Math.Clamp(w * 0.068, 8.0, 11.5), 1);
+        var padTop = Math.Round(Math.Clamp(h * 0.10, 10.5, 13.0), 1);
+        var padBot = Math.Round(Math.Clamp(h * 0.065, 6.5, 9.0), 1);
         _textClipHost.Margin = new Thickness(padX, padTop, padX, padBot);
         var innerW = Math.Max(20, w - padX * 2);
         var innerH = Math.Max(20, h - padTop - padBot);
+        _fadeMask.StartPoint = new Point(0, 0);
+        _fadeMask.EndPoint = new Point(0, innerH);
         _textScrollCanvas.Width = innerW;
         _textScrollCanvas.Height = innerH;
         _textBlock.Width = innerW;
@@ -373,8 +416,16 @@ public sealed class StickyNoteCard : Grid
         {
             _scrollPos = 0;
             _scrollTarget = 0;
-            _reveal = 0;
+            _topFade = 0;
+            _botFade = 0;
             _scrollTransform.Y = 0;
+        }
+        else
+        {
+            _scrollPos = Math.Clamp(_scrollPos, 0, _overflowHeight);
+            _topFade = _scrollPos > 1.5 ? Math.Clamp(_scrollPos / 12.0, 0.0, 1.0) : 0.0;
+            var remainBot = Math.Max(0.0, _overflowHeight - _scrollPos);
+            _botFade = remainBot > 1.5 ? Math.Clamp(remainBot / 12.0, 0.0, 1.0) : 0.0;
         }
         UpdateFadeMask();
         if (overflowChanged) OverflowChanged?.Invoke();

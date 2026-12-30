@@ -134,7 +134,7 @@ public sealed class StackPeg : Border
     internal double ScreenScale => Math.Clamp(_options.ScreenScale, 0.66, 1.08);
     private double EffLayerOffsetX => Math.Round(LayerOffsetX * ScreenScale, 1);
     private double EffLayerOffsetY => Math.Round(LayerOffsetY * ScreenScale, 1);
-    internal double AnchorYInStack => _pegs.FirstOrDefault()?.AnchorYInPeg ?? Math.Round(16.0 * (0.32 + 0.68 * ScreenScale), 1);
+    internal double AnchorYInStack => _pegs.FirstOrDefault()?.AnchorYInPeg ?? Math.Round(14.0 * (0.32 + 0.68 * ScreenScale), 1);
 
     /// <summary>紧凑视觉命中矩形（剔除左右透明阴影留边与底部多余空白）。</summary>
     internal DipRect GetVisualHitRect(double canvasLeft, double canvasTop)
@@ -766,8 +766,8 @@ public sealed class StackPeg : Border
                 delayMs = Math.Min(row, 6) * 20;
             }
 
-            var scale = new ScaleTransform(startScale, startScale, peg.Width / 2, PegView.ClipTop + PegView.ClipHeight / 2);
-            var rotate = new RotateTransform(startAngle, peg.Width / 2, PegView.ClipTop + PegView.ClipHeight / 2);
+            var scale = new ScaleTransform(startScale, startScale, peg.Width / 2, peg.AnchorYInPeg);
+            var rotate = new RotateTransform(startAngle, peg.Width / 2, peg.AnchorYInPeg);
             var translate = new TranslateTransform(startX, startY);
             peg.RenderTransform = new TransformGroup { Children = { scale, rotate, translate } };
 
@@ -824,7 +824,7 @@ public sealed class StackPeg : Border
             var fromY = oldTop - targetY;
             if (Math.Abs(fromY) < 1 && Math.Abs(fromX) < 1) continue;
 
-            var rotate = new RotateTransform(0, peg.Width / 2, PegView.ClipTop + PegView.ClipHeight / 2);
+            var rotate = new RotateTransform(0, peg.Width / 2, peg.AnchorYInPeg);
             var translate = new TranslateTransform(fromX, fromY);
             peg.RenderTransform = new TransformGroup { Children = { rotate, translate } };
 

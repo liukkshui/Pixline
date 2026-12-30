@@ -42,6 +42,9 @@ public sealed class EdgeHotspot : IDisposable
 
     public event Action? Triggered;
 
+    /// <summary>触发前零延迟二次复核：若返回 true 表示该屏幕当前正被全屏游戏/应用占据，静默忽略。</summary>
+    public Func<PixelRect, bool>? IsSuppressed { get; set; }
+
     public string DeviceName { get; init; } = "";
 
     public ScreenGeometry Geometry => _geometry;
@@ -100,6 +103,11 @@ public sealed class EdgeHotspot : IDisposable
 
             if (_dwell.Tick())
             {
+                if (IsSuppressed?.Invoke(_geometry.PhysicalBounds) == true)
+                {
+                    return;
+                }
+
                 // 触发后冷却：光标一直停在顶边时不能每 120ms 重复召唤，
                 // 否则条子会被反复 SlideIn、动画永远重头开始。
                 if (Environment.TickCount64 - _lastTriggerTick >= CooldownMs)
