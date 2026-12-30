@@ -95,6 +95,16 @@ public partial class SettingsPanel : UserControl
     private readonly GlassToggle _overwriteOnEdit = new();
     private readonly GlassToggle _noteBold = new();
     private readonly GlassToggle _noteItalic = new();
+    private readonly GlassToggle _dynamicEffects = new();
+    private bool _previewDarkBg;
+    private string _fixedNoteColor = NotePalette.Butter;
+    private readonly Dictionary<string, Border> _swatchBorders = new();
+    private Sillshot.Line.RopeVisual? _previewRope;
+    private Sillshot.Line.StickyNoteCard? _previewNoteCard;
+    private Sillshot.Line.MetalClipControl[] _previewClips = [];
+    private FrameworkElement? _previewPhotoCard;
+    private FrameworkElement? _previewStackCard;
+    private static readonly string[] NoteColorModeKeys = { NoteColorModeValue.Auto, NoteColorModeValue.Fixed };
 
     /// <summary>
     /// 保存请求：宿主收到后自行落盘并执行后续动作（重绑热键、应用队列上限等）。
@@ -123,22 +133,264 @@ public partial class SettingsPanel : UserControl
             title.BringIntoView(new Rect(0,-36, title.ActualWidth, 290));
     }
 
-    private const string NotePreviewText = "窗拍 · 便笺预览  Aa";
+    private const string NotePreviewText = "今日待办\n整理截图\n测试折角便笺";
+
+    private void OnPreviewBgLight(object sender, RoutedEventArgs e)
+    {
+        _previewDarkBg = false;
+        UpdateAppearancePreview();
+    }
+
+    private void OnPreviewBgDark(object sender, RoutedEventArgs e)
+    {
+        _previewDarkBg = true;
+        UpdateAppearancePreview();
+    }
+
+    private void BuildNoteColorSwatches()
+    {
+        NoteColorSwatches.Children.Clear();
+        _swatchBorders.Clear();
+        foreach (var scheme in NotePalette.All)
+        {
+            var swatch = new Border
+            {
+                Width = 22,
+                Height = 22,
+                CornerRadius = new CornerRadius(11),
+                Background = new System.Windows.Media.SolidColorBrush(
+                    (System.Windows.Media.Color)System.Windows.Media.ColorConverter.ConvertFromString(scheme.BaseHex)),
+                Margin = new Thickness(0, 0, 7, 0),
+                Cursor = System.Windows.Input.Cursors.Hand,
+                ToolTip = scheme.DisplayName,
+            };
+            var key = scheme.Key;
+            swatch.MouseLeftButtonUp += (_, e) =>
+            {
+                _fixedNoteColor = key;
+                RefreshNoteSwatchSelection();
+                NotifyChanged();
+                e.Handled = true;
+            };
+            _swatchBorders[key] = swatch;
+            NoteColorSwatches.Children.Add(swatch);
+        }
+        RefreshNoteSwatchSelection();
+    }
+
+    private void RefreshNoteSwatchSelection()
+    {
+        var active = NotePalette.NormalizeKey(_fixedNoteColor);
+        var scheme = NotePalette.Get(active);
+        var isFixed = NoteColorModeSelect.SelectedIndex == 1;
+        NoteColorHint.Text = isFixed
+            ? $"{scheme.DisplayName} · 新增便笺将固定使用此颜色"
+            : $"当前预览：{scheme.DisplayName} · 自动模式会轮换避重";
+
+        foreach (var (key, border) in _swatchBorders)
+        {
+            var selected = string.Equals(key, active, StringComparison.Ordinal);
+            border.BorderBrush = selected
+                ? new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(0x0A, 0x84, 0xFF))
+                : new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromArgb(0x40, 0x00, 0x00, 0x00));
+            border.BorderThickness = new Thickness(selected ? 2 : 1);
+        }
+    }
+
+    private void EnsurePreviewScene()
+    {
+        if (_previewRope is not null) return;
+        _previewRope = new Sillshot.Line.RopeVisual { IsHitTestVisible = false };
+        _previewNoteCard = new Sillshot.Line.StickyNoteCard { Width = 128, Height = 92 };
+        _previewPhotoCard = BuildMiniPhotoCard();
+        _previewStackCard = BuildMiniStackCard();
+
+        _previewClips =
+        [
+            new Sillshot.Line.MetalClipControl { Tone = Sillshot.Line.MetalClipTone.NormalSilver },
+            new Sillshot.Line.MetalClipControl { Tone = Sillshot.Line.MetalClipTone.PinnedGold },
+            new Sillshot.Line.MetalClipControl { Tone = Sillshot.Line.MetalClipTone.StackedGraphite, StackCount = 3 },
+        ];
+
+        // 严格层级：绳子 → 卡片 → 单层对称金属夹。
+        PreviewStage.Children.Add(_previewRope);
+        PreviewStage.Children.Add(_previewPhotoCard);
+        PreviewStage.Children.Add(_previewNoteCard);
+        PreviewStage.Children.Add(_previewStackCard);
+        foreach (var c in _previewClips) PreviewStage.Children.Add(c);
+
+        PreviewStage.SizeChanged += (_, _) => LayoutAppearancePreview();
+    }
+
+    private static FrameworkElement BuildMiniPhotoCard()
+    {
+        var sky = new System.Windows.Media.LinearGradientBrush(
+            System.Windows.Media.Color.FromRgb(0x6D, 0xA8, 0xE6),
+            System.Windows.Media.Color.FromRgb(0xD8, 0xEA, 0xF9), 90);
+        sky.Freeze();
+        var mt = new System.Windows.Media.PathGeometry();
+        var pf = new System.Windows.Media.PathFigure(new Point(0, 72), [
+            new System.Windows.Media.LineSegment(new Point(32, 36), true),
+            new System.Windows.Media.LineSegment(new Point(58, 52), true),
+            new System.Windows.Media.LineSegment(new Point(94, 24), true),
+            new System.Windows.Media.LineSegment(new Point(136, 56), true),
+            new System.Windows.Media.LineSegment(new Point(136, 76), true),
+            new System.Windows.Media.LineSegment(new Point(0, 76), true),
+        ], true);
+        mt.Figures.Add(pf);
+        mt.Freeze();
+
+        var canvas = new Canvas { Width = 136, Height = 76, Background = sky };
+        canvas.Children.Add(new System.Windows.Shapes.Path { Data = mt, Fill = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(0x3B, 0x62, 0x8A)) });
+        var water = new Border { Width = 136, Height = 18, Background = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(0x28, 0x4D, 0x70)) };
+        Canvas.SetTop(water, 58);
+        canvas.Children.Add(water);
+        var pill = new Border
+        {
+            Background = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromArgb(0xB8, 0x10, 0x14, 0x1A)),
+            CornerRadius = new CornerRadius(5),
+            Padding = new Thickness(5, 1, 5, 1),
+            Child = new TextBlock { Text = "1920×1080", FontSize = 9, Foreground = System.Windows.Media.Brushes.White }
+        };
+        Canvas.SetRight(pill, 6);
+        Canvas.SetBottom(pill, 5);
+        canvas.Children.Add(pill);
+
+        return new Border
+        {
+            Width = 136,
+            Height = 76,
+            CornerRadius = new CornerRadius(8),
+            BorderBrush = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromArgb(0x28, 0, 0, 0)),
+            BorderThickness = new Thickness(0.75),
+            ClipToBounds = true,
+            Effect = new System.Windows.Media.Effects.DropShadowEffect { BlurRadius = 14, ShadowDepth = 4, Opacity = 0.24, Direction = 270 },
+            Child = canvas,
+        };
+    }
+
+    private static FrameworkElement BuildMiniStackCard()
+    {
+        var grid = new Grid { Width = 142, Height = 82 };
+        grid.Children.Add(new Border
+        {
+            Width = 128, Height = 72, CornerRadius = new CornerRadius(8),
+            Background = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(0xEC, 0xF1, 0xF7)),
+            BorderBrush = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromArgb(0x30, 0, 0, 0)),
+            BorderThickness = new Thickness(0.75),
+            HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Top,
+            Margin = new Thickness(12, 9, 0, 0),
+        });
+        grid.Children.Add(new Border
+        {
+            Width = 128, Height = 72, CornerRadius = new CornerRadius(8),
+            Background = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(0xF5, 0xF8, 0xFC)),
+            BorderBrush = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromArgb(0x30, 0, 0, 0)),
+            BorderThickness = new Thickness(0.75),
+            HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Top,
+            Margin = new Thickness(6, 5, 0, 0),
+        });
+        var topContent = new Grid { Background = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(0xFA, 0xFC, 0xFF)) };
+        topContent.Children.Add(new Border
+        {
+            HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Top,
+            Margin = new Thickness(10, 14, 0, 0), Width = 46, Height = 6, CornerRadius = new CornerRadius(3),
+            Background = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(0xC5, 0xD2, 0xE2))
+        });
+        topContent.Children.Add(new Border
+        {
+            HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Top,
+            Margin = new Thickness(10, 26, 0, 0), Width = 86, Height = 5, CornerRadius = new CornerRadius(2.5),
+            Background = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(0xD8, 0xE1, 0xEC))
+        });
+        topContent.Children.Add(new Border
+        {
+            HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Bottom,
+            Margin = new Thickness(0, 0, 6, 5), CornerRadius = new CornerRadius(7), Padding = new Thickness(6, 1, 6, 1),
+            Background = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromArgb(0xD8, 0x2B, 0x31, 0x3A)),
+            Child = new TextBlock { Text = "↕ 长图", FontSize = 9, Foreground = System.Windows.Media.Brushes.White, FontWeight = FontWeights.SemiBold }
+        });
+        grid.Children.Add(new Border
+        {
+            Width = 128, Height = 72, CornerRadius = new CornerRadius(8),
+            BorderBrush = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromArgb(0x32, 0, 0, 0)),
+            BorderThickness = new Thickness(0.75),
+            HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Top,
+            ClipToBounds = true,
+            Effect = new System.Windows.Media.Effects.DropShadowEffect { BlurRadius = 12, ShadowDepth = 3, Opacity = 0.22, Direction = 270 },
+            Child = topContent,
+        });
+        return grid;
+    }
 
     private void UpdateAppearancePreview()
     {
-        bool dark = LineColor.SelectedIndex is 0 or 2;
-        PreviewSurface.Background = dark ? System.Windows.Media.Brushes.SlateGray : System.Windows.Media.Brushes.Gainsboro;
-        PreviewRope.Background = PreviewClip.Background = dark ? System.Windows.Media.Brushes.White : LineColor.SelectedIndex == 1 ? System.Windows.Media.Brushes.Gray : System.Windows.Media.Brushes.Black;
-        Sillshot.Line.NoteTypography.Apply(
-            PreviewNote,
+        EnsurePreviewScene();
+
+        var bg = _previewDarkBg
+            ? new System.Windows.Media.LinearGradientBrush(
+                System.Windows.Media.Color.FromRgb(0x0E, 0x22, 0x3B),
+                System.Windows.Media.Color.FromRgb(0x16, 0x35, 0x58), 90)
+            : new System.Windows.Media.LinearGradientBrush(
+                System.Windows.Media.Color.FromRgb(0xDA, 0xEB, 0xFB),
+                System.Windows.Media.Color.FromRgb(0xF0, 0xF6, 0xFC), 90);
+        bg.Freeze();
+        PreviewSurface.Background = bg;
+
+        var selectedMode = Modes[Math.Clamp(LineColor.SelectedIndex, 0, Modes.Length - 1)];
+        var effectiveTone = selectedMode switch
+        {
+            LineColorModeValue.Light => Sillshot.Line.LineTone.Light,
+            LineColorModeValue.Dark => Sillshot.Line.LineTone.Dark,
+            LineColorModeValue.Grey => Sillshot.Line.LineTone.Grey,
+            _ => _previewDarkBg ? Sillshot.Line.LineTone.Light : Sillshot.Line.LineTone.Dark,
+        };
+        _previewRope!.Tone = effectiveTone;
+        foreach (var c in _previewClips) c.RopeTone = effectiveTone;
+
+        _previewNoteCard!.SetColor(_fixedNoteColor);
+        var previewSize = NoteFontSizeOptions[Math.Max(0, NoteFontSizeSelect.SelectedIndex)] * 96.0 / 72;
+        _previewNoteCard.SetContent(
             NotePreviewText,
             NoteFont.SelectedItem as string ?? "Microsoft YaHei UI",
-            NoteFontSizeOptions[Math.Max(0, NoteFontSizeSelect.SelectedIndex)] * 96.0 / 72,
+            Math.Min(15, previewSize),
             _noteBold.IsOn ? FontWeights.Bold : FontWeights.Normal,
-            _noteItalic.IsOn ? FontStyles.Italic : FontStyles.Normal,
-            enforceLineHeight: false);
-        PreviewCard.Height = 22 + HeightLimitOptions[Math.Max(0,HeightLimitSelect.SelectedIndex)];
+            _noteItalic.IsOn ? FontStyles.Italic : FontStyles.Normal);
+
+        var hScale = Math.Clamp(HeightLimitOptions[Math.Max(0, HeightLimitSelect.SelectedIndex)] / 40.0, 0.72, 1.15);
+        _previewPhotoCard!.Height = Math.Round(70 * hScale);
+
+        LayoutAppearancePreview();
+        BtnPreviewLight.FontWeight = _previewDarkBg ? FontWeights.Normal : FontWeights.SemiBold;
+        BtnPreviewDark.FontWeight = _previewDarkBg ? FontWeights.SemiBold : FontWeights.Normal;
+    }
+
+    private void LayoutAppearancePreview()
+    {
+        if (_previewRope is null || _previewPhotoCard is null || _previewNoteCard is null || _previewStackCard is null) return;
+        var w = PreviewStage.ActualWidth > 0 ? PreviewStage.ActualWidth : 640;
+        var gap = Math.Clamp(w / 4.0, 145, 220);
+        var cx1 = w / 2.0 - gap;
+        var cx2 = w / 2.0;
+        var cx3 = w / 2.0 + gap;
+        var sags = new[] { 4.2, 6.2, 4.2 };
+
+        _previewRope.Layout(w, new[] { cx1, cx2, cx3 }, sags);
+
+        double[] xs = [cx1, cx2, cx3];
+        FrameworkElement[] cards = [_previewPhotoCard, _previewNoteCard, _previewStackCard];
+        double[] cardWidths = [136, 128, 128];
+
+        for (var i = 0; i < 3; i++)
+        {
+            var anchorY = Sillshot.Line.RopeVisual.AnchorY + sags[i];
+            Canvas.SetLeft(cards[i], xs[i] - cardWidths[i] / 2.0);
+            Canvas.SetTop(cards[i], anchorY + 2.0);
+
+            var clip = _previewClips[i];
+            Canvas.SetLeft(clip, xs[i] - clip.Width / 2.0);
+            Canvas.SetTop(clip, anchorY - Sillshot.Line.MetalClipControl.PivotY);
+        }
     }
 
     public SettingsPanel(
@@ -219,7 +471,13 @@ public partial class SettingsPanel : UserControl
         _noteBold.SetInitial(settings.NoteBold);
         _noteItalic.SetInitial(settings.NoteItalic);
 
-        // ---- 外观 ----
+        // ---- 外观与便笺配色 ----
+        NoteColorModeSelect.ItemsSource = new[] { "自动配色（推荐）", "固定颜色" };
+        NoteColorModeSelect.SelectedIndex = NoteColorModeValue.Normalize(settings.NoteColorMode) == NoteColorModeValue.Fixed ? 1 : 0;
+        _fixedNoteColor = NotePalette.NormalizeKey(settings.FixedNoteColor);
+        BuildNoteColorSwatches();
+        _dynamicEffects.SetInitial(settings.EnableDynamicEffects);
+
         LineColor.SelectedIndex = IndexOf(settings.LineColorMode);
         UpdateLineColorHint();
         LineColor.SelectionChanged += (_, _) => UpdateLineColorHint();
@@ -287,10 +545,12 @@ public partial class SettingsPanel : UserControl
         _overwriteOnEdit.CheckedChanged += (_, _) => NotifyChanged();
         _noteBold.CheckedChanged += (_, _) => NotifyChanged();
         _noteItalic.CheckedChanged += (_, _) => NotifyChanged();
+        _dynamicEffects.CheckedChanged += (_, _) => NotifyChanged();
 
         // 下拉框（全部选项类控件统一监听 SelectionChanged）
         CloseAction.SelectionChanged += (_, _) => NotifyChanged();
         LineColor.SelectionChanged += (_, _) => NotifyChanged();
+        NoteColorModeSelect.SelectionChanged += (_, _) => { RefreshNoteSwatchSelection(); NotifyChanged(); };
         NoteFont.SelectionChanged += (_, _) => NotifyChanged();
         DwellSelect.SelectionChanged += (_, _) => NotifyChanged();
         HeightLimitSelect.SelectionChanged += (_, _) => NotifyChanged();
@@ -328,6 +588,7 @@ public partial class SettingsPanel : UserControl
         Mount(OverwriteOnEditHost, _overwriteOnEdit);
         Mount(NoteBoldHost, _noteBold);
         Mount(NoteItalicHost, _noteItalic);
+        Mount(DynamicEffectsHost, _dynamicEffects);
 
         static void Mount(ContentControl host, GlassToggle toggle)
         {
@@ -473,6 +734,10 @@ public partial class SettingsPanel : UserControl
             MemoryProfile = MemoryProfileKeys[Math.Clamp(MemoryProfileSelect.SelectedIndex, 0, MemoryProfileKeys.Length - 1)],
             DiskCacheLimitMb = DiskLimitMbOptions[Math.Clamp(DiskLimitSelect.SelectedIndex, 0, DiskLimitMbOptions.Length - 1)],
             CustomCacheDirectory = _customCacheDir,
+
+            NoteColorMode = NoteColorModeKeys[Math.Clamp(NoteColorModeSelect.SelectedIndex, 0, NoteColorModeKeys.Length - 1)],
+            FixedNoteColor = NotePalette.NormalizeKey(_fixedNoteColor),
+            EnableDynamicEffects = _dynamicEffects.IsOn,
         };
     }
 

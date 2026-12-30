@@ -29,7 +29,7 @@ public static class ShotDragService
     /// 也就没法把"相框 A 拖到相框 B 上"翻译成成组。补一个私有格式即可，
     /// 其他程序会忽略不认识的格式，不影响拖到浏览器/资源管理器/输入框。
     /// </summary>
-    public const string ShotIdFormat = "Sillshot.ShotId";
+    public const string ShotIdFormat = "Pixline.ShotId";
 
     /// <summary>从拖拽数据里读回被拖的 shot id；不是本程序拖的、或格式不对都返回 null。</summary>
     public static Guid? ReadShotId(IDataObject? data)
@@ -62,7 +62,7 @@ public static class ShotDragService
     public static bool IsDragging => CurrentShotId is not null || CurrentGroupId is not null;
 
     public static string CacheDir =>
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Sillshot", "cache");
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Pixline", "cache");
 
     /// <summary>把位图写成 PNG 供资源管理器/浏览器接收；返回文件路径。</summary>
     public static string WriteTemp(BitmapSource image)

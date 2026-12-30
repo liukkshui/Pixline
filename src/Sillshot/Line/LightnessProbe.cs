@@ -1,64 +1,73 @@
-using System.Windows;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using Sillshot.Capture;
 using Sillshot.Core;
 using Sillshot.Diagnostics;
-using Sillshot.Interop;
 using Sillshot.Screens;
 
 namespace Sillshot.Line;
 
 /// <summary>
-/// 采样条子将要占据的那条屏幕带，判断桌面底色是深还是浅。
-///
-/// 只在条子展开之前抓一次：那一刻条子还没显示，抓到的就是"背后真实的桌面"，
-/// 不会被自己的绳子/相框污染。抓的是 40 DIP 高的窄条，成本 ~5ms。
+/// 采样条子即将占据的绳带背景（仅在晾衣绳展开前且 auto 模式下抓一次窄带，绝不抓全屏大 Bitmap）。
+/// 结合 16 区域 Rec.709 感知亮度、中位数、极亮/极暗异常降权、局部复杂度与滞回阈值判断色调。
 /// </summary>
 internal static class LightnessProbe
 {
-    /// <summary>
-    /// 采样在条子锚点附近（绳子高度那条带）。返回 true 表示背景偏深、前景该用亮色。
-    /// 抓屏失败时回退成"用亮色"——深色壁纸最常见，且亮色在多数背景上都看得见。
-    /// </summary>
-    public static bool PreferLightForeground(ScreenGeometry geometry)
+    public static LineTone ProbeTone(ScreenGeometry geometry, LineTone? previousTone = null)
     {
         try
         {
             var scale = geometry.Scale > 0 ? geometry.Scale : 1.0;
 
-            // 抓条子的中间一段（避开屏幕最左/最右，那里常驻图标和任务栏）。
-            var bandTopPx = geometry.Top + (int)Math.Round(RopeVisual.EdgeY * scale);
-            var bandHeightPx = (int)Math.Round(24 * scale);
-            var insetPx = (int)Math.Round(geometry.Width * 0.2);
-            var widthPx = Math.Max(32, geometry.Width - insetPx * 2);
+            // 只采集绳子与夹子所在的窄带（28 DIP 高），避开最边缘停靠栏/滚动条。
+            var bandTopPx = geometry.Top + (int)Math.Round((RopeVisual.EdgeY - 4) * scale);
+            var bandHeightPx = Math.Max(12, (int)Math.Round(28 * scale));
+            var insetPx = (int)Math.Round(geometry.Width * 0.08);
+            var widthPx = Math.Max(48, geometry.Width - insetPx * 2);
 
             var frame = ScreenCapture.CaptureRegion(
-                geometry.Left + insetPx, bandTopPx, widthPx, Math.Max(8, bandHeightPx));
+                geometry.Left + insetPx, bandTopPx, widthPx, bandHeightPx);
 
-            var luminance = AverageOf(frame);
-            var light = SurfaceContrast.UseLightForeground(luminance);
-            Log.Debug($"桌面亮度采样 luma={luminance:0.###} -> foreground={(light ? "白" : "黑")}");
-            return light;
+            var bgra = frame.Format == PixelFormats.Bgra32
+                ? frame
+                : new FormatConvertedBitmap(frame, PixelFormats.Bgra32, null, 0);
+
+            var stride = bgra.PixelWidth * 4;
+            var buffer = new byte[stride * bgra.PixelHeight];
+            bgra.CopyPixels(buffer, stride, 0);
+
+            var prevKey = previousTone switch
+            {
+                LineTone.Light => "light",
+                LineTone.Dark => "dark",
+                LineTone.Grey => "grey",
+                _ => null,
+            };
+
+            var decision = SurfaceContrast.AnalyzeRopeBackground(
+                buffer, stride, bgra.PixelWidth, bgra.PixelHeight, prevKey, regions: 16);
+
+            var tone = decision.Tone switch
+            {
+                "light" => LineTone.Light,
+                "grey" => LineTone.Grey,
+                _ => LineTone.Dark,
+            };
+
+            Log.Debug($"绳带多区采样 mean={decision.WeightedLuminance:0.###} med={decision.MedianLuminance:0.###} " +
+                      $"spread={decision.RegionSpread:0.###} contrast={decision.AverageLocalContrast:0.###} " +
+                      $"complex={decision.IsComplexMixed} -> {tone}");
+            return tone;
         }
         catch (Exception ex)
         {
-            Log.Error("桌面亮度采样失败，回退为白绳", ex);
-            return true;
+            var fallback = previousTone ?? LineTone.Dark;
+            Log.Error($"桌面亮度采样失败，沿用默认/上次色调 {fallback}", ex);
+            return fallback;
         }
     }
 
-    private static double AverageOf(BitmapSource frame)
-    {
-        // 统一转成 Bgra32，否则索引语义不一致。
-        var bgra = frame.Format == PixelFormats.Bgra32
-            ? frame
-            : new FormatConvertedBitmap(frame, PixelFormats.Bgra32, null, 0);
-
-        var stride = bgra.PixelWidth * 4;
-        var buffer = new byte[stride * bgra.PixelHeight];
-        bgra.CopyPixels(buffer, stride, 0);
-
-        return SurfaceContrast.AverageLuminance(buffer, stride, bgra.PixelWidth, bgra.PixelHeight);
-    }
+    /// <summary>兼容旧调用点：返回 true 表示背景偏深、该用银白绳。</summary>
+    public static bool PreferLightForeground(ScreenGeometry geometry) =>
+        ProbeTone(geometry, null) == LineTone.Light;
 }

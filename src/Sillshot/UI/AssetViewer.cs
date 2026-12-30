@@ -89,7 +89,7 @@ internal static class AssetViewer
         Image? previewImage = null;
         var box=new TextBox{Text=text??"",AcceptsReturn=true,AcceptsTab=true,VerticalScrollBarVisibility=ScrollBarVisibility.Auto,TextWrapping=TextWrapping.Wrap,FontFamily=new FontFamily("Microsoft YaHei UI, Segoe UI"),Language=System.Windows.Markup.XmlLanguage.GetLanguage("zh-CN"),FontSize=15,Padding=new Thickness(12),BorderThickness=new Thickness(0),IsReadOnly=true};
         Add("复制",()=>info.Text=Copy(current,box.SelectedText.Length>0?box.SelectedText:box.Text)?"已复制到剪贴板":"剪贴板暂不可用");
-        Add("另存为",()=>{if(Save(w,current,box.Text,$"窗拍-{DateTime.Now:yyyyMMdd-HHmmss}.{(image is null?"txt":"png")}"))info.Text="已保存";});
+        Add("另存为",()=>{if(Save(w,current,box.Text,$"轻幕-{DateTime.Now:yyyyMMdd-HHmmss}.{(image is null?"txt":"png")}"))info.Text="已保存";});
         Button? pin=null;pin=Add("置顶",()=>{w.Topmost=!w.Topmost;pin!.Content=w.Topmost?"取消置顶":"置顶";});
         if(image is null)
         {

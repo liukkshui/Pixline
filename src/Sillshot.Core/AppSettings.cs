@@ -161,6 +161,17 @@ public sealed class AppSettings
     /// <summary>自定义缓存根目录；为空时使用 %LOCALAPPDATA%\Sillshot\cache。</summary>
     public string CustomCacheDirectory { get; set; } = string.Empty;
 
+    // --- v1.2.8.3 便笺配色与动态效果 ---
+
+    /// <summary>便笺配色模式：auto（自动避重配色）/ fixed（固定使用用户选定颜色）。</summary>
+    public string NoteColorMode { get; set; } = NoteColorModeValue.Auto;
+
+    /// <summary>固定模式下的便笺默认颜色键（butter / mist / mint / lavender / sakura / cloud）。</summary>
+    public string FixedNoteColor { get; set; } = NotePalette.Butter;
+
+    /// <summary>全局动态效果开关（开 / 关；关闭时与系统减少动画一致自动简化）。</summary>
+    public bool EnableDynamicEffects { get; set; } = true;
+
     /// <summary>解析实际生效的存储模式（兼顾老版本关闭临时文件的隐私偏好）。</summary>
     public StorageMode ResolveEffectiveStorageMode()
     {

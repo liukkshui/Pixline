@@ -10,13 +10,13 @@ namespace Sillshot.Diagnostics;
 /// 冒烟自检：<c>--selftest</c> 触发，走一遍核心管线（抓虚拟屏 → 入队 → 剪贴板往返 →
 /// 移除 → 撤销），断言关键不变式，全程不弹窗口、不建常驻状态。
 /// WinExe 没有控制台，每步结果追加写进
-/// <c>%LOCALAPPDATA%\Sillshot\logs\selftest.txt</c>，返回失败步数作为进程退出码。
+/// <c>%LOCALAPPDATA%\Pixline\logs\selftest.txt</c>，返回失败步数作为进程退出码。
 /// </summary>
 public static class SelfTest
 {
     private static readonly string LogPath = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-        "Sillshot", "logs", "selftest.txt");
+        "Pixline", "logs", "selftest.txt");
 
     private static BitmapSource _frame = null!;
     private static ShotStore? _store;
@@ -41,7 +41,7 @@ public static class SelfTest
             }
         }
 
-        WriteLog($"===== Sillshot 自检开始 {DateTime.Now:yyyy-MM-dd HH:mm:ss} =====");
+        WriteLog($"===== Pixline 自检开始 {DateTime.Now:yyyy-MM-dd HH:mm:ss} =====");
 
         Step("抓一帧虚拟屏", () =>
         {

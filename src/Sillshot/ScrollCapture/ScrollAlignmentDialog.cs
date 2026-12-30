@@ -11,7 +11,7 @@ internal static class ScrollAlignmentDialog
     {
         var window = new Window
         {
-            Title = "窗拍 · 手动对齐", Width = 680, Height = 640, MinWidth = 340, MinHeight = 300,
+            Title = "轻幕 · 手动对齐", Width = 680, Height = 640, MinWidth = 340, MinHeight = 300,
             Topmost = true, WindowStartupLocation = WindowStartupLocation.CenterScreen,
             Background = SystemColors.WindowBrush, Foreground = SystemColors.WindowTextBrush
         };

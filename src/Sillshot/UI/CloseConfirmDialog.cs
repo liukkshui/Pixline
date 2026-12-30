@@ -85,7 +85,7 @@ public sealed class CloseConfirmDialog : Window
         // 标题
         root.Children.Add(new TextBlock
         {
-            Text = "关闭窗拍",
+            Text = "关闭轻幕",
             FontSize = 17,
             FontWeight = FontWeights.SemiBold,
             Foreground = Tokens.TextPrimary,
@@ -283,7 +283,7 @@ public sealed class CloseConfirmDialog : Window
     /// <param name="remember">输出：是否勾了「下次不再提示」。</param>
     public static CloseChoice Ask(Window owner, out bool remember, int history = 0, int edited = 0)
     {
-        var dlg = new CloseConfirmDialog("窗拍", history, edited);
+        var dlg = new CloseConfirmDialog("轻幕", history, edited);
 
         // Owner 只能挂在「已经显示过」的窗口上，否则 WPF 直接抛
         // InvalidOperationException（诊断进程里构造但从未显示的窗口就会踩到）。

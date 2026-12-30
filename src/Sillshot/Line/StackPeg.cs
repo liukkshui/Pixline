@@ -470,6 +470,7 @@ public sealed class StackPeg : Border
         // 顺序：先按展开态把尺寸/边距/可见性摆好（此时不动 RenderTransform），
         // 再起 stagger 动画——反了会被随后的布局重置掐死。
         LayoutExpanded();
+        _pegs.FirstOrDefault()?.PlayClipPinch(5.5, 150);
         PlayExpandAnimation();
 
         UpdatePreviewCard();

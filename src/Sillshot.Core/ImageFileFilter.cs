@@ -40,4 +40,28 @@ public static class ImageFileFilter
 
         return null;
     }
+
+    /// <summary>
+    /// 从剪贴板 FileDrop 列表中筛选纯图片复制。
+    /// 若列表为空，或包含任何非受支持图片的文件/文件夹，返回空列表（绝不干扰日常文件复制）。
+    /// 全为受支持图片时按原顺序去重并最多返回 <paramref name="maxCount"/> 项。
+    /// </summary>
+    public static IReadOnlyList<string> SelectClipboardImageFiles(IReadOnlyList<string>? paths, int maxCount = 6)
+    {
+        if (paths is null || paths.Count == 0 || maxCount <= 0) return Array.Empty<string>();
+
+        var result = new List<string>(Math.Min(paths.Count, maxCount));
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var path in paths)
+        {
+            if (!IsSupported(path)) return Array.Empty<string>();
+            if (seen.Add(path) && result.Count < maxCount)
+            {
+                result.Add(path);
+            }
+        }
+
+        return result;
+    }
 }

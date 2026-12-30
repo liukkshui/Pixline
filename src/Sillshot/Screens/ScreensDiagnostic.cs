@@ -27,8 +27,8 @@ internal static class ScreensDiagnostic
             // 首选和 Log 同目录；沙箱里这里可能不可写，必须能退到 TEMP。
             Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                "Sillshot", "logs", "screens.txt"),
-            Path.Combine(Path.GetTempPath(), "sillshot-screens.txt")
+                "Pixline", "logs", "screens.txt"),
+            Path.Combine(Path.GetTempPath(), "pixline-screens.txt")
         };
 
         foreach (var path in candidates)

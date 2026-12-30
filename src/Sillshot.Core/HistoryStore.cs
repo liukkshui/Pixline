@@ -50,6 +50,9 @@ public sealed class HistoryEntry
     /// <summary>文字内容；图片条目为 null。</summary>
     public string? Text { get; init; }
 
+    /// <summary>便笺配色键（文字记录可选）。</summary>
+    public string? NoteColorKey { get; set; }
+
     public DateTime CreatedAt { get; init; } = DateTime.Now;
 
     /// <summary>按实际像素格式估算内存占用；文字条目按字符数粗略估算（约 2 字节/字符）。</summary>

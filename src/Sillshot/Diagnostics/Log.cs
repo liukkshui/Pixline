@@ -13,11 +13,12 @@ public static class Log
     private static bool _failureReported;
     private static bool _dirInitialized;
 
-    /// <summary>Debug 级日志开关：Debug 构建默认开；Release 默认关（设环境变量 SILLSHOT_DEBUG_LOG=1 可临时打开）。</summary>
+    /// <summary>Debug 级日志开关：Debug 构建默认开；Release 默认关（设环境变量 PIXLINE_DEBUG_LOG=1 或旧 SILLSHOT_DEBUG_LOG=1 可临时打开）。</summary>
     public static bool DebugEnabled { get; set; } =
 #if DEBUG
         true;
 #else
+        string.Equals(Environment.GetEnvironmentVariable("PIXLINE_DEBUG_LOG"), "1", StringComparison.Ordinal) ||
         string.Equals(Environment.GetEnvironmentVariable("SILLSHOT_DEBUG_LOG"), "1", StringComparison.Ordinal);
 #endif
 
@@ -34,8 +35,8 @@ public static class Log
     {
         var root = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
         if (string.IsNullOrEmpty(root))
-            root = Path.Combine(Path.GetTempPath(), "Sillshot");
-        return Path.Combine(root, "Sillshot", "logs");
+            root = Path.Combine(Path.GetTempPath(), "Pixline");
+        return Path.Combine(root, "Pixline", "logs");
     }
 
     private static void CleanOldLogsLocked(int keepDays = 14)

@@ -1,12 +1,12 @@
 ﻿; ============================================================================
-; Sillshot 窗拍 v1.2.8.2 安装程序（Inno Setup 6）
+; 轻幕 Pixline v1.3.0 安装程序（Inno Setup 6）
 ;
 
-#define MyAppName "Sillshot 窗拍"
-#define MyAppNameEn "Sillshot"
-#define MyAppVersion "1.2.8.2"
-#define MyAppPublisher "Sillshot"
-#define MyAppExeName "Sillshot.exe"
+#define MyAppName "轻幕 Pixline"
+#define MyAppNameEn "Pixline"
+#define MyAppVersion "1.3.0"
+#define MyAppPublisher "Pixline"
+#define MyAppExeName "Pixline.exe"
 
 [Setup]
 SetupIconFile=..\src\Sillshot\Assets\Sillshot.ico
@@ -21,7 +21,7 @@ DefaultGroupName={#MyAppName}
 UninstallDisplayName={#MyAppName} v{#MyAppVersion}
 UninstallDisplayIcon={app}\{#MyAppExeName}
 OutputDir=installer
-OutputBaseFilename=Sillshot-Setup-v{#MyAppVersion}
+OutputBaseFilename=Pixline-Setup-v{#MyAppVersion}
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
@@ -39,6 +39,10 @@ Name: "chinese"; MessagesFile: "languages\ChineseSimplified.isl"
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
+[InstallDelete]
+Type: files; Name: "{app}\Sillshot.exe"
+Type: files; Name: "{app}\Sillshot.pdb"
+
 [Files]
 Source: "..\build\installer\publish\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
@@ -53,18 +57,21 @@ Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#MyAppName}}
 [Code]
 procedure CurUninstallStep(UninstallStep: TUninstallStep);
 var
-  DataDir: string;
+  LocalDataDir: string;
+  RoamingDataDir: string;
 begin
   if UninstallStep = usPostUninstall then
   begin
-    DataDir := ExpandConstant('{localappdata}\Sillshot');
-    if DirExists(DataDir) then
+    LocalDataDir := ExpandConstant('{localappdata}\Pixline');
+    RoamingDataDir := ExpandConstant('{appdata}\Pixline');
+    if DirExists(LocalDataDir) or DirExists(RoamingDataDir) then
     begin
-      if MsgBox('是否同时删除用户数据（设置、历史记录、离线翻译模型）？' #13#10
+      if MsgBox('是否同时删除用户数据（设置、日志与缓存）？' #13#10
                 + '选择「是」将彻底清除；选择「否」保留数据供下次安装使用。',
                 mbConfirmation, MB_YESNO) = IDYES then
       begin
-        DelTree(DataDir, True, True, True);
+        if DirExists(LocalDataDir) then DelTree(LocalDataDir, True, True, True);
+        if DirExists(RoamingDataDir) then DelTree(RoamingDataDir, True, True, True);
       end;
     end;
   end;

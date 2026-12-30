@@ -1,52 +1,46 @@
 <UserControl x:Class="Sillshot.Line.PegView"
              xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:local="clr-namespace:Sillshot.Line"
              ClipToBounds="False">
     <Grid x:Name="Body">
-        <!-- 先缩放（hover 预览），再绕夹子旋转（摆动），最后整体下移（往下拽）。
-             缩放放最前面：它是围绕本元素 origin 的整体尺度变化，不该被旋转/平移的次序带偏。 -->
+        <!-- 先缩放（hover/按压反馈），再轻抬升，再绕夹子转轴旋转（摆动），最后整体下移（往下拽）。 -->
         <Grid.RenderTransform>
             <TransformGroup>
                 <ScaleTransform x:Name="HoverScale" ScaleX="1" ScaleY="1"/>
+                <TranslateTransform x:Name="HoverLift" Y="0"/>
                 <RotateTransform x:Name="Sway" Angle="0"/>
                 <TranslateTransform x:Name="Pull" Y="0"/>
             </TransformGroup>
         </Grid.RenderTransform>
 
-        <!-- 相框：图片就是主体，**完全没有描边**。
-             那圈 1px 半透明白边（#2AFFFFFF）在 125% 缩放下会渲染成约 1.5px 的浅色线，
-             视觉上就是横贯照片顶部的一条"高光带"——之前误以为是绳子或热区，其实是它。
-             圆角裁剪已经把四角收进框内，不再需要描边来界定边缘。
-             v1.2.4：圆角 8 → 10（与卡片令牌一致），阴影由 code-behind 实时调（摆动投影）。 -->
+        <!-- 照片相框：柔和接触阴影 + 极细暗色对比度轮廓（避免深色图出现白边）。 -->
         <Border x:Name="Frame" CornerRadius="10" Background="Transparent"
-                BorderThickness="0"
+                BorderThickness="0.6" BorderBrush="#26000000"
                 HorizontalAlignment="Center" VerticalAlignment="Top" Margin="0,18,0,0">
             <Border.Effect>
                 <DropShadowEffect x:Name="FrameShadow"
-                                  BlurRadius="24" ShadowDepth="6"
-                                  Opacity="0.35" Color="Black" Direction="270"/>
+                                  BlurRadius="20" ShadowDepth="5"
+                                  Opacity="0.28" Color="Black" Direction="270"/>
             </Border.Effect>
             <Grid>
-                <!-- 图片铺满相框，并裁成圆角：否则方角图片会压在圆角边框上，
-                     在右边/下边露出那圈 1px 白边（截图里那条"高光条"就是它）。
-                     Rect 由 code-behind 按实际尺寸设置（XAML 里写死会裁没整张图）。 -->
-                <Border CornerRadius="10" ClipToBounds="True">
+                <Border CornerRadius="9.5" ClipToBounds="True">
                     <Image x:Name="Preview" Stretch="UniformToFill" Margin="0">
                         <Image.Clip>
-                            <RectangleGeometry x:Name="PreviewClip" RadiusX="10" RadiusY="10"/>
+                            <RectangleGeometry x:Name="PreviewClip" RadiusX="9.5" RadiusY="9.5"/>
                         </Image.Clip>
                     </Image>
                 </Border>
-                <Rectangle x:Name="PanSurface" RadiusX="10" RadiusY="10"
+                <Rectangle x:Name="PanSurface" RadiusX="9.5" RadiusY="9.5"
                            IsHitTestVisible="False" Visibility="Collapsed"/>
                 <Viewbox x:Name="PanBadge" StretchDirection="DownOnly" Stretch="Uniform"
                          HorizontalAlignment="Right" VerticalAlignment="Bottom" Margin="5,0,5,5"
                          Visibility="Collapsed" IsHitTestVisible="False">
-                    <Border CornerRadius="11" Padding="7,2" BorderThickness="1" BorderBrush="#50FFFFFF">
+                    <Border CornerRadius="11" Padding="7,2" BorderThickness="1" BorderBrush="#48FFFFFF">
                         <Border.Background>
                             <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
-                                <GradientStop Color="#BD49505B" Offset="0"/>
-                                <GradientStop Color="#D0252931" Offset="1"/>
+                                <GradientStop Color="#CC3B424E" Offset="0"/>
+                                <GradientStop Color="#DD1F232A" Offset="1"/>
                             </LinearGradientBrush>
                         </Border.Background>
                         <TextBlock x:Name="PanLabel" FontFamily="Segoe UI, Microsoft YaHei UI"
@@ -54,52 +48,37 @@
                     </Border>
                 </Viewbox>
                 <Border x:Name="SizePill" HorizontalAlignment="Right" VerticalAlignment="Bottom" Margin="0,0,7,7"
-                        Background="#73000000" CornerRadius="7" Padding="6,2,6,2"
-                        BorderBrush="#26FFFFFF" BorderThickness="1">
+                        Background="#8A12151B" CornerRadius="7" Padding="6,2,6,2"
+                        BorderBrush="#22FFFFFF" BorderThickness="0.75">
                     <TextBlock x:Name="SizeLabel" Text="0×0" FontFamily="Segoe UI, Microsoft YaHei UI"
                                FontSize="11" Foreground="#FFFFFF" IsHitTestVisible="False"/>
                 </Border>
             </Grid>
         </Border>
 
-        <!-- 文本便笺：顶部胶带 + 黄底 + 截断文字（Kind==Text 时显示，图片相框 Collapsed）。 -->
-        <Border x:Name="NoteFrame" Visibility="Collapsed" Background="#FFFBE9"
-                CornerRadius="6" HorizontalAlignment="Center" VerticalAlignment="Top" Margin="0,18,0,0">
+        <!-- 新版便笺纸张（无生硬顶部深色横条，带真实右下卷边折角与长文本渐隐浏览）。 -->
+        <local:StickyNoteCard x:Name="NoteCard" Visibility="Collapsed"
+                              HorizontalAlignment="Center" VerticalAlignment="Top"
+                              Margin="0,18,0,0"/>
+
+        <!-- 复制成功轻量浮层反馈（不改变卡片布局，失败绝不显示）。 -->
+        <Border x:Name="CopiedBadge" Visibility="Collapsed" IsHitTestVisible="False"
+                HorizontalAlignment="Center" VerticalAlignment="Top" Margin="0,28,0,0"
+                Background="#E61A222E" CornerRadius="11" Padding="9,3" Opacity="0">
             <Border.Effect>
-                <!-- 与相框同一个实时阴影，code-behind 一起更新，让便笺也有离屏幕的距离感。 -->
-                <DropShadowEffect x:Name="NoteShadow"
-                                  BlurRadius="24" ShadowDepth="6"
-                                  Opacity="0.35" Color="Black" Direction="270"/>
+                <DropShadowEffect BlurRadius="10" ShadowDepth="2" Opacity="0.22" Color="Black" Direction="270"/>
             </Border.Effect>
-            <Grid>
-                <Grid.RowDefinitions>
-                    <RowDefinition Height="16"/>
-                    <RowDefinition Height="*"/>
-                </Grid.RowDefinitions>
-                <Border Grid.Row="0" Background="#E8D8A0" CornerRadius="6,6,0,0"/>
-                <Border Grid.Row="0" Width="26" Height="16" Background="#F4E8C0"
-                        HorizontalAlignment="Left" Margin="0,0,0,0" CornerRadius="4,0,6,0"/>
-                <TextBlock Grid.Row="1" x:Name="NoteText" TextWrapping="Wrap" TextTrimming="CharacterEllipsis"
-                           FontFamily="Microsoft YaHei UI" FontSize="11" Foreground="#333"
-                           MaxHeight="96" Margin="6,3,6,4"
-                           TextAlignment="Left" HorizontalAlignment="Stretch"/>
-            </Grid>
+            <TextBlock Text="✓ 已复制" FontFamily="Microsoft YaHei UI, Segoe UI"
+                       FontSize="11" FontWeight="SemiBold" Foreground="White"/>
         </Border>
 
-        <!-- 夹子：颜色随桌面明暗/设置切换；灰色模式用深灰主体 + 浅灰描边保证任何背景都有轮廓。 -->
-        <Border x:Name="ClipRing" Width="14" Height="22" CornerRadius="4"
-                Background="#FFF2F2F2" BorderThickness="1" BorderBrush="Transparent"
-                VerticalAlignment="Top" HorizontalAlignment="Center"
-                Margin="0,5,0,0">
-            <Border.Effect>
-                <DropShadowEffect x:Name="ClipShadow" BlurRadius="6" ShadowDepth="2"
-                                  Opacity="0.28" Color="Black" Direction="270"/>
-            </Border.Effect>
-        </Border>
+        <!-- 极简对称单层金属扁夹：直接挂在 Body 内，随卡片绕同一绳锚整体刚性摆动。
+             转轴中心 PivotY = 12.0，Margin.Top = 4.0 → 中心精准落在 y = 16，与绳锚严丝合缝。 -->
+        <local:MetalClipControl x:Name="ClipControl"
+                                VerticalAlignment="Top" HorizontalAlignment="Center"
+                                Margin="0,4,0,0"/>
 
-        <!-- 拖入落点预览（v1.2.6 P2-2）：另一张相框拖到本相框上时亮一圈强调色。
-             尺寸跟着 Frame 走，不自己算——换图后相框宽高会重算，绑上去就自动跟上。
-             不参与命中：它盖在最上面，一旦可命中的话会把相框自己的拖动/点击全部吃掉。 -->
+        <!-- 拖入落点吸附轮廓（另一张相框拖到本相框上时亮起柔和蓝色轮廓）。 -->
         <Border x:Name="DropHalo" CornerRadius="10" BorderThickness="2"
                 HorizontalAlignment="Center" VerticalAlignment="Top"
                 Margin="0,18,0,0" IsHitTestVisible="False" Visibility="Collapsed"
@@ -109,8 +88,8 @@
                 <SolidColorBrush Color="#0A84FF"/>
             </Border.BorderBrush>
             <Border.Effect>
-                <DropShadowEffect BlurRadius="18" ShadowDepth="0"
-                                  Opacity="0.55" Color="#0A84FF"/>
+                <DropShadowEffect BlurRadius="14" ShadowDepth="0"
+                                  Opacity="0.48" Color="#0A84FF"/>
             </Border.Effect>
         </Border>
     </Grid>

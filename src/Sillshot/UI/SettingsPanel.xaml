@@ -230,7 +230,7 @@
                             <ColumnDefinition Width="*"/>
                             <ColumnDefinition Width="Auto"/>
                         </Grid.ColumnDefinitions>
-                        <TextBlock Text="复制文本后自动弹出晾衣绳" Style="{StaticResource RowTitle}"/>
+                        <TextBlock Text="复制内容后自动弹出晾衣绳" Style="{StaticResource RowTitle}"/>
                         <ContentControl x:Name="AutoShowCopyHost" Grid.Column="1"
                                         HorizontalAlignment="Right" VerticalAlignment="Center" Focusable="False"/>
                     </Grid>
@@ -256,7 +256,7 @@
                         </Grid.ColumnDefinitions>
                         <StackPanel VerticalAlignment="Center">
                             <TextBlock Text="复制的照片也挂到绳子上" Style="{StaticResource RowTitle}"/>
-                            <TextBlock Text="在外部程序复制图片会自动上绳，本程序复制的不重复挂" Style="{StaticResource RowSub}"/>
+                            <TextBlock Text="支持网页/聊天工具复制图片及文件夹复制图片文件，本程序复制的不重复挂" Style="{StaticResource RowSub}"/>
                         </StackPanel>
                         <ContentControl x:Name="ImageToLineHost" Grid.Column="1"
                                         HorizontalAlignment="Right" VerticalAlignment="Center" Focusable="False"/>
@@ -307,10 +307,24 @@
 
             <!-- ══════════ 4. 外观与便笺 ══════════ -->
             <TextBlock x:Name="Section3" Text="外观与便笺" Style="{StaticResource SectionHeading}"/>
-            <Border x:Name="PreviewSurface" CornerRadius="12" Height="112" Margin="0,0,0,10" ClipToBounds="True">
-                <Grid><Border Height="3" VerticalAlignment="Top" Margin="22,16" x:Name="PreviewRope"/>
-                <Border x:Name="PreviewCard" Width="205" Margin="0,18,0,0" Background="#FFFFE5" CornerRadius="5" VerticalAlignment="Top"><TextBlock x:Name="PreviewNote" HorizontalAlignment="Center" VerticalAlignment="Center" Foreground="#242426" Text="窗拍 · 便笺预览  Aa"/></Border>
-                <Border x:Name="PreviewClip" Width="9" Height="19" Margin="0,9,0,0" VerticalAlignment="Top" CornerRadius="2"/></Grid>
+            <Border x:Name="PreviewSurface" CornerRadius="14" Height="176" Margin="0,0,0,12"
+                    BorderBrush="#E2E5EC" BorderThickness="1" ClipToBounds="True">
+                <Grid>
+                    <Canvas x:Name="PreviewStage" IsHitTestVisible="False" ClipToBounds="False"/>
+                    <!-- 预览背景切换胶囊：纯预览用，不影响实际桌面设置 -->
+                    <Border HorizontalAlignment="Right" VerticalAlignment="Bottom" Margin="0,0,10,10"
+                            Background="#CCFFFFFF" BorderBrush="#24000000" BorderThickness="1"
+                            CornerRadius="12" Padding="2">
+                        <StackPanel Orientation="Horizontal">
+                            <Button x:Name="BtnPreviewLight" Content="浅色" Height="22" Padding="10,0"
+                                    FontSize="11" Cursor="Hand" Click="OnPreviewBgLight"
+                                    Style="{StaticResource AppleCaptionButton}"/>
+                            <Button x:Name="BtnPreviewDark" Content="深色" Height="22" Padding="10,0"
+                                    FontSize="11" Cursor="Hand" Click="OnPreviewBgDark"
+                                    Style="{StaticResource AppleCaptionButton}"/>
+                        </StackPanel>
+                    </Border>
+                </Grid>
             </Border>
             <Border Style="{StaticResource SettingsCard}">
                 <StackPanel>
@@ -338,6 +352,49 @@
                             <TextBlock Text="控制绳上每张缩略图的纵向显示比例" Style="{StaticResource RowSub}"/>
                         </StackPanel>
                         <ComboBox x:Name="HeightLimitSelect" Grid.Column="1" Style="{StaticResource RightCombo}"/>
+                    </Grid>
+
+                    <Border Style="{StaticResource RowDivider}"/>
+
+                    <Grid Style="{StaticResource SettingRow}">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <StackPanel VerticalAlignment="Center">
+                            <TextBlock Text="便笺配色模式" Style="{StaticResource RowTitle}"/>
+                            <TextBlock Text="自动模式从六种纸张颜色中避重挑选；固定模式使用下方选定颜色" Style="{StaticResource RowSub}"/>
+                        </StackPanel>
+                        <ComboBox x:Name="NoteColorModeSelect" Grid.Column="1" Style="{StaticResource RightCombo}"/>
+                    </Grid>
+
+                    <Border Style="{StaticResource RowDivider}"/>
+
+                    <Grid Style="{StaticResource SettingRow}">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <StackPanel VerticalAlignment="Center">
+                            <TextBlock Text="便笺默认颜色" Style="{StaticResource RowTitle}"/>
+                            <TextBlock x:Name="NoteColorHint" Text="奶油黄 · 固定模式下新便笺使用此颜色" Style="{StaticResource RowSub}"/>
+                        </StackPanel>
+                        <StackPanel x:Name="NoteColorSwatches" Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center"/>
+                    </Grid>
+
+                    <Border Style="{StaticResource RowDivider}"/>
+
+                    <Grid Style="{StaticResource SettingRow}">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <StackPanel VerticalAlignment="Center">
+                            <TextBlock Text="动态效果" Style="{StaticResource RowTitle}"/>
+                            <TextBlock Text="控制夹子开合、绳子回弹及瀑布流重排动画（关闭更省电）" Style="{StaticResource RowSub}"/>
+                        </StackPanel>
+                        <ContentControl x:Name="DynamicEffectsHost" Grid.Column="1"
+                                        HorizontalAlignment="Right" VerticalAlignment="Center" Focusable="False"/>
                     </Grid>
 
                     <Border Style="{StaticResource RowDivider}"/>

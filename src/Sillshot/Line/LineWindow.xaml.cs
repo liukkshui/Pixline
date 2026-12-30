@@ -54,6 +54,9 @@ public partial class LineWindow : Window
     /// <summary>多选集合（本屏范围的用户操作）。有序列表保留点选顺序 = 叠放后的组序。</summary>
     private readonly List<Guid> _selection = new();
     private readonly RopeVisual _rope = new() { IsHitTestVisible = false };
+    private readonly Dictionary<FrameworkElement, double> _mountBaseTops = new();
+    private readonly Spring _ropeBounce = new(0) { Target = 0, Damping = 14, Stiffness = 260 };
+    private LineTone? _lastAutoTone;
     private readonly Spring _spring = new(-LineHeight) { Target = -LineHeight, Damping = 16 };
 
     /// <summary>滚动过渡的横向弹簧：接近临界阻尼（ζ≈0.97），顺滑减速落位、不生硬回弹。</summary>
@@ -271,9 +274,7 @@ public partial class LineWindow : Window
         };
 
         Stage.Children.Add(_rope);
-        // 绳子永远压在相框**下面**。相框的 ZIndex 用的是 ordered.Count - i，
-        // 张数一多某些相框会落到 0 甚至负数，和绳子默认的 0 同层时就可能翻到绳上面，
-        // 视觉上像"+ 一条细横线切过照片"。给绳子一个固定的最低层，彻底断掉这种可能。
+        // 绳子位于所有相框之下；单层金属夹随相框刚性整体摆动。
         Panel.SetZIndex(_rope, int.MinValue);
         _store.Changed += OnStoreChanged;
         ShotDragService.DragStarted += OnDragStarted;
@@ -554,14 +555,20 @@ public partial class LineWindow : Window
 
         LayoutPegs();
 
-        // 只有"真正新入队"才播落下（组新成不播——组创建有自己的收牌动画语义）。
+        // 只有"真正新入队"才播落下与绳子轻沉回弹（连续触发自动合并，不叠加震动）。
         if (IsVisible && hasNewNewest)
         {
             if (_pegById.TryGetValue(newestId, out var newestPeg))
             {
                 newestPeg.PlayDrop();
+                TriggerRopeBounce(3.0);
                 StartTicking();
             }
+        }
+        else if (IsVisible && _lastCount > 0 && _store.Shots.Count < _lastCount)
+        {
+            TriggerRopeBounce(-2.5);
+            StartTicking();
         }
 
         _lastCount = _store.Shots.Count;
@@ -620,6 +627,7 @@ public partial class LineWindow : Window
             }
         }
 
+        _mountBaseTops.Clear();
         if (mounts.Count == 0)
         {
             _rope.Layout(width, Array.Empty<double>());
@@ -653,9 +661,9 @@ public partial class LineWindow : Window
         var startX = Math.Max(side, (width - rowWidth) / 2);
 
         var centers = new List<double>(mounts.Count);
-        // 悬垂：挂载越多（weight 越大）绳子中段坠得越狠。
+        // 悬垂：挂载越多（weight 越大）绳子中段坠得越柔和自然。
         var weight = _store.Shots.Count;
-        var maxSag = SuspensionLine.MaxSag(width, weight, baseSag: 10, capacity: 100);
+        var maxSag = SuspensionLine.MaxSag(width, weight, baseSag: 4.8, capacity: 28);
         var sags = new double[mounts.Count];
         for (var i = 0; i < mounts.Count; i++)
         {
@@ -675,12 +683,24 @@ public partial class LineWindow : Window
             // Height 承载（LayoutExpanded 已按窗口张数算好）。
             var anchorInMount = PegView.ClipTop + PegView.ClipHeight / 2;
             sags[i] = SuspensionLine.SagAt(width / 2, maxSag, width, center);
-            Canvas.SetTop(view, RopeVisual.AnchorY + sags[i] - anchorInMount);
+            var baseTop = RopeVisual.AnchorY + sags[i] - anchorInMount;
+            _mountBaseTops[view] = baseTop;
+            Canvas.SetTop(view, baseTop + _ropeBounce.Value);
         }
 
         _rope.Layout(width, centers, sags);
         UpdateChrome();
         LogPegLayout(width);
+    }
+
+    private void TriggerRopeBounce(double impulseOffset)
+    {
+        if (UI.Apple.Motion.Reduced) return;
+        // 连续快速截图/删除时合并到同一弹簧，钳制在 ±4 DIP 内避免持续震荡。
+        var next = Math.Clamp(_ropeBounce.Value + impulseOffset, -4.0, 4.0);
+        _ropeBounce.JumpTo(next);
+        _ropeBounce.Target = 0;
+        _rope.BounceOffset = next;
     }
 
     /// <summary>从 Stage 上的现存 StackPeg 收集挂载位（含展开加高的实际高度）。</summary>
@@ -1089,12 +1109,33 @@ public partial class LineWindow : Window
         //
         // v0.3.6：这是**唯一**的横向位移通道。早先还有个 EnterOffset 逐帧衰减，
         // 两条位移各自衰减、互相拉扯，就是"频繁滚动时动画打架"的根源，已移除。
+        var bounceSettled = _ropeBounce.Step(dt);
+        if (Math.Abs(_ropeBounce.Value) > 0.01 || !bounceSettled)
+        {
+            _rope.BounceOffset = _ropeBounce.Value;
+            foreach (var kv in _mountBaseTops)
+            {
+                if (Stage.Children.Contains(kv.Key))
+                    Canvas.SetTop(kv.Key, kv.Value + _ropeBounce.Value);
+            }
+        }
+        else if (Math.Abs(_rope.BounceOffset) > 0.01)
+        {
+            _rope.BounceOffset = 0;
+            foreach (var kv in _mountBaseTops)
+            {
+                if (Stage.Children.Contains(kv.Key))
+                    Canvas.SetTop(kv.Key, kv.Value);
+            }
+        }
+
         var scrollSettled = _ropeDragging || _scrollSlide.Step(dt);
         if (!_ropeDragging && scrollSettled)
         {
             _scrollSlide.JumpTo(0);
         }
-        ApplyScrollOffset(_ropeDragging ? _dragPreviewOffset : _scrollSlide.Value);
+        var currentOffset = _ropeDragging ? _dragPreviewOffset : _scrollSlide.Value;
+        ApplyScrollOffset(currentOffset);
 
         // 滚动倾角跟随当前真实水平速度平滑衰减，停稳时自然回正到 0°，不再突兀跳变。
         var targetTilt = _ropeDragging ? 0 : ScrollTiltFor(_scrollSlide.Velocity * 0.45);
@@ -1121,8 +1162,8 @@ public partial class LineWindow : Window
             if (!stack.StepSway(dt)) pegsSettled = false;
         }
 
-        // 滑入/滑出停稳还不算完：还有任何相框在摆、或滚动过渡没停，就要继续 tick。
-        if (slideSettled && pegsSettled && scrollSettled)
+        // 滑入/滑出停稳还不算完：还有任何相框在摆、滚动过渡或绳子回弹没停，就要继续 tick。
+        if (slideSettled && pegsSettled && scrollSettled && bounceSettled)
         {
             _ticker.Stop();
             Log.Debug($"ticker settled device={DeviceName} target={_spring.Target:0.##} slideY={Slide.Y:0.##}");
@@ -1200,8 +1241,10 @@ public partial class LineWindow : Window
             case LineColorModeValue.Dark: return LineTone.Dark;
             case LineColorModeValue.Grey: return LineTone.Grey;
             default:
-                // auto：采样桌面亮度。深色桌面 → 亮色，浅色桌面 → 暗色。
-                return LightnessProbe.PreferLightForeground(Geometry) ? LineTone.Light : LineTone.Dark;
+                // auto：16 区域感知亮度 + 复杂度保护 + 滞回防抖，每块屏独立维护 _lastAutoTone。
+                var tone = LightnessProbe.ProbeTone(Geometry, _lastAutoTone);
+                _lastAutoTone = tone;
+                return tone;
         }
     }
 

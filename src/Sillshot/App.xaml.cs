@@ -16,7 +16,7 @@ namespace Sillshot;
 
 public partial class App : Application
 {
-    private const string WakeEventName = @"Local\Sillshot.ShowHome";
+    private const string WakeEventName = @"Local\Pixline.ShowHome";
     private Mutex? _mutex;
     private EventWaitHandle? _wakeEvent;
     private RegisteredWaitHandle? _wakeRegistration;
@@ -138,7 +138,7 @@ public partial class App : Application
         _launchMinimized = e.Args.Any(a =>
             string.Equals(a, Sillshot.Startup.AutoStart.MinimizedArg, StringComparison.OrdinalIgnoreCase));
 
-        _mutex = new Mutex(true, @"Local\Sillshot.SingleInstance", out var created);
+        _mutex = new Mutex(true, @"Local\Pixline.SingleInstance", out var created);
         if (!created)
         {
             if (_launchMinimized)
@@ -157,7 +157,7 @@ public partial class App : Application
             }
             catch
             {
-                MessageBox.Show("窗拍已经在运行了。", "Sillshot", MessageBoxButton.OK, MessageBoxImage.Information);
+                MessageBox.Show("轻幕已经在运行了。", "轻幕 Pixline", MessageBoxButton.OK, MessageBoxImage.Information);
                 Shutdown();
                 return;
             }
@@ -200,7 +200,9 @@ public partial class App : Application
             args.SetObserved();
         };
 
+        SettingsStore.MigrateDefaultIfNeeded();
         _settings = SettingsStore.Load(_settingsPath);
+        Sillshot.UI.Apple.Motion.DynamicEffectsEnabled = _settings.EnableDynamicEffects;
 
         // 按设置同步自启项：若启用但缺失/路径过期/被 StartupApproved 禁用，就地补写修复。
         Sillshot.Startup.AutoStart.SyncWithSetting(_settings.LaunchAtLogin);
@@ -349,7 +351,7 @@ public partial class App : Application
         // --minimized 的语义是"启动了但不自动展开条子"。现有启动路径本就没有展开动作
         // （ScreenManager 只建线不 Show，展开由热区悬停 / 热键 / 截图落库触发），所以这里
         // 无需额外判断；记进日志，方便从 %LOCALAPPDATA%\Sillshot\logs 核对自启是否走到了这条分支。
-        Log.Info(_launchMinimized ? "Sillshot started (--minimized)" : "Sillshot started");
+        Log.Info(_launchMinimized ? "Pixline started (--minimized)" : "Pixline started");
 
         // v1.0：启动时清空所有图文。
         //
@@ -579,8 +581,12 @@ public partial class App : Application
             _clipboardWatcher.HangTextToLine = next.TextToLine;
             // v1.2.6：照片上绳开关。关掉后外部复制的图不再上绳（已挂上的不动）。
             _clipboardWatcher.HangImageToLine = next.ImageToLine;
+            var fixedMode = NoteColorModeValue.Normalize(next.NoteColorMode) == NoteColorModeValue.Fixed;
+            var fixedKey = NotePalette.NormalizeKey(next.FixedNoteColor);
+            _clipboardWatcher.NoteColorProvider = fixedMode ? () => fixedKey : null;
         }
         Sillshot.Line.PegView.OverwriteOnEdit = next.OverwriteOnEdit;
+        Sillshot.UI.Apple.Motion.DynamicEffectsEnabled = next.EnableDynamicEffects;
     }
 
     private bool ApplyStorageConfig(AppSettings next)
@@ -657,6 +663,9 @@ public partial class App : Application
         // 停留时间也是构造时快照进 LineWindow 的（_options.DwellMs），改了不重建就不生效。
         DwellTime.DwellMs(before.LineDwellSeconds) != DwellTime.DwellMs(after.LineDwellSeconds) ||
         StackExpandLimit.Clamp(before.StackExpandVisibleMax) != StackExpandLimit.Clamp(after.StackExpandVisibleMax) ||
+        before.EnableDynamicEffects != after.EnableDynamicEffects ||
+        !string.Equals(before.NoteColorMode, after.NoteColorMode, StringComparison.OrdinalIgnoreCase) ||
+        !string.Equals(before.FixedNoteColor, after.FixedNoteColor, StringComparison.OrdinalIgnoreCase) ||
         !string.Equals(before.NoteFontFamily, after.NoteFontFamily, StringComparison.OrdinalIgnoreCase);
 
     /// <summary>
@@ -805,7 +814,7 @@ public partial class App : Application
             if (Math.Abs(leftScale - rightScale) > 0.01)
             {
                 Log.Error("长截图选区跨越了不同缩放的显示器");
-                MessageBox.Show("长截图需要在单块屏幕内", "窗拍", MessageBoxButton.OK, MessageBoxImage.Warning);
+                MessageBox.Show("长截图需要在单块屏幕内", "轻幕", MessageBoxButton.OK, MessageBoxImage.Warning);
                 Finish();
                 return;
             }
@@ -920,10 +929,22 @@ public partial class App : Application
             Dispatcher.InvokeAsync(() => _screens?.LineAtCursor()?.SlideIn());
         };
 
-        // v1.2.6：外部复制的照片也上绳。开关与「复制的照片也挂到绳子上」绑定，
-        // 启动时同步一次，改设置后由 ApplySettings 再同步。
+        // v1.2.6：外部复制的照片也上绳；统一接入 MediaAssetManager 磁盘缓存与首页历史记录。
         watcher.HangImageToLine = _settings.ImageToLine;
-        // 拉不拉出条子沿用「复制文本后自动弹出晾衣绳」——用户不需要记第二个开关。
+        watcher.CustomImageIngest = (image, hangToLine) =>
+        {
+            Sillshot.Core.Storage.ImageAssetHandle? handle = _assets?.RegisterImage(image);
+            if (handle is not null) _history?.AddAsset(handle);
+            else _history?.AddImage(image);
+
+            if (!hangToLine) return null;
+            var added = handle is not null ? _store!.AddAsset(handle) : _store!.Add(image);
+            return _store.Shots.Contains(added) ? added : null;
+        };
+        var isFixedNote = NoteColorModeValue.Normalize(_settings.NoteColorMode) == NoteColorModeValue.Fixed;
+        var fixedNoteKey = NotePalette.NormalizeKey(_settings.FixedNoteColor);
+        watcher.NoteColorProvider = isFixedNote ? () => fixedNoteKey : null;
+        // 拉不拉出条子沿用「复制内容后自动弹出晾衣绳」——用户不需要记第二个开关。
         watcher.ImageHung += () =>
         {
             if (!ShouldAutoShowOnCopy()) return;

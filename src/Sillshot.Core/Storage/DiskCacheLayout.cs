@@ -5,7 +5,7 @@ namespace Sillshot.Core.Storage;
 
 /// <summary>
 /// 统一磁盘缓存目录布局与原子写入工具。
-/// 默认根目录：%LOCALAPPDATA%\Sillshot\cache\
+/// 默认根目录：%LOCALAPPDATA%\Pixline\cache\
 /// </summary>
 public sealed class DiskCacheLayout : IDisposable
 {
@@ -26,10 +26,10 @@ public sealed class DiskCacheLayout : IDisposable
     public string StagingDir { get; }
 
     public static string DefaultRootDir =>
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Sillshot", "cache");
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Pixline", "cache");
 
     public static string ResolveRoot(string? path) => string.IsNullOrWhiteSpace(path)
-        ? DefaultRootDir : Path.Combine(Path.GetFullPath(path), "SillshotCache.v2");
+        ? DefaultRootDir : Path.Combine(Path.GetFullPath(path), "PixlineCache.v2");
 
     public DiskCacheLayout(string? rootDir = null, string? sessionId = null)
     {
@@ -61,7 +61,7 @@ public sealed class DiskCacheLayout : IDisposable
         _lockStream = new FileStream(Path.Combine(SessionDir, "session.lock"), FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None);
         try
         {
-            File.WriteAllText(Path.Combine(SessionDir, ".sillshot-session"), SessionId);
+            File.WriteAllText(Path.Combine(SessionDir, ".pixline-session"), SessionId);
             foreach (var dir in new[]{OriginalsDir,EditedDir,ThumbnailsDir,PreviewsDir,DragDir,StagingDir})
                 CheckPath(Directory.CreateDirectory(dir).FullName);
         }
@@ -135,7 +135,8 @@ public sealed class DiskCacheLayout : IDisposable
         {
             var id = Path.GetFileName(dir);
             if (!Guid.TryParseExact(id, "N", out _)) return false;
-            var marker = Path.Combine(dir, ".sillshot-session");
+            var marker = Path.Combine(dir, ".pixline-session");
+            if (!File.Exists(marker)) marker = Path.Combine(dir, ".sillshot-session");
             var path = Path.Combine(dir, "session.lock");
             CheckPath(dir);
             CheckPath(marker);

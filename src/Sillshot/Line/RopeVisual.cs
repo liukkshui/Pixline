@@ -3,73 +3,88 @@ using System.Windows.Media;
 
 namespace Sillshot.Line;
 
-/// <summary>绳子配色模式。Grey 不是"一种灰"，而是深浅双色描边——见 <see cref="RopeVisual"/> 的说明。</summary>
+/// <summary>绳子配色模式。Grey 为双层明暗边缘保护（高复杂/混合背景专用）。</summary>
 public enum LineTone
 {
-    /// <summary>亮色：白绳，适合深色桌面。</summary>
+    /// <summary>亮色：银白绳，适合深色桌面。</summary>
     Light,
-    /// <summary>暗色：近黑绳，适合浅色桌面。</summary>
+    /// <summary>暗色：石墨灰绳，适合浅色桌面。</summary>
     Dark,
-    /// <summary>中性灰：深灰外轮廓 + 浅灰内芯，深浅背景都看得清。</summary>
+    /// <summary>混合/复杂背景：深色外轮廓 + 银灰内芯 + 细微高光。</summary>
     Grey,
 }
 
 /// <summary>
-/// 横贯条子的绳子。它挂在 Canvas 上，Canvas 不做拉伸测量，所以 Width/Height 必须自己设，
-/// 不能像普通控件那样依赖父级给的可用空间。
-///
-/// 三种配色：
-/// - Light：白绳（深色桌面）
-/// - Dark：近黑绳（浅色桌面）
-/// - Grey：**双色描边**。单根中灰在深色壁上偏暗、在浅色壁上偏亮，两边都会糊；
-///   所以画两遍——先一条深灰粗线做轮廓，再叠一条浅灰细线做内芯。
-///   浅色背景看深轮廓、深色背景看浅内芯，任何背景上都有对比。
+/// 横贯条子的微立体柔性绳索（纯矢量多层叠加，缓存并 Freeze StreamGeometry 零每帧重建）。
+/// - 默认空载且静止时保持完全笔直的水平线；
+/// - 挂载图片/便笺后采用 Fritsch–Carlson 保单调三次埃尔米特样条（原生三次 BezierTo）呈现顺滑自然的微垂弧度；
+/// - 主体视觉粗细约 1.9 DIP，具备上沿高光、主体色、下沿暗部与克制柔影。
 /// </summary>
 public sealed class RopeVisual : FrameworkElement
 {
-    public const double AnchorY = 30;   // 夹子中心 = 绳子穿过的位置
-    public const double EdgeY = 26;     // 两端略高，视觉上像被拉直
-    public const double Sag = 6;        // 段间下垂量
-    public const double MaxSag = 30;    // 挂满时夹子的最大下沉量上限（配合 Height 预算）
-    public const double HeightPx = 40;  // 0..Sag 足够画下整条绳
+    public const double AnchorY = 28;   // 水平基准与夹子锚点对齐高度（两端与空绳都在此高度）
+    public const double EdgeY = 28;     // 两端固定高度，与空绳基准一致（无台阶落差）
+    public const double Sag = 5;        // 默认段间下垂量
+    public const double MaxSag = 30;    // 挂满时最大下沉量上限
+    public const double HeightPx = 40;
 
-    // 深色桌面 → 白绳（半透明，免得糊成一条亮带）；浅色桌面 → 黑绳。
-    private static readonly Pen LightPen = CreatePen(Color.FromArgb(0x8C, 0xFF, 0xFF, 0xFF), 1.2);
-    private static readonly Pen DarkPen = CreatePen(Color.FromArgb(0x7A, 0x1A, 0x1A, 0x1A), 1.2);
+    // --- 浅色背景：石墨灰微立体绳 ---
+    private static readonly Pen DarkShadowPen = CreatePen(Color.FromArgb(0x22, 0x00, 0x00, 0x00), 2.5);
+    private static readonly Pen DarkUnderPen = CreatePen(Color.FromArgb(0x8C, 0x25, 0x29, 0x30), 1.95);
+    private static readonly Pen DarkBodyPen = CreatePen(Color.FromArgb(0xF2, 0x4A, 0x50, 0x5A), 1.85);
+    private static readonly Pen DarkHighlightPen = CreatePen(Color.FromArgb(0x6E, 0xC2, 0xCB, 0xD8), 0.65);
 
-    // 中性灰：粗深轮廓打底 + 细浅内芯。1.2 + 0.6 = 视觉厚度接近单一 1.2 线。
-    private static readonly Pen GreyOutline = CreatePen(Color.FromArgb(0xB4, 0x2E, 0x2E, 0x32), 2.4);
-    private static readonly Pen GreyCore = CreatePen(Color.FromArgb(0xE6, 0xC4, 0xC4, 0xC8), 0.9);
+    // --- 深色背景：银白微立体绳 ---
+    private static readonly Pen LightShadowPen = CreatePen(Color.FromArgb(0x48, 0x00, 0x00, 0x00), 2.7);
+    private static readonly Pen LightUnderPen = CreatePen(Color.FromArgb(0x88, 0x78, 0x82, 0x92), 1.95);
+    private static readonly Pen LightBodyPen = CreatePen(Color.FromArgb(0xF5, 0xE2, 0xE7, 0xF0), 1.85);
+    private static readonly Pen LightHighlightPen = CreatePen(Color.FromArgb(0xD0, 0xFF, 0xFF, 0xFF), 0.70);
+
+    // --- 混合/复杂背景：双层明暗边缘保护 ---
+    private static readonly Pen GreyShadowPen = CreatePen(Color.FromArgb(0x34, 0x00, 0x00, 0x00), 2.9);
+    private static readonly Pen GreyOutlinePen = CreatePen(Color.FromArgb(0xDC, 0x27, 0x2C, 0x34), 2.45);
+    private static readonly Pen GreyCorePen = CreatePen(Color.FromArgb(0xF5, 0xD6, 0xDC, 0xE6), 1.35);
+    private static readonly Pen GreyHighlightPen = CreatePen(Color.FromArgb(0x90, 0xFF, 0xFF, 0xFF), 0.58);
 
     private Point[] _pegs = Array.Empty<Point>();
     private LineTone _tone = LineTone.Light;
+    private double _bounceOffset;
+    private StreamGeometry? _cachedGeometry;
+    private double _cachedWidth = -1;
+    private double _cachedBounce = double.NaN;
+    private string _cachedPegKey = string.Empty;
 
-    /// <summary>当前配色。</summary>
     public LineTone Tone
     {
         get => _tone;
         set
         {
             _tone = value;
-            // 不做"值没变就跳过"：窗口重建后视觉状态必须每次重刷。
             InvalidateVisual();
         }
     }
 
-    /// <summary>兼容旧调用点：true = 亮色，false = 暗色。</summary>
     public bool UseLightForeground
     {
         get => _tone == LineTone.Light;
         set => Tone = value ? LineTone.Light : LineTone.Dark;
     }
 
+    /// <summary>绳子整体回弹偏移（新增下沉 / 移除上弹），与夹子/卡片锚点同步。</summary>
+    public double BounceOffset
+    {
+        get => _bounceOffset;
+        set
+        {
+            if (Math.Abs(_bounceOffset - value) <= 0.01) return;
+            _bounceOffset = value;
+            InvalidateVisual();
+        }
+    }
+
     public void Layout(double width, IReadOnlyList<double> centers)
         => Layout(width, centers, null);
 
-    /// <summary>
-    /// 布绳：centers 是每个夹子中心的 x，sags（同长度，可空）是每个夹子相对绳子带顶部
-    /// 的额外下坠量（挂得多 → sag 大 → 绳子和相框一起往下沉）。sags 为空时保持旧的固定下垂。
-    /// </summary>
     public void Layout(double width, IReadOnlyList<double> centers, IReadOnlyList<double>? sags)
     {
         _pegs = new Point[centers.Count];
@@ -79,7 +94,8 @@ public sealed class RopeVisual : FrameworkElement
             _pegs[i] = new Point(centers[i], AnchorY + sagY);
         }
         Width = width;
-        Height = AnchorY + MaxSag;
+        Height = AnchorY + MaxSag + 10;
+        _cachedGeometry = null;
         InvalidateVisual();
     }
 
@@ -88,110 +104,187 @@ public sealed class RopeVisual : FrameworkElement
         var w = Width > 0 ? Width : ActualWidth;
         if (w <= 0) return;
 
-        var geo = BuildGeometry(w);
-        geo.Freeze();
+        var geo = GetOrBuildGeometry(w);
+        var (shadowPen, underPen, bodyPen, hlPen) = _tone switch
+        {
+            LineTone.Dark => (DarkShadowPen, DarkUnderPen, DarkBodyPen, DarkHighlightPen),
+            LineTone.Grey => (GreyShadowPen, GreyOutlinePen, GreyCorePen, GreyHighlightPen),
+            _ => (LightShadowPen, LightUnderPen, LightBodyPen, LightHighlightPen),
+        };
 
-        if (_tone == LineTone.Grey)
-        {
-            // 先画深轮廓，再在它上面画浅内芯：正面看是一条灰线，
-            // 在深色背景上内芯浮出来、在浅色背景上外轮廓浮出来。
-            dc.DrawGeometry(null, GreyOutline, geo);
-            dc.DrawGeometry(null, GreyCore, geo);
-        }
-        else
-        {
-            dc.DrawGeometry(null, _tone == LineTone.Light ? LightPen : DarkPen, geo);
-        }
+        // 1. 柔和投影层
+        dc.PushTransform(new TranslateTransform(0, 1.35));
+        dc.DrawGeometry(null, shadowPen, geo);
+        dc.Pop();
+
+        // 2. 下沿暗部/轮廓层
+        dc.PushTransform(new TranslateTransform(0, 0.50));
+        dc.DrawGeometry(null, underPen, geo);
+        dc.Pop();
+
+        // 3. 绳索主体层
+        dc.DrawGeometry(null, bodyPen, geo);
+
+        // 4. 上沿高光丝层
+        dc.PushTransform(new TranslateTransform(0, -0.48));
+        dc.DrawGeometry(null, hlPen, geo);
+        dc.Pop();
     }
 
-    private StreamGeometry BuildGeometry(double w)
+    private StreamGeometry GetOrBuildGeometry(double w)
     {
+        var pegKey = BuildPegKey();
+        if (_cachedGeometry is not null &&
+            Math.Abs(_cachedWidth - w) < 0.05 &&
+            Math.Abs(_cachedBounce - _bounceOffset) < 0.05 &&
+            string.Equals(_cachedPegKey, pegKey, StringComparison.Ordinal))
+        {
+            return _cachedGeometry;
+        }
+
         var geo = new StreamGeometry();
-        using var ctx = geo.Open();
+        using (var ctx = geo.Open())
+        {
+            if (_pegs.Length == 0)
+            {
+                // 默认空绳静止时保持完全笔直水平线；刚清空的瞬间允许柔和回弹并收敛回直线。
+                ctx.BeginFigure(new Point(0, AnchorY), false, false);
+                if (Math.Abs(_bounceOffset) < 0.02)
+                {
+                    ctx.LineTo(new Point(w, AnchorY), true, false);
+                }
+                else
+                {
+                    var midY = AnchorY + _bounceOffset * 1.333;
+                    ctx.QuadraticBezierTo(
+                        new Point(w / 2.0, midY),
+                        new Point(w, AnchorY),
+                        true, true);
+                }
+            }
+            else
+            {
+                var keys = BuildOrderedKeys(w);
+                ctx.BeginFigure(keys[0], false, false);
+                if (keys.Count == 2)
+                {
+                    ctx.LineTo(keys[1], true, false);
+                }
+                else
+                {
+                    var tangents = ComputeMonotoneTangents(keys);
+                    for (var i = 0; i < keys.Count - 1; i++)
+                    {
+                        var p0 = keys[i];
+                        var p1 = keys[i + 1];
+                        var dx = p1.X - p0.X;
+                        var c1 = new Point(p0.X + dx / 3.0, p0.Y + tangents[i] * dx / 3.0);
+                        var c2 = new Point(p1.X - dx / 3.0, p1.Y - tangents[i + 1] * dx / 3.0);
+                        ctx.BezierTo(c1, c2, p1, true, true);
+                    }
+                }
+            }
+        }
+        geo.Freeze();
 
-        // 绳子用"逐点采样 + 折线"画，而不是每段一个二次贝塞尔。
-        // 之前每段单独算控制点（midY 加了 Sag），段与段的切线在挂点处不连续，
-        // 看起来就是一段一段的折线，不平滑——这就是"架子与绳子线条不流畅"的来源。
-        // 现在把整条绳按一个统一的曲线函数在 x 上密集采样（每 6px 一个点），
-        // 挂载点处的 y 用 Catmull-Rom 平滑过渡，切线连续，视觉上是一条顺滑的绳。
-        var points = SampleRope(w);
-        if (points.Count < 2) return geo;
-
-        ctx.BeginFigure(points[0], false, false);
-        for (var i = 1; i < points.Count; i++) ctx.LineTo(points[i], true, false);
-
+        _cachedGeometry = geo;
+        _cachedWidth = w;
+        _cachedBounce = _bounceOffset;
+        _cachedPegKey = pegKey;
         return geo;
     }
 
-    /// <summary>
-    /// 按统一曲线采样整条绳：
-    /// 1) 基线与端点固定（两端 EdgeY）；
-    /// 2) 每个挂载点给出它的目标 y（含悬垂下沉）；
-    /// 3) 用 Catmull-Rom 样条穿过这些点，得到切线连续的光滑曲线；
-    /// 4) 以 6px 间隔采样成折线（点足够密，肉眼看不出折角，但比逐段贝塞尔便宜）。
-    /// </summary>
-    private List<Point> SampleRope(double w)
+    private List<Point> BuildOrderedKeys(double w)
     {
-        // 控制点：两端 + 所有挂载点，按 x 排序。
-        var keys = new List<Point>(_pegs.Length + 2) { new Point(0, EdgeY) };
-        keys.AddRange(_pegs.OrderBy(p => p.X));
-        keys.Add(new Point(w, EdgeY));
-
-        // Catmull-Rom 需要首尾各补一个虚拟点（线性外推即可）。
-        var extended = new List<Point>(keys.Count + 2)
+        var keys = new List<Point>(_pegs.Length + 2) { new(0, EdgeY) };
+        foreach (var p in _pegs.OrderBy(p => p.X))
         {
-            new(keys[0].X - (keys[1].X - keys[0].X), 2 * keys[0].Y - keys[1].Y)
-        };
-        extended.AddRange(keys);
-        extended.Add(new Point(
-            keys[^1].X + (keys[^1].X - keys[^2].X),
-            2 * keys[^1].Y - keys[^2].Y));
-
-        const double sampleStep = 6;
-        var result = new List<Point>((int)(w / sampleStep) + 4);
-
-        for (var seg = 0; seg + 3 < extended.Count; seg++)
-        {
-            var p0 = extended[seg];
-            var p1 = extended[seg + 1];
-            var p2 = extended[seg + 2];
-            var p3 = extended[seg + 3];
-
-            // 这一段在 p1..p2 之间；按 x 跨度决定采样数。
-            var span = Math.Max(1, (int)Math.Ceiling((p2.X - p1.X) / sampleStep));
-            for (var s = 0; s < span; s++)
+            if (p.X <= 1.0 || p.X >= w - 1.0) continue;
+            var candidate = new Point(p.X, p.Y + _bounceOffset);
+            if (keys.Count > 1 && Math.Abs(candidate.X - keys[^1].X) < 1.0)
             {
-                var t = s / (double)span;
-                result.Add(CatmullRom(p0, p1, p2, p3, t));
+                // 合并几乎重合的节点，避免斜率分母过小产生尖刺。
+                var prev = keys[^1];
+                keys[^1] = new Point((prev.X + candidate.X) * 0.5, Math.Max(prev.Y, candidate.Y));
+            }
+            else
+            {
+                keys.Add(candidate);
+            }
+        }
+        keys.Add(new Point(w, EdgeY));
+        return keys;
+    }
+
+    /// <summary>
+    /// Fritsch–Carlson 保单调三次埃尔米特切线计算，确保非均匀间距下绳弧顺滑自然、无鼓包反翘。
+    /// </summary>
+    private static double[] ComputeMonotoneTangents(IReadOnlyList<Point> keys)
+    {
+        var n = keys.Count;
+        var m = new double[n];
+        var d = new double[n - 1];
+
+        for (var i = 0; i < n - 1; i++)
+        {
+            var dx = keys[i + 1].X - keys[i].X;
+            d[i] = dx > 1e-6 ? (keys[i + 1].Y - keys[i].Y) / dx : 0.0;
+        }
+
+        m[0] = d[0];
+        m[n - 1] = d[n - 2];
+
+        for (var i = 1; i < n - 1; i++)
+        {
+            if (d[i - 1] * d[i] <= 0)
+            {
+                m[i] = 0.0;
+            }
+            else
+            {
+                m[i] = (d[i - 1] + d[i]) * 0.5;
             }
         }
 
-        result.Add(extended[^2]);   // 收尾到右端点
-        return result;
+        for (var i = 0; i < n - 1; i++)
+        {
+            if (Math.Abs(d[i]) < 1e-9)
+            {
+                m[i] = 0.0;
+                m[i + 1] = 0.0;
+                continue;
+            }
+
+            var a = m[i] / d[i];
+            var b = m[i + 1] / d[i];
+            var s = a * a + b * b;
+            if (s > 9.0)
+            {
+                var tau = 3.0 / Math.Sqrt(s);
+                m[i] = tau * a * d[i];
+                m[i + 1] = tau * b * d[i];
+            }
+        }
+
+        return m;
     }
 
-    /// <summary>标准 Catmull-Rom 样条公式（张力 0.5）。</summary>
-    private static Point CatmullRom(Point p0, Point p1, Point p2, Point p3, double t)
+    private string BuildPegKey()
     {
-        var t2 = t * t;
-        var t3 = t2 * t;
-
-        var x = 0.5 * ((2 * p1.X) + (-p0.X + p2.X) * t
-            + (2 * p0.X - 5 * p1.X + 4 * p2.X - p3.X) * t2
-            + (-p0.X + 3 * p1.X - 3 * p2.X + p3.X) * t3);
-
-        var y = 0.5 * ((2 * p1.Y) + (-p0.Y + p2.Y) * t
-            + (2 * p0.Y - 5 * p1.Y + 4 * p2.Y - p3.Y) * t2
-            + (-p0.Y + 3 * p1.Y - 3 * p2.Y + p3.Y) * t3);
-
-        return new Point(x, y);
+        if (_pegs.Length == 0) return string.Empty;
+        return string.Join(";", _pegs.Select(p => $"{p.X:0.#},{p.Y:0.#}"));
     }
 
     private static Pen CreatePen(Color color, double thickness)
     {
         var brush = new SolidColorBrush(color);
         brush.Freeze();
-        var pen = new Pen(brush, thickness);
+        var pen = new Pen(brush, thickness)
+        {
+            StartLineCap = PenLineCap.Round,
+            EndLineCap = PenLineCap.Round,
+            LineJoin = PenLineJoin.Round,
+        };
         pen.Freeze();
         return pen;
     }

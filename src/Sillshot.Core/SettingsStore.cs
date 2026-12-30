@@ -42,7 +42,48 @@ public static class SettingsStore
 
     public static string GetDefaultPath() => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+        "Pixline", "settings.json");
+
+    public static string GetLegacyDefaultPath() => Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
         "Sillshot", "settings.json");
+
+    /// <summary>
+    /// 从旧版 %APPDATA%\Sillshot\settings.json 无损迁移至新版 %APPDATA%\Pixline\settings.json。
+    /// 仅在目标不存在且旧文件存在时执行，保留旧文件不删；失败静默返回 false。
+    /// </summary>
+    public static bool MigrateDefaultIfNeeded() =>
+        MigrateIfNeeded(GetDefaultPath(), GetLegacyDefaultPath());
+
+    public static bool MigrateIfNeeded(string targetPath, string legacyPath)
+    {
+        try
+        {
+            if (string.IsNullOrWhiteSpace(targetPath) || string.IsNullOrWhiteSpace(legacyPath))
+                return false;
+            if (File.Exists(targetPath) || !File.Exists(legacyPath))
+                return false;
+
+            var dir = Path.GetDirectoryName(targetPath);
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+
+            var tmp = $"{targetPath}.{Guid.NewGuid():N}.tmp";
+            try
+            {
+                File.Copy(legacyPath, tmp, overwrite: true);
+                File.Move(tmp, targetPath, overwrite: false);
+                return true;
+            }
+            finally
+            {
+                try { File.Delete(tmp); } catch { }
+            }
+        }
+        catch
+        {
+            return false;
+        }
+    }
 
     /// <summary>
     /// 复制一份设置并应用一处修改（v1.0）。

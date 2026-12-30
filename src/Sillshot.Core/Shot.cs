@@ -60,7 +60,15 @@ public sealed class Shot
 
     // 条目种类：Image 为截图，Text 为文本卡片。
     public ShotKind Kind { get; init; } = ShotKind.Image;
-    public string? Text { get; init; }
+    public string? Text { get; internal set; }
+
+    /// <summary>便笺独立配色标识（仅新增或用户手动更改时确定，不会随刷新随机变动）。</summary>
+    public string? NoteColorKey { get; set; }
+
+    /// <summary>是否为手动指定的便笺颜色（手动优先高于自动配色）。</summary>
+    public bool NoteColorManual { get; set; }
+
+    internal void SwapTextInternal(string text) => Text = text;
 
     // 智能缓存模式下原图内存由 MediaAssetManager 统一管理，此处归零避免 ShotStore 旧预算提前误删。
     public long ApproxBytes => Kind != ShotKind.Image

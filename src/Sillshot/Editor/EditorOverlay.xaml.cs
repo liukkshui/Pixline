@@ -3598,7 +3598,7 @@ public partial class EditorOverlay : Window
         try
         {
             var baked = _annotations.Count == 0 ? _source : AnnotationRenderer.Bake(_source, _annotations.Snapshot());
-            if (Sillshot.UI.AssetViewer.Save(this, ScaleDown(baked, OutputScale), null, $"窗拍-{DateTime.Now:yyyyMMdd-HHmmss}.png")) Status.Text = "已保存 PNG";
+            if (Sillshot.UI.AssetViewer.Save(this, ScaleDown(baked, OutputScale), null, $"轻幕-{DateTime.Now:yyyyMMdd-HHmmss}.png")) Status.Text = "已保存 PNG";
         }
         catch (Exception ex) { Log.Error("保存成品失败",ex); Status.Text="无法生成图片"; }
     }

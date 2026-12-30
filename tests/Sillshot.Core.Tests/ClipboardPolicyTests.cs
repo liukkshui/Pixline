@@ -153,4 +153,79 @@ public class ClipboardPolicyTests
         // 同一原始长文本 3s 内再出现：截断结果相同，应判重。
         Assert.Null(policy.Evaluate(longText, DateTime.MinValue));
     }
+
+    [Fact]
+    public void ImageSuppressesSameSelfSignatureWithinWindow()
+    {
+        var clock = new FakeClock();
+        var policy = NewPolicy(clock);
+        var until = clock.Now.AddSeconds(4);
+        Assert.False(policy.EvaluateImage(0xAA11UL, 800, 600, until, 0xAA11UL, previousStillOnLine: false));
+    }
+
+    [Fact]
+    public void ImageAllowsDifferentExternalImageDuringSelfSuppressWindow()
+    {
+        var clock = new FakeClock();
+        var policy = NewPolicy(clock);
+        var until = clock.Now.AddSeconds(4);
+        Assert.True(policy.EvaluateImage(0xBB22UL, 800, 600, until, 0xAA11UL, previousStillOnLine: false));
+    }
+
+    [Fact]
+    public void ImageDedupeBlocksSameWhileOnLineWithinWindow()
+    {
+        var clock = new FakeClock();
+        var policy = NewPolicy(clock);
+        Assert.True(policy.EvaluateImage(0xCC33UL, 400, 300, DateTime.MinValue, 0, previousStillOnLine: false));
+        clock.Advance(TimeSpan.FromSeconds(2));
+        Assert.False(policy.EvaluateImage(0xCC33UL, 400, 300, DateTime.MinValue, 0, previousStillOnLine: true));
+    }
+
+    [Fact]
+    public void ImageAllowsRecopyImmediatelyAfterRemovedFromLine()
+    {
+        var clock = new FakeClock();
+        var policy = NewPolicy(clock);
+        Assert.True(policy.EvaluateImage(0xDD44UL, 400, 300, DateTime.MinValue, 0, previousStillOnLine: false));
+        clock.Advance(TimeSpan.FromSeconds(1));
+        Assert.True(policy.EvaluateImage(0xDD44UL, 400, 300, DateTime.MinValue, 0, previousStillOnLine: false));
+    }
+
+    [Fact]
+    public void ImageAllowsRecopyAfterDedupeWindowExpires()
+    {
+        var clock = new FakeClock();
+        var policy = NewPolicy(clock);
+        Assert.True(policy.EvaluateImage(0xEE55UL, 400, 300, DateTime.MinValue, 0, previousStillOnLine: false));
+        clock.Advance(TimeSpan.FromSeconds(5));
+        Assert.True(policy.EvaluateImage(0xEE55UL, 400, 300, DateTime.MinValue, 0, previousStillOnLine: true));
+    }
+
+    [Theory]
+    [InlineData(15, 100)]
+    [InlineData(100, 15)]
+    [InlineData(0, 0)]
+    public void ImageRejectsTinyIcons(int w, int h)
+    {
+        var clock = new FakeClock();
+        var policy = NewPolicy(clock);
+        Assert.False(policy.EvaluateImage(0x1234UL, w, h, DateTime.MinValue, 0, previousStillOnLine: false));
+    }
+
+    [Fact]
+    public void SelectClipboardImageFilesAcceptsPureImagesAndRejectsMixed()
+    {
+        var pure = ImageFileFilter.SelectClipboardImageFiles(
+            [@"C:\a.png", @"C:\b.JPG", @"C:\a.png", @"C:\c.webp", @"C:\d.png", @"C:\e.bmp", @"C:\f.gif", @"C:\g.jpeg"],
+            maxCount: 6);
+        Assert.Equal(6, pure.Count);
+        Assert.Equal(@"C:\a.png", pure[0]);
+        Assert.Equal(@"C:\b.JPG", pure[1]);
+
+        var mixed = ImageFileFilter.SelectClipboardImageFiles([@"C:\a.png", @"C:\doc.pdf"]);
+        Assert.Empty(mixed);
+
+        Assert.Empty(ImageFileFilter.SelectClipboardImageFiles([]));
+    }
 }

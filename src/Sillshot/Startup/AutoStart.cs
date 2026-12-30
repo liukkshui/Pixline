@@ -14,7 +14,8 @@ public static class AutoStart
 {
     private const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
     private const string StartupApprovedKey = @"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
-    private const string ValueName = "Sillshot";
+    private const string ValueName = "Pixline";
+    private const string LegacyValueName = "Sillshot";
 
     /// <summary>Windows StartupApproved 表示「已启用」的 12 字节标志。</summary>
     private static readonly byte[] ApprovedEnabledBytes = { 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
@@ -96,6 +97,7 @@ public static class AutoStart
 
             using var key = OpenRunKey(writable: false);
             var current = key?.GetValue(ValueName) as string;
+            var legacyCurrent = key?.GetValue(LegacyValueName) as string;
             var registered = string.IsNullOrWhiteSpace(current) ? null : ExtractExecutablePath(current);
             var approved = IsApprovedEnabled();
 
@@ -105,10 +107,17 @@ public static class AutoStart
                                   string.Equals(Path.GetFullPath(registered), Path.GetFullPath(exe), StringComparison.OrdinalIgnoreCase);
                 var fileExists = registered is not null && File.Exists(registered);
 
-                if (pathMatches && fileExists && approved) return;
+                if (pathMatches && fileExists && approved && legacyCurrent is null) return;
 
                 Log.Info($"同步开机自启：注册表=\"{registered ?? "(无)"}\" 文件存在={fileExists} 允许={approved} → 校正为 \"{exe}\"");
                 if (!SetEnabled(true)) Log.Error("开机自启同步失败，下次开机可能无法正常启动");
+                return;
+            }
+
+            if (registered is null && !string.IsNullOrWhiteSpace(legacyCurrent))
+            {
+                Log.Info($"检测到旧版 {LegacyValueName} 开机自启项，自动迁移为 {ValueName} → \"{exe}\"");
+                if (!SetEnabled(true)) Log.Error("旧版自启项迁移失败");
                 return;
             }
 
@@ -153,6 +162,7 @@ public static class AutoStart
                     return false;
                 }
                 key.SetValue(ValueName, $"\"{exe}\" {MinimizedArg}", RegistryValueKind.String);
+                key.DeleteValue(LegacyValueName, throwOnMissingValue: false);
 
                 // 若任务管理器 StartupApproved 中曾把本项标为禁用，启用时一并恢复为允许状态
                 try
@@ -163,6 +173,7 @@ public static class AutoStart
                         approvedKey.SetValue(ValueName, ApprovedEnabledBytes, RegistryValueKind.Binary);
                         Log.Info("已清除 StartupApproved 中的禁用标记");
                     }
+                    approvedKey?.DeleteValue(LegacyValueName, throwOnMissingValue: false);
                 }
                 catch (Exception ex)
                 {
@@ -172,6 +183,7 @@ public static class AutoStart
             else
             {
                 key.DeleteValue(ValueName, throwOnMissingValue: false);
+                key.DeleteValue(LegacyValueName, throwOnMissingValue: false);
             }
             return true;
         }

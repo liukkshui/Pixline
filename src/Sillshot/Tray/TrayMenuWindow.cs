@@ -159,7 +159,7 @@ internal sealed class TrayMenuWindow : Window
 
         var title = new TextBlock
         {
-            Text = "窗拍",
+            Text = "轻幕",
             FontSize = 12.5,
             FontWeight = FontWeights.SemiBold,
             Foreground = new SolidColorBrush(Color.FromRgb(0x1D, 0x1D, 0x1F)),

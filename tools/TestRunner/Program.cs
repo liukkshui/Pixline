@@ -131,7 +131,7 @@ internal static class Program
                     }
                 }
 
-                c.Method.Invoke(instance, c.Args);
+                if (c.Method.Invoke(instance, c.Args) is System.Threading.Tasks.Task task) task.GetAwaiter().GetResult();
                 passed++;
             }
             catch (TargetInvocationException tie)

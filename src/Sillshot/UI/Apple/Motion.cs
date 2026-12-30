@@ -77,7 +77,10 @@ public static class Motion
     /// 系统设置变更通知：这个属性是 WPF 维护的，会在设置变化时刷新，
     /// 每次做动画时现读一次就够，不用缓存，也不会出现"读过一次就过期"。
     /// </summary>
-    public static bool Reduced => !SystemParameters.ClientAreaAnimation;
+    /// <summary>用户设置中的「动态效果」开关（设置页控制，与系统减少动画共同生效）。</summary>
+    public static bool DynamicEffectsEnabled { get; set; } = true;
+
+    public static bool Reduced => !SystemParameters.ClientAreaAnimation || !DynamicEffectsEnabled;
 
     /// <summary>
     /// 按系统偏好给时长打折扣：减少动画时把 120ms 以上的过渡压到 60ms，

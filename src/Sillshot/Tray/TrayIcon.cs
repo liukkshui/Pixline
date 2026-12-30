@@ -43,7 +43,7 @@ public sealed class TrayIcon : IDisposable
         _icon = new NotifyIcon
         {
             Icon = _ownedIcon,
-            Text = "Sillshot 窗拍",
+            Text = "轻幕 Pixline",
             Visible = false,
             ContextMenuStrip = null,
         };
@@ -52,7 +52,7 @@ public sealed class TrayIcon : IDisposable
         _taskbarCreatedMsg = NativeMethods.RegisterWindowMessage("TaskbarCreated");
         try
         {
-            _taskbarSink = new HwndSource(new HwndSourceParameters("SillshotTaskbarSink")
+            _taskbarSink = new HwndSource(new HwndSourceParameters("PixlineTaskbarSink")
             {
                 Width = 1,
                 Height = 1,

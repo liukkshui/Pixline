@@ -203,4 +203,75 @@ public class SettingsStoreTests
         }
         finally { File.Delete(path); }
     }
+
+    [Fact]
+    public void NoteColorAndDynamicEffectsDefaultForLegacyAndRoundTrip()
+    {
+        var path = Path.Combine(Path.GetTempPath(), $"hl-v1283-{Guid.NewGuid():N}.json");
+        try
+        {
+            // 旧配置缺少新字段时使用合理默认值
+            File.WriteAllText(path, "{}");
+            var legacy = SettingsStore.Load(path);
+            Assert.Equal(NoteColorModeValue.Auto, legacy.NoteColorMode);
+            Assert.Equal(NotePalette.Butter, legacy.FixedNoteColor);
+            Assert.True(legacy.EnableDynamicEffects);
+
+            var updated = SettingsStore.CloneWith(legacy, s =>
+            {
+                s.NoteColorMode = NoteColorModeValue.Fixed;
+                s.FixedNoteColor = NotePalette.Mint;
+                s.EnableDynamicEffects = false;
+            });
+            SettingsStore.Save(updated, path);
+
+            var reloaded = SettingsStore.Load(path);
+            Assert.Equal(NoteColorModeValue.Fixed, reloaded.NoteColorMode);
+            Assert.Equal(NotePalette.Mint, reloaded.FixedNoteColor);
+            Assert.False(reloaded.EnableDynamicEffects);
+        }
+        finally { File.Delete(path); }
+    }
+
+    [Fact]
+    public void DefaultPathsUsePixlineAndLegacySillshot()
+    {
+        var current = SettingsStore.GetDefaultPath();
+        var legacy = SettingsStore.GetLegacyDefaultPath();
+        Assert.EndsWith(Path.Combine("Pixline", "settings.json"), current);
+        Assert.EndsWith(Path.Combine("Sillshot", "settings.json"), legacy);
+    }
+
+    [Fact]
+    public void MigrateIfNeededCopiesLegacySettingsWithoutOverwritingTarget()
+    {
+        var root = Path.Combine(Path.GetTempPath(), $"pixline-migrate-{Guid.NewGuid():N}");
+        var legacyPath = Path.Combine(root, "Sillshot", "settings.json");
+        var targetPath = Path.Combine(root, "Pixline", "settings.json");
+        try
+        {
+            // 1. 旧文件不存在时不创建空文件
+            Assert.False(SettingsStore.MigrateIfNeeded(targetPath, legacyPath));
+            Assert.False(File.Exists(targetPath));
+
+            // 2. 目标不存在、旧文件存在时无损迁移且保留原文件
+            SettingsStore.Save(new AppSettings { HotkeyCapture = "Ctrl+Alt+Z", NoteColorMode = NoteColorModeValue.Fixed, FixedNoteColor = NotePalette.Lavender }, legacyPath);
+            Assert.True(SettingsStore.MigrateIfNeeded(targetPath, legacyPath));
+            Assert.True(File.Exists(legacyPath));
+            Assert.True(File.Exists(targetPath));
+            var migrated = SettingsStore.Load(targetPath);
+            Assert.Equal("Ctrl+Alt+Z", migrated.HotkeyCapture);
+            Assert.Equal(NoteColorModeValue.Fixed, migrated.NoteColorMode);
+            Assert.Equal(NotePalette.Lavender, migrated.FixedNoteColor);
+
+            // 3. 目标已存在时不覆盖新配置
+            SettingsStore.Save(new AppSettings { HotkeyCapture = "Alt+Q" }, targetPath);
+            Assert.False(SettingsStore.MigrateIfNeeded(targetPath, legacyPath));
+            Assert.Equal("Alt+Q", SettingsStore.Load(targetPath).HotkeyCapture);
+        }
+        finally
+        {
+            try { if (Directory.Exists(root)) Directory.Delete(root, recursive: true); } catch { }
+        }
+    }
 }

@@ -156,6 +156,7 @@ public partial class PegView : UserControl
     {
         if (_isSelected == selected) return;
         _isSelected = selected;
+        ClipControl.IsSelected = selected;
         PaintSelection();
     }
 
@@ -213,10 +214,10 @@ public partial class PegView : UserControl
     {
         get
         {
-            // 文本便笺走 NoteFrame（Frame 折叠且未设尺寸）。返回其上沿与宽带，便于动画/命中一致。
+            // 文本便笺走 NoteCard。
             if (Shot.Kind == ShotKind.Text)
             {
-                return new Rect((Width - NoteFrame.Width) / 2, FrameTop, NoteFrame.Width, NoteFrame.Height);
+                return new Rect((Width - NoteCard.Width) / 2, FrameTop, NoteCard.Width, NoteCard.Height);
             }
 
             return new Rect((Width - Frame.Width) / 2, FrameTop, Frame.Width, Frame.Height);
@@ -304,8 +305,8 @@ public partial class PegView : UserControl
     public PegView(Shot shot, ShotStore store, bool allowTempFiles, PegOptions? options = null)
     {
         InitializeComponent();
-        Unloaded += (_,_) => _pan?.Reset();
-        IsVisibleChanged += (_,_) => { if (!IsVisible) _pan?.Reset(); };
+        Unloaded += (_, _) => { _pan?.Reset(); NoteCard.ResetPan(); ClipControl.StopAnimations(); _copiedTimer?.Stop(); };
+        IsVisibleChanged += (_, _) => { if (!IsVisible) { _pan?.Reset(); NoteCard.ResetPan(); ClipControl.StopAnimations(); } };
         Shot = shot;
         _shotId = shot.Id;
         _store = store;
@@ -319,34 +320,27 @@ public partial class PegView : UserControl
         };
         _longPress.Tick += OnLongPressTick;
 
-        // 文本便笺：换一张便笺卡片（胶带+黄底+截断文字），不走图片相框。
+        // 文本便笺：新版干净纸张 + 真实右下角折角 + 六色配色 + 长文本渐隐浏览。
         if (shot.Kind == ShotKind.Text)
         {
             Frame.Visibility = Visibility.Collapsed;
-            NoteFrame.Visibility = Visibility.Visible;
+            NoteCard.Visibility = Visibility.Visible;
 
-            // 便笺尺寸与字体全部来自设置：字号 11 比旧的 12 小一档，配上 160×120 的卡片，
-            // 两行预览还能看清，又不会在屏顶占掉一大块。
-            NoteFrame.Width = NoteWidth;
-            NoteFrame.Height = NoteHeight;
-            NoteTypography.Apply(
-                NoteText,
+            NoteCard.Width = NoteWidth;
+            NoteCard.Height = NoteHeight;
+            NoteCard.OverflowChanged += () => HasPanPreview = NoteCard.IsOverflow;
+            NoteCard.SetColor(shot.NoteColorKey);
+            NoteCard.SetContent(
                 shot.Text ?? string.Empty,
                 _options.FontFamily,
                 _options.FontSize,
                 _options.Bold ? FontWeights.Bold : FontWeights.Normal,
-                _options.Italic ? FontStyles.Italic : FontStyles.Normal,
-                enforceLineHeight: true);
-            // 文字区最大高度 = 便笺高 - 顶部胶带 16 - 上下留白，超出就省略号截断（便笺不滚动）。
-            NoteText.MaxHeight = NoteHeight - 16 - 8;
-            Width = NoteWidth;
-            // 与图片相框同一套高度预算：顶 18 + 便笺 120 + 底 24 = 162。
+                _options.Italic ? FontStyles.Italic : FontStyles.Normal);
+            HasPanPreview = NoteCard.IsOverflow;
+            Width = NoteWidth + ShadowSide * 2;
             Height = FrameTop + NoteHeight + ShadowBottom;
 
-            // 夹子/便笺配色与图片相框同一套逻辑（明暗/灰设置一致）。
             RefreshPinned();
-
-            // 旋转轴 = 夹子中心（绳子穿过的位置），否则摆动时夹子会从绳子上滑开。
             Body.RenderTransformOrigin = new Point(0.5, (ClipTop + ClipHeight / 2) / Height);
             return;
         }
@@ -478,9 +472,15 @@ public partial class PegView : UserControl
     /// 渲染成约 1.5px 的浅色线，横贯照片顶部，看起来像"一条高光带"。
     /// 圆角裁剪已经把四角收进框内，不需要描边来界定边缘。
     /// </summary>
+    private int _stackCount;
+    private bool _lastPinnedVisual;
+    private bool _hasPinnedVisual;
+    private DispatcherTimer? _copiedTimer;
+    internal MetalClipControl ClipElement => ClipControl;
+
+    /// <summary>同步夹子状态与便笺色彩/内容（钉住用香槟金、图集用石墨灰数字夹，永不被绳子自动色覆盖）。</summary>
     public void RefreshPinned()
     {
-        // 用 AssetId + ImageRevision 判变，绝不触碰 Shot.Image，防止把已落盘的原图拉回内存。
         if (Shot.Kind == ShotKind.Image)
         {
             if (Shot.Asset is not null)
@@ -493,96 +493,69 @@ public partial class PegView : UserControl
                 ApplyImageGeometry(Shot);
             }
         }
-
-        // v1.2.6：组内成员的 Pinned 是内部实现（防容量淘汰把组拆散），不是用户主动表达，
-        // 不该每张都挂一只橙色夹子——组本身已经是一个视觉单位。脱离组后才恢复钉住色。
-        if (Shot.Pinned && Shot.GroupId is null)
+        else if (Shot.Kind == ShotKind.Text)
         {
-            ClipRing.Background = PinnedClip;
-            UpdateCountInk();
-            ClipRing.BorderBrush = PinnedClip;
-            ClipRing.BorderThickness = new Thickness(1);
-            return;
+            if (!string.Equals(NoteCard.ColorKey, Shot.NoteColorKey, StringComparison.OrdinalIgnoreCase))
+                NoteCard.SetColor(Shot.NoteColorKey);
+            NoteCard.SetContent(
+                Shot.Text ?? string.Empty,
+                _options.FontFamily,
+                _options.FontSize,
+                _options.Bold ? FontWeights.Bold : FontWeights.Normal,
+                _options.Italic ? FontStyles.Italic : FontStyles.Normal);
+            HasPanPreview = NoteCard.IsOverflow;
         }
 
-        switch (_tone)
-        {
-            case LineTone.Grey:
-                // 深灰主体 + 浅灰描边：浅背景靠描边、深背景靠主体，两边都有轮廓。
-                ClipRing.Background = GreyClip;
-                ClipRing.BorderBrush = GreyClipEdge;
-                ClipRing.BorderThickness = new Thickness(1);
-                break;
+        ClipControl.RopeTone = _tone;
+        var isPinnedVisual = Shot.Pinned && Shot.GroupId is null && _stackCount < 2;
+        var targetTone = _stackCount >= 2
+            ? MetalClipTone.StackedGraphite
+            : isPinnedVisual
+                ? MetalClipTone.PinnedGold
+                : MetalClipTone.NormalSilver;
 
-            default:
-                ClipRing.Background = _useLightForeground ? LightClip : DarkClip;
-                ClipRing.BorderBrush = _useLightForeground ? LightFrameBrush : DarkFrameBrush;
-                ClipRing.BorderThickness = new Thickness(1);
-                break;
-        }
-        UpdateCountInk();
+        var animate = _hasPinnedVisual && _lastPinnedVisual != isPinnedVisual && _stackCount < 2;
+        ClipControl.SetToneAnimated(targetTone, animate);
+        _lastPinnedVisual = isPinnedVisual;
+        _hasPinnedVisual = true;
     }
 
-    private TextBlock? _countText;
     private Border? _cardPad, _clipPad;
     internal const double HitPad = 4;
-
-    private void UpdateCountInk()
-    {
-        if (_countText == null || ClipRing.Background is not SolidColorBrush brush) return;
-        var c = brush.Color;
-        double luminance = .2126*c.ScR + .7152*c.ScG + .0722*c.ScB;
-        _countText.Foreground = luminance > .179 ? Brushes.Black : Brushes.White;
-    }
 
     // Alpha 1 keeps the extra hit area reachable in a layered Windows window.
     private Border AddHitPad()
     {
         var pad = new Border
         {
-            Background = Freeze(new SolidColorBrush(Color.FromArgb(1,0,0,0))),
+            Background = Freeze(new SolidColorBrush(Color.FromArgb(1, 0, 0, 0))),
             HorizontalAlignment = HorizontalAlignment.Center,
             VerticalAlignment = VerticalAlignment.Top,
             IsHitTestVisible = false
         };
-        Body.Children.Insert(0,pad);
+        Body.Children.Insert(0, pad);
         return pad;
     }
 
     internal void SetStackCount(int count, bool collapsed)
     {
-        if (count >= 2)
-        {
-            _countText ??= new TextBlock
-            {
-                FontFamily = new FontFamily("Segoe UI"), FontSize = 12,
-                FontWeight = FontWeights.SemiBold, HorizontalAlignment = HorizontalAlignment.Center,
-                VerticalAlignment = VerticalAlignment.Center, IsHitTestVisible = false
-            };
-            _countText.Text = count > 99 ? "99+" : count.ToString();
-            ClipRing.Child = _countText;
-            ClipRing.Width = count < 10 ? 20 : count < 100 ? 26 : 34;
-            UpdateCountInk();
-        }
-        else
-        {
-            ClipRing.Child = null;
-            ClipRing.Width = 14;
-        }
+        _stackCount = Math.Max(0, count);
+        ClipControl.StackCount = _stackCount;
+        RefreshPinned();
 
         if (collapsed)
         {
             _cardPad ??= AddHitPad();
-            _cardPad.Margin = new Thickness(0,FrameTop-HitPad,0,0);
-            _cardPad.Width = FrameBounds.Width + 2*HitPad;
-            _cardPad.Height = FrameBounds.Height + 2*HitPad;
+            _cardPad.Margin = new Thickness(0, FrameTop - HitPad, 0, 0);
+            _cardPad.Width = FrameBounds.Width + 2 * HitPad;
+            _cardPad.Height = FrameBounds.Height + 2 * HitPad;
             _cardPad.Visibility = Visibility.Visible;
             if (count >= 2)
             {
                 _clipPad ??= AddHitPad();
-                _clipPad.Margin = new Thickness(0,ClipTop-HitPad,0,0);
-                _clipPad.Width = ClipRing.Width + 2*HitPad;
-                _clipPad.Height = ClipHeight + 2*HitPad;
+                _clipPad.Margin = new Thickness(0, ClipTop - HitPad, 0, 0);
+                _clipPad.Width = ClipControl.Width + 2 * HitPad;
+                _clipPad.Height = ClipHeight + 2 * HitPad;
                 _clipPad.Visibility = Visibility.Visible;
             }
         }
@@ -590,24 +563,67 @@ public partial class PegView : UserControl
         if (count < 2 && _clipPad != null) _clipPad.Visibility = Visibility.Collapsed;
     }
 
+    internal void PlayClipPinch(double peakDeg = 6.0, int durationMs = 155) =>
+        ClipControl.PlayPinch(peakDeg, durationMs);
+
     internal bool StackContains(UIElement host, Point point)
     {
-        var p = host.TranslatePoint(point,Body);
+        var p = host.TranslatePoint(point, Body);
         var card = FrameBounds;
-        card.Inflate(HitPad,HitPad);
+        card.Inflate(HitPad, HitPad);
         if (card.Contains(p)) return true;
-        if (ClipRing.Visibility != Visibility.Visible) return false;
-        var clip = new Rect((Width-ClipRing.Width)/2,ClipTop,ClipRing.Width,ClipHeight);
-        clip.Inflate(HitPad,HitPad);
+        if (ClipControl.Visibility != Visibility.Visible) return false;
+        var clip = new Rect((Width - ClipControl.Width) / 2, ClipTop, ClipControl.Width, ClipHeight);
+        clip.Inflate(HitPad, HitPad);
         return clip.Contains(p);
+    }
+
+    private void ShowCopiedFeedback()
+    {
+        CopiedBadge.Visibility = Visibility.Visible;
+        if (UI.Apple.Motion.Reduced)
+        {
+            CopiedBadge.Opacity = 1;
+        }
+        else
+        {
+            CopiedBadge.BeginAnimation(OpacityProperty, new DoubleAnimation(0, 1, UI.Apple.Motion.Dur(120)));
+        }
+
+        _copiedTimer ??= new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1050) };
+        _copiedTimer.Stop();
+        _copiedTimer.Tick -= HideCopiedFeedback;
+        _copiedTimer.Tick += HideCopiedFeedback;
+        _copiedTimer.Start();
+    }
+
+    private void HideCopiedFeedback(object? sender, EventArgs e)
+    {
+        _copiedTimer?.Stop();
+        if (UI.Apple.Motion.Reduced)
+        {
+            CopiedBadge.Opacity = 0;
+            CopiedBadge.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        var fadeOut = new DoubleAnimation(1, 0, UI.Apple.Motion.Dur(180));
+        fadeOut.Completed += (_, _) =>
+        {
+            CopiedBadge.BeginAnimation(OpacityProperty, null);
+            CopiedBadge.Opacity = 0;
+            CopiedBadge.Visibility = Visibility.Collapsed;
+        };
+        CopiedBadge.BeginAnimation(OpacityProperty, fadeOut);
     }
 
     // ---------------- 手势 ----------------
 
     // v1.2.6 悬停预览：进入 140 ms 放大到 1.035，离开 180 ms 回落（进入快、离开从容）。
     // 按下再乘 0.97 —— 反馈必须在按下当帧，不等抬起。
-    private const double HoverScaleUp = 1.035;
-    private const double PressScaleDown = 0.97;
+    private const double HoverScaleUp = 1.028;
+    private const double PressScaleDown = 0.98;
+    private const double HoverLiftDip = -2.0;
     private const int HoverInMs = 140;
     private const int HoverOutMs = 180;
     private const int PressMs = 90;
@@ -615,22 +631,24 @@ public partial class PegView : UserControl
     private bool _hovered;
     private bool _pressDown;
 
-    /// <summary>
-    /// 按当前 hover / 按下状态重设缩放目标。
-    /// 用 <see cref="DoubleAnimation"/> 不带 From —— 它天然从**当前屏幕值**起算，
-    /// 所以来回扫指针、动画中途被打断都不会跳变（Apple 的可中断要求）。
-    /// </summary>
     private void ApplyHoverScale(int ms)
     {
         var target = (_hovered ? HoverScaleUp : 1.0) * (_pressDown ? PressScaleDown : 1.0);
-        // 减少动画模式下 120ms 以上的过渡压到 60ms（按下/悬停的即时反馈不动）。
+        var liftTarget = _hovered ? HoverLiftDip : 0.0;
         var anim = new DoubleAnimation(target, UI.Apple.Motion.Dur(ms))
+        {
+            EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut },
+            FillBehavior = FillBehavior.HoldEnd,
+        };
+        var liftAnim = new DoubleAnimation(liftTarget, UI.Apple.Motion.Dur(ms))
         {
             EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut },
             FillBehavior = FillBehavior.HoldEnd,
         };
         HoverScale.BeginAnimation(ScaleTransform.ScaleXProperty, anim);
         HoverScale.BeginAnimation(ScaleTransform.ScaleYProperty, anim);
+        HoverLift.BeginAnimation(TranslateTransform.YProperty, liftAnim);
+        ClipControl.IsHovered = _hovered;
     }
 
     protected override void OnMouseEnter(MouseEventArgs e)
@@ -733,8 +751,16 @@ public partial class PegView : UserControl
 
             // 按下期间 store 可能已经把它淘汰：按 id 重新取，取不到就安静作罢。
             if (!TryResolveShot(out var shot)) return;
-            var effects = ShotDragService.Drag(this, shot.Id, _store, allowTempFile: _allowTempFiles);
-            if (effects != DragDropEffects.None) DraggedOut?.Invoke(shot.Id, effects);
+            ClipControl.AnimateOpenTo(6.5, 110);
+            try
+            {
+                var effects = ShotDragService.Drag(this, shot.Id, _store, allowTempFile: _allowTempFiles);
+                if (effects != DragDropEffects.None) DraggedOut?.Invoke(shot.Id, effects);
+            }
+            finally
+            {
+                ClipControl.AnimateOpenTo(0, 140);
+            }
         }
         catch (Exception ex)
         {
@@ -838,6 +864,7 @@ public partial class PegView : UserControl
         }
 
         Log.Info($"单击复制成功 shot={shot.Id} {full.PixelWidth}x{full.PixelHeight}");
+        ShowCopiedFeedback();
     }
 
     /// <summary>单击复制便笺文本回剪贴板。</summary>
@@ -853,6 +880,7 @@ public partial class PegView : UserControl
         }
 
         Log.Info($"单击复制文本成功 shot={shot.Id} 长度={text.Length}");
+        ShowCopiedFeedback();
     }
 
     /// <summary>双击文本便笺：只读窗口显示全文。</summary>
@@ -987,8 +1015,21 @@ public partial class PegView : UserControl
     {
         if (!TryResolveShot(out _)) return;
 
-        _store.Remove(_shotId);
-        Log.Info($"从菜单移除截图 shot={_shotId}，可撤销={_store.CanUndo}");
+        ClipControl.AnimateOpenTo(6.5, 100);
+        if (UI.Apple.Motion.Reduced)
+        {
+            _store.Remove(_shotId);
+            Log.Info($"从菜单移除截图 shot={_shotId}，可撤销={_store.CanUndo}");
+            return;
+        }
+
+        var fade = new DoubleAnimation(1, 0, UI.Apple.Motion.Dur(130));
+        fade.Completed += (_, _) =>
+        {
+            _store.Remove(_shotId);
+            Log.Info($"从菜单移除截图 shot={_shotId}，可撤销={_store.CanUndo}");
+        };
+        BeginAnimation(OpacityProperty, fade);
     }
 
     private void ShowMenu()
@@ -1051,12 +1092,57 @@ public partial class PegView : UserControl
             var pinItem = new MenuItem { Header = shot.Pinned ? "取消钉住" : "钉住" };
             pinItem.Click += (_, _) => TogglePinned();
 
-            // v0.3.5：编辑标注。只对图片条目有意义（便笺没有位图可画）。
+            // v0.3.5：编辑标注（图片）；便笺则提供紧凑圆形「便笺颜色」色块选择器。
             if (shot.Kind == ShotKind.Image)
             {
                 var editItem = new MenuItem { Header = "编辑标注…" };
                 editItem.Click += (_, _) => EditAnnotations();
                 menu.Items.Add(editItem);
+                menu.Items.Add(new Separator());
+            }
+            else if (shot.Kind == ShotKind.Text)
+            {
+                var colorRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(4, 2, 4, 2) };
+                foreach (var scheme in NotePalette.All)
+                {
+                    var isCurrent = string.Equals(NotePalette.NormalizeKey(shot.NoteColorKey), scheme.Key, StringComparison.Ordinal);
+                    var swatch = new Border
+                    {
+                        Width = 18,
+                        Height = 18,
+                        CornerRadius = new CornerRadius(9),
+                        Background = new SolidColorBrush((Color)ColorConverter.ConvertFromString(scheme.BaseHex)),
+                        BorderBrush = isCurrent
+                            ? new SolidColorBrush(Color.FromRgb(0x0A, 0x84, 0xFF))
+                            : new SolidColorBrush(Color.FromArgb(0x55, 0x00, 0x00, 0x00)),
+                        BorderThickness = new Thickness(isCurrent ? 2 : 1),
+                        Margin = new Thickness(0, 0, 6, 0),
+                        Cursor = Cursors.Hand,
+                        ToolTip = scheme.DisplayName,
+                    };
+                    var key = scheme.Key;
+                    swatch.MouseLeftButtonUp += (_, ev) =>
+                    {
+                        _store.SetNoteColor(shot.Id, key);
+                        menu.IsOpen = false;
+                        ev.Handled = true;
+                    };
+                    colorRow.Children.Add(swatch);
+                }
+
+                var colorItem = new MenuItem
+                {
+                    Header = new StackPanel
+                    {
+                        Children =
+                        {
+                            new TextBlock { Text = "便笺颜色", FontSize = 12, Margin = new Thickness(0, 0, 0, 4) },
+                            colorRow,
+                        }
+                    },
+                    StaysOpenOnClick = true,
+                };
+                menu.Items.Add(colorItem);
                 menu.Items.Add(new Separator());
             }
             else if (shot.Kind == ShotKind.Text)
@@ -1251,9 +1337,9 @@ public partial class PegView : UserControl
                 return;
             }
 
-            _store.Remove(shot.Id);
-            _store.AddText(text);
-            Log.Info($"便笺文字已编辑 shot={shot.Id}");
+            // 保留原颜色与位置，仅更新便笺文字。
+            _store.ReplaceText(shot.Id, text);
+            Log.Info($"便笺文字已编辑（保留原颜色）shot={shot.Id}");
             dialog.DialogResult = true;
         };
 
@@ -1294,7 +1380,7 @@ public partial class PegView : UserControl
     private ThumbnailPan? _pan;
     private bool _showBadge = true;
     private double _coveredTop;
-    internal bool IsBrowsing => _pan?.IsBrowsing == true;
+    internal bool IsBrowsing => _pan?.IsBrowsing == true || NoteCard.IsBrowsing;
     internal bool HasPanPreview { get; private set; }
 
     private void UpdatePanBadge()
@@ -1305,18 +1391,41 @@ public partial class PegView : UserControl
 
     internal void BrowseAt(MouseEventArgs e)
     {
-        if (_pan == null || !_showBadge || e.LeftButton != MouseButtonState.Released) return;
+        if (!_showBadge || e.LeftButton != MouseButtonState.Released) return;
+        if (Shot.Kind == ShotKind.Text)
+        {
+            var nw = NoteCard.ActualWidth > 0 ? NoteCard.ActualWidth : NoteCard.Width;
+            var nh = NoteCard.ActualHeight > 0 ? NoteCard.ActualHeight : NoteCard.Height;
+            var np = e.GetPosition(NoteCard);
+            if (np.X < 0 || np.Y < 0 || np.X > nw || np.Y > nh)
+            {
+                NoteCard.OnPointerLeave();
+            }
+            else
+            {
+                if (_coveredTop > 0)
+                    np.Y = Math.Max(0, np.Y - _coveredTop) * nh / Math.Max(1, nh - _coveredTop);
+                NoteCard.OnPointerMove(np);
+                if (NoteCard.IsBrowsing && !_settled) RequestAnimation();
+            }
+            return;
+        }
+        if (_pan == null) return;
         var p = e.GetPosition(Frame);
         if (p.X < 0 || p.Y < 0 || p.X > Frame.Width || p.Y > Frame.Height) _pan.Leave();
         else
         {
             // Map just the exposed strip of an expanded card onto its full range.
             if (_coveredTop > 0)
-                p.Y = Math.Max(0,p.Y-_coveredTop)*Frame.Height/Math.Max(1,Frame.Height-_coveredTop);
+                p.Y = Math.Max(0, p.Y - _coveredTop) * Frame.Height / Math.Max(1, Frame.Height - _coveredTop);
             _pan.Move(p);
         }
     }
-    internal void EndBrowse() => _pan?.Leave();
+    internal void EndBrowse()
+    {
+        _pan?.Leave();
+        NoteCard.OnPointerLeave();
+    }
 
     /// <summary>
     /// 实到手的相框高度上限：设置里的值，再夹进条子高度预算（顶 18 + 底 24 之外的部分）。
@@ -1343,9 +1452,10 @@ public partial class PegView : UserControl
         // 起手给一个"被挂歪"的角度 + 一个小角速度，两个一起才有衣服那种惯性。
         _pendulum.SetState(-DropStartRadians, _pendulum.Omega + DropKickRadiansPerSec);
 
-        // 立刻写进视觉：否则第一帧会先直着出现，再跳到起始角。
+        // 立刻写进视觉：否则第一帧会先直着出现，再跳到起始角；夹子轻张合呼应挂入动作。
         Sway.Angle = _pendulum.Theta * 180 / Math.PI;
         UpdateShadowFromSway(_pendulum.Theta * 180 / Math.PI);
+        ClipControl.PlayPinch(6.5, 160);
         _settled = false;
     }
 
@@ -1372,6 +1482,8 @@ public partial class PegView : UserControl
     public void FreezeSway()
     {
         _pan?.Reset();
+        NoteCard.ResetPan();
+        ClipControl.StopAnimations();
         _pendulum.SetState(0, 0);
         _pullSpring.JumpTo(0);
         Pull.Y = 0;
@@ -1452,15 +1564,15 @@ public partial class PegView : UserControl
         _showBadge = !stacked || expanded || showClip;
         _pan?.Reset();
         UpdatePanBadge();
-        ClipRing.Visibility = showClip ? Visibility.Visible : Visibility.Collapsed;
+        ClipControl.Visibility = showClip ? Visibility.Visible : Visibility.Collapsed;
         if (stacked)
         {
             FrameShadow.BlurRadius = 10;
             FrameShadow.ShadowDepth = 3;
-            FrameShadow.Opacity = 0.16;
-            NoteShadow.BlurRadius = 10;
-            NoteShadow.ShadowDepth = 3;
-            NoteShadow.Opacity = 0.16;
+            FrameShadow.Opacity = 0.14;
+            NoteCard.PaperShadow.BlurRadius = 10;
+            NoteCard.PaperShadow.ShadowDepth = 3;
+            NoteCard.PaperShadow.Opacity = 0.14;
         }
     }
 
@@ -1509,16 +1621,11 @@ public partial class PegView : UserControl
             FrameShadow.Opacity = 0.42 + 0.18 * ratio - 0.20 * pullRatio;
         }
 
-        // 便笺也要同步阴影：文本模式下相框 Collapsed，只有 NoteFrame 可见，否则便笺没有
-        // 摆动/下拽的投影，看着像贴在屏幕上的纸片而不是挂在绳上的便笺。
-        NoteShadow.Direction = FrameShadow.Direction;
-        NoteShadow.ShadowDepth = FrameShadow.ShadowDepth;
-        NoteShadow.BlurRadius = FrameShadow.BlurRadius;
-        NoteShadow.Opacity = FrameShadow.Opacity;
-
-        // 夹子影子也放大一点，否则相框影子很重、夹子却很轻，看着不配套。
-        ClipShadow.Opacity = 0.30 + 0.14 * ratio;
-        ClipShadow.BlurRadius = 6 + 5 * ratio;
+        // 便笺纸张同步阴影。
+        NoteCard.PaperShadow.Direction = FrameShadow.Direction;
+        NoteCard.PaperShadow.ShadowDepth = FrameShadow.ShadowDepth;
+        NoteCard.PaperShadow.BlurRadius = FrameShadow.BlurRadius;
+        NoteCard.PaperShadow.Opacity = Math.Min(0.32, FrameShadow.Opacity);
     }
 
     /// <summary>

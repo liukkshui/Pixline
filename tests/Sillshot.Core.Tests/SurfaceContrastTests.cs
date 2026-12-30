@@ -96,4 +96,61 @@ public class SurfaceContrastTests
         // 中性灰这一档存在的理由就是"深浅背景都看得清"，文案里得说清楚。
         Assert.Contains("推荐", LineColorModeValue.Describe(LineColorModeValue.Grey));
     }
+
+    private static byte[] MakeSolidBgra(int w, int h, byte r, byte g, byte b)
+    {
+        var stride = w * 4;
+        var buf = new byte[stride * h];
+        for (var i = 0; i < buf.Length; i += 4)
+        {
+            buf[i] = b;
+            buf[i + 1] = g;
+            buf[i + 2] = r;
+            buf[i + 3] = 255;
+        }
+        return buf;
+    }
+
+    [Fact]
+    public void AnalyzeRopeBackgroundHandlesLightDarkAndMixedComplex()
+    {
+        var w = 320;
+        var h = 24;
+        var stride = w * 4;
+
+        var white = MakeSolidBgra(w, h, 245, 247, 250);
+        Assert.Equal("dark", SurfaceContrast.AnalyzeRopeBackground(white, stride, w, h).Tone);
+
+        var black = MakeSolidBgra(w, h, 18, 22, 30);
+        Assert.Equal("light", SurfaceContrast.AnalyzeRopeBackground(black, stride, w, h).Tone);
+
+        // 左半黑、右半白 → 深浅混合壁纸，启用 grey 双层保护。
+        var mixed = new byte[stride * h];
+        for (var y = 0; y < h; y++)
+        {
+            for (var x = 0; x < w; x++)
+            {
+                var i = y * stride + x * 4;
+                var v = (byte)(x < w / 2 ? 15 : 245);
+                mixed[i] = mixed[i + 1] = mixed[i + 2] = v;
+                mixed[i + 3] = 255;
+            }
+        }
+        var d = SurfaceContrast.AnalyzeRopeBackground(mixed, stride, w, h);
+        Assert.True(d.IsComplexMixed);
+        Assert.Equal("grey", d.Tone);
+    }
+
+    [Fact]
+    public void AnalyzeRopeBackgroundAppliesHysteresisInMidBand()
+    {
+        var w = 320;
+        var h = 24;
+        var stride = w * 4;
+        // sRGB 186 -> 线性亮度 ≈ 0.491，正好落在 [0.44, 0.56] 滞回临界带内。
+        var midGrey = MakeSolidBgra(w, h, 186, 186, 186);
+
+        Assert.Equal("light", SurfaceContrast.AnalyzeRopeBackground(midGrey, stride, w, h, previousTone: "light").Tone);
+        Assert.Equal("dark", SurfaceContrast.AnalyzeRopeBackground(midGrey, stride, w, h, previousTone: "dark").Tone);
+    }
 }

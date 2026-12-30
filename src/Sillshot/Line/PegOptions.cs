@@ -36,6 +36,15 @@ public sealed record PegOptions
     /// </summary>
     public int StackExpandVisibleMax { get; init; } = StackExpandLimit.Default;
 
+    /// <summary>便笺配色模式：auto / fixed。</summary>
+    public string NoteColorMode { get; init; } = NoteColorModeValue.Auto;
+
+    /// <summary>固定便笺颜色键。</summary>
+    public string FixedNoteColor { get; init; } = NotePalette.Butter;
+
+    /// <summary>是否启用视觉动态效果。</summary>
+    public bool EnableDynamicEffects { get; init; } = true;
+
     public static PegOptions Default { get; } = new();
 
     /// <summary>
@@ -56,5 +65,8 @@ public sealed record PegOptions
         DwellMs = DwellTime.DwellMs(settings.LineDwellSeconds),
         // 纵向展开上限：读设置并夹到 2–6（硬性约束：默认 4，可选 2–6）。
         StackExpandVisibleMax = StackExpandLimit.Clamp(settings.StackExpandVisibleMax),
+        NoteColorMode = NoteColorModeValue.Normalize(settings.NoteColorMode),
+        FixedNoteColor = NotePalette.NormalizeKey(settings.FixedNoteColor),
+        EnableDynamicEffects = settings.EnableDynamicEffects,
     };
 }

@@ -305,7 +305,7 @@ internal static class UiDiag
             return;
         }
 
-        var dlg = (CloseConfirmDialog)ctor.Invoke(new object[] { "窗拍" });
+        var dlg = (CloseConfirmDialog)ctor.Invoke(new object[] { "轻幕" });
 
         Report(dlg.WindowStyle == WindowStyle.None && dlg.AllowsTransparency,
             "提示页：无边框 + 允许透明（Scrim 才能渲染）");
@@ -387,9 +387,9 @@ internal static class UiDiag
         {
             Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                "Sillshot", "logs", name),
+                "Pixline", "logs", name),
             Path.Combine(AppContext.BaseDirectory, name),
-            Path.Combine(Path.GetTempPath(), "sillshot-" + name),
+            Path.Combine(Path.GetTempPath(), "pixline-" + name),
         };
 
         var errors = new List<string>();

@@ -103,12 +103,12 @@ public sealed class ScrollCaptureRunner : IDisposable
             {
                 if (!_keyboard.IsInstalled)
                 {
-                    MessageBox.Show("选区外无法放置工具条，快捷键也不可用。请重新框选，侧边至少留出 80 个逻辑像素。","窗拍");
+                    MessageBox.Show("选区外无法放置工具条，快捷键也不可用。请重新框选，侧边至少留出 80 个逻辑像素。","轻幕");
                     Cancel();
                     return;
                 }
                 var answer = MessageBox.Show("选区外没有工具条空间。继续使用快捷键？\n在目标窗口按 A 向下、Shift+A 向上、Enter 完成、Esc 取消。\n取消后可重新框选，侧边留出空间。",
-                    "窗拍 · 长截图",MessageBoxButton.OKCancel,MessageBoxImage.Information);
+                    "轻幕 · 长截图",MessageBoxButton.OKCancel,MessageBoxImage.Information);
                 if (answer != MessageBoxResult.OK) { Cancel(); return; }
                 Interop.NativeMethods.DwmFlush();
             }
@@ -213,7 +213,7 @@ public sealed class ScrollCaptureRunner : IDisposable
                 if (Environment.TickCount64 >= s.NextDisplayCheck) CheckDisplays();
                 if (s.LayoutLost)
                 {
-                    var choice = MessageBox.Show("显示器或缩放已变化，已停止滚动。是否保留已拼好的长图？\n选择“否”将取消本次截图。", "窗拍 · 长截图",
+                    var choice = MessageBox.Show("显示器或缩放已变化，已停止滚动。是否保留已拼好的长图？\n选择“否”将取消本次截图。", "轻幕 · 长截图",
                         MessageBoxButton.YesNo, MessageBoxImage.Information, MessageBoxResult.Yes);
                     if (_active != s) return;
                     if (choice != MessageBoxResult.Yes) { Cancel(); return; }

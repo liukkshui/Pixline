@@ -36,11 +36,17 @@ public static class ClipboardService
     /// </summary>
     public static DateTime SuppressImageUntil { get; private set; } = DateTime.MinValue;
 
+    /// <summary>本程序最后一次主动写入剪贴板的图片指纹（用于精准抑制，不误杀刚截图后复制的外部新图）。</summary>
+    public static ulong LastSelfImageSignature { get; private set; }
+
     private static void MarkSelfProduced() =>
         SuppressTextUntil = DateTime.Now + SuppressWindow;
 
-    private static void MarkSelfProducedImage() =>
+    private static void MarkSelfProducedImage(BitmapSource image)
+    {
+        LastSelfImageSignature = ClipboardImageReader.ComputeFingerprint(image);
         SuppressImageUntil = DateTime.Now + SuppressWindow;
+    }
 
     public static bool TrySetImage(BitmapSource image)
     {
@@ -61,7 +67,7 @@ public static class ClipboardService
             try
             {
                 Clipboard.SetImage(image);
-                MarkSelfProducedImage();
+                MarkSelfProducedImage(image);
                 return true;
             }
             catch (ExternalException ex)

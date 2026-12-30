@@ -115,14 +115,52 @@ public sealed class ShotStore
     /// <summary>
     /// 入队一条文本卡片（Kind=Text，Image 为 null）。与 Add 共享同一队列、上限与内存预算；
     /// 文本条目不占像素预算（ApproxBytes=0），仍受 MaxShots 上限约束。
+    /// 若未指定 noteColorKey，则自动从六种柔和配色中选择且避开相邻重复色。
     /// </summary>
-    public Shot AddText(string text)
+    public Shot AddText(string text, string? noteColorKey = null, bool manualColor = false)
     {
-        var shot = new Shot { Kind = ShotKind.Text, Text = text, CreatedAt = _clock.Now, Seq = ++_seq, Image = null! };
+        var resolvedColor = !string.IsNullOrWhiteSpace(noteColorKey)
+            ? NotePalette.NormalizeKey(noteColorKey)
+            : NotePalette.PickAutoColor(_shots.Where(s => s.Kind == ShotKind.Text).Select(s => s.NoteColorKey).ToList());
+        var shot = new Shot
+        {
+            Kind = ShotKind.Text,
+            Text = text,
+            NoteColorKey = resolvedColor,
+            NoteColorManual = manualColor,
+            CreatedAt = _clock.Now,
+            Seq = ++_seq,
+            Image = null!,
+        };
         _shots.Add(shot);
         Trim();
         Raise();
         return shot;
+    }
+
+    /// <summary>手动更改某张便笺的配色（优先级高于自动配色）。</summary>
+    public bool SetNoteColor(Guid id, string colorKey)
+    {
+        var shot = _shots.FirstOrDefault(s => s.Id == id && s.Kind == ShotKind.Text);
+        if (shot is null) return false;
+        var normalized = NotePalette.NormalizeKey(colorKey);
+        if (string.Equals(shot.NoteColorKey, normalized, StringComparison.Ordinal) && shot.NoteColorManual)
+            return true;
+        shot.NoteColorKey = normalized;
+        shot.NoteColorManual = true;
+        Raise();
+        return true;
+    }
+
+    /// <summary>就地更新便笺文字并保留原颜色与位置。</summary>
+    public bool ReplaceText(Guid id, string newText)
+    {
+        var shot = _shots.FirstOrDefault(s => s.Id == id && s.Kind == ShotKind.Text);
+        if (shot is null) return false;
+        shot.SwapTextInternal(newText);
+        shot.TempPath = null;
+        Raise();
+        return true;
     }
 
     /// <summary>

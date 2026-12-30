@@ -335,15 +335,15 @@ public partial class HomeWindow : Window
             {
                 var version = Version.TryParse(fv.Version, out var parsed) && parsed.Revision == 0
                     ? parsed.ToString(3) : fv.Version;
-                return $"窗拍 v{version}";
+                return $"轻幕 v{version}";
             }
 
             var v = asm.GetName().Version;
-            return v is null ? "窗拍" : $"窗拍 v{v.Major}.{v.Minor}.{v.Build}";
+            return v is null ? "轻幕" : $"轻幕 v{v.Major}.{v.Minor}.{v.Build}";
         }
         catch
         {
-            return "窗拍";
+            return "轻幕";
         }
     }
 

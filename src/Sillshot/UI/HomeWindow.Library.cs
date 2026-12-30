@@ -33,7 +33,7 @@ public partial class HomeWindow
         public bool IsImage => ImageAsset is not null || FallbackImage is not null;
         public string? Text => Entry?.Text;
         public string Summary => !IsImage ? $"{Text?.Length} 字" : $"{PixelWidth}×{PixelHeight}";
-        public string Filename => $"窗拍-{Time:yyyyMMdd-HHmmss}.{(!IsImage ? "txt" : "png")}";
+        public string Filename => $"轻幕-{Time:yyyyMMdd-HHmmss}.{(!IsImage ? "txt" : "png")}";
         public BitmapSource? GetFullImage() => ImageAsset is not null ? ImageAsset.GetFullImage() : FallbackImage;
     }
     internal void OpenLibrary(bool edited)
@@ -142,28 +142,29 @@ public partial class HomeWindow
     {
         if (index < 0 || index >= ThumbnailWidths.Length || index == _settings.HistoryThumbnailSize) return;
         if (!SaveLibraryOption(s => s.HistoryThumbnailSize = index)) return;
-        foreach (var group in HistoryPanel.Children.OfType<HistoryGrid>())
-            group.SetMinimumWidth(ThumbnailWidths[index]);
-        RefreshHistory();
+        foreach (var group in HistoryPanel.Children.OfType<MasonryPanel>())
+            group.MinColumnWidth = ThumbnailWidths[index];
+        RefreshHistory(animateFlip: true);
     }
 
-    // 在同一次测量中确定列数、列宽和图片高度，不从 SizeChanged 回写布局。
-    private sealed class HistoryGrid(int minimumWidth) : WrapPanel
-    {
-        public void SetMinimumWidth(int width)
-        {
-            minimumWidth = width;
-            InvalidateMeasure();
-        }
+    private static readonly LinearGradientBrush LongCardFadeMask = CreateLongCardFadeMask();
 
-        protected override Size MeasureOverride(Size availableSize)
+    private static LinearGradientBrush CreateLongCardFadeMask()
+    {
+        var b = new LinearGradientBrush
         {
-            double width = double.IsFinite(availableSize.Width) ? availableSize.Width : minimumWidth;
-            int columns = Math.Max(1, (int)(width / minimumWidth));
-            double itemWidth = Math.Max(1, Math.Floor(width / columns));
-            if (ItemWidth != itemWidth) ItemWidth = itemWidth;
-            return base.MeasureOverride(availableSize);
-        }
+            StartPoint = new Point(0, 0),
+            EndPoint = new Point(0, 1),
+            GradientStops = new GradientStopCollection
+            {
+                new(Colors.Black, 0.0),
+                new(Colors.Black, 0.72),
+                new(Color.FromArgb(0xB0, 0, 0, 0), 0.87),
+                new(Color.FromArgb(0x18, 0, 0, 0), 1.0),
+            }
+        };
+        b.Freeze();
+        return b;
     }
 
     private sealed class ImageCard(double ratio) : Border
@@ -171,10 +172,17 @@ public partial class HomeWindow
         protected override Size MeasureOverride(Size constraint)
         {
             double width = Math.Max(0, constraint.Width - BorderThickness.Left - BorderThickness.Right);
-            double height = Math.Clamp(Math.Round(width * ratio), 104, 258) + BorderThickness.Top + BorderThickness.Bottom;
+            double height = Math.Clamp(Math.Round(width * ratio), 88, 320) + BorderThickness.Top + BorderThickness.Bottom;
             var measured = base.MeasureOverride(new Size(constraint.Width, height));
             return new Size(measured.Width, height);
         }
+    }
+
+    private static double EstimateTextCardHeight(string? text)
+    {
+        if (string.IsNullOrEmpty(text)) return 96;
+        var lines = text.Split('\n').Sum(line => Math.Max(1, (int)Math.Ceiling(line.Length / 18.0)));
+        return Math.Clamp(44 + lines * 20, 88, 220);
     }
 
     private Button ActionButton(string label, Action action, string? tip = null)
@@ -223,10 +231,32 @@ public partial class HomeWindow
     }
 
     private bool _batch;
-    private void RefreshHistory()
+    private void RefreshHistory() => RefreshHistory(animateFlip: false);
+
+    private void RefreshHistory(bool animateFlip)
     {
         if (_batch || !IsVisible || _currentPage != "history") return;
         var panel = HistoryPanel;
+        var savedOffset = HistoryScroll.VerticalOffset;
+        var prevPositions = new Dictionary<Guid, Point>();
+        var groupIndexCapture = 0;
+        var prevByGroup = new Dictionary<bool, Dictionary<Guid, Point>>();
+        if (animateFlip)
+        {
+            // 按组记录旧位置，便于 FLIP 动画只滑移同组内发生位移的卡片。
+            bool? curGroup = null;
+            foreach (var child in panel.Children)
+            {
+                if (child is TextBlock tb) curGroup = tb.Text == "今天";
+                else if (child is MasonryPanel mp && curGroup is { } key)
+                {
+                    var captured = mp.CapturePositions();
+                    prevByGroup[key] = captured;
+                    foreach (var kv in captured) prevPositions[kv.Key] = kv.Value;
+                    groupIndexCapture++;
+                }
+            }
+        }
         var edited = FilterEdited.IsChecked == true;
         var filter = CurrentFilter();
         IEnumerable<Asset> all = edited
@@ -292,7 +322,8 @@ public partial class HomeWindow
             else if(on) _picked.Add(x.Id); else _picked.Remove(x.Id);
             _anchor=x.Id; Update();
         }
-        WrapPanel? group = null;
+        MasonryPanel? group = null;
+        var createdGroups = new List<(bool IsToday, MasonryPanel Panel)>();
         bool? todayGroup = null;
         var today = DateTime.Today;
         foreach (var x in rows)
@@ -301,11 +332,13 @@ public partial class HomeWindow
             if (todayGroup != isToday)
             {
                 todayGroup = isToday;
-                panel.Children.Add(new TextBlock { Text = isToday ? "今天" : "更早", FontWeight=FontWeights.SemiBold, FontSize=15, Margin=new Thickness(0,8,0,10) });
-                group = new HistoryGrid(ThumbnailWidths[_settings.HistoryThumbnailSize]); panel.Children.Add(group);
+                panel.Children.Add(new TextBlock { Text = isToday ? "今天" : "更早", FontWeight=FontWeights.SemiBold, FontSize=15, Margin=new Thickness(0,10,0,10) });
+                group = new MasonryPanel { MinColumnWidth = ThumbnailWidths[_settings.HistoryThumbnailSize], Spacing = MasonryLayout.DefaultSpacing };
+                panel.Children.Add(group);
+                createdGroups.Add((isToday, group));
             }
             // Keep only a measured slot outside the viewport. Realized cards own their handlers.
-            var slot = new Border();
+            var slot = new Border { Tag = x.Id };
             group!.Children.Add(slot);
             CancellationTokenSource? work = null;
             void Show(bool visible)
@@ -326,7 +359,8 @@ public partial class HomeWindow
             Border Placeholder()
             {
                 Border empty = x.IsImage && x.PixelWidth > 0
-                    ? new ImageCard((double)x.PixelHeight / x.PixelWidth) : new Border { MinHeight = 106 };
+                    ? new ImageCard((double)x.PixelHeight / x.PixelWidth)
+                    : new Border { MinHeight = 88, Height = EstimateTextCardHeight(x.Text) };
                 empty.Style = (Style)FindResource("Card");
                 return empty;
             }
@@ -334,7 +368,9 @@ public partial class HomeWindow
             _viewport.Add((slot, Show));
             void Realize(CancellationToken token)
             {
-                Border card = x.IsImage && x.PixelWidth > 0 ? new ImageCard((double)x.PixelHeight / x.PixelWidth) : new Border();
+                Border card = x.IsImage && x.PixelWidth > 0
+                    ? new ImageCard((double)x.PixelHeight / x.PixelWidth)
+                    : new Border { MinHeight = 88, MaxHeight = 220 };
                 card.Style = (Style)FindResource("Card");
                 var surface = (Grid)((DataTemplate)FindResource("HistoryCardContent")).LoadContent();
                 card.Child = surface;
@@ -442,7 +478,24 @@ public partial class HomeWindow
                 slot.Child = card;
             }
         }
-        Dispatcher.InvokeAsync(UpdateViewport, System.Windows.Threading.DispatcherPriority.Loaded);
+        Dispatcher.InvokeAsync(() =>
+        {
+            if (savedOffset > 20 && HistoryScroll.IsVisible)
+            {
+                HistoryScroll.ScrollToVerticalOffset(Math.Min(savedOffset, HistoryScroll.ScrollableHeight));
+            }
+            UpdateViewport();
+            if (animateFlip && prevPositions.Count > 0)
+            {
+                var vh = HistoryScroll.ActualHeight > 0 ? HistoryScroll.ActualHeight : 800;
+                foreach (var (isToday, mp) in createdGroups)
+                {
+                    if (!prevByGroup.TryGetValue(isToday, out var oldMap) || oldMap.Count == 0) continue;
+                    var groupTop = mp.TranslatePoint(new Point(), HistoryScroll).Y;
+                    mp.AnimateFlip(oldMap, -groupTop, vh - groupTop, allowAnimation: true);
+                }
+            }
+        }, System.Windows.Threading.DispatcherPriority.Loaded);
         Update();
     }
 
@@ -491,15 +544,15 @@ public partial class HomeWindow
             host.Child = new TextBlock
             {
                 Text = asset.Text, TextWrapping = TextWrapping.Wrap, TextTrimming = TextTrimming.CharacterEllipsis,
-                FontSize = 13, LineHeight = 20, MaxHeight = 60, VerticalAlignment = VerticalAlignment.Top,
-                Margin = new Thickness(13, 37, 13, 7)
+                FontSize = 13, LineHeight = 20, MaxHeight = 172, VerticalAlignment = VerticalAlignment.Top,
+                Margin = new Thickness(13, 37, 13, 12)
             };
         }
 
         if (!asset.IsImage)
         {
-            card.VerticalAlignment = VerticalAlignment.Stretch;
-            surface.MinHeight = 104;
+            card.VerticalAlignment = VerticalAlignment.Top;
+            surface.MinHeight = 88;
         }
         // Keep controls in the tab order, but never intercept clicks while invisible.
         static void Reveal(Border pill, bool visible)
@@ -537,9 +590,16 @@ public partial class HomeWindow
             if (token.IsCancellationRequested) return;
             if (thumb is not null)
             {
-                var brush = new ImageBrush(thumb) { Stretch = cropHint == PegCrop.None ? Stretch.Uniform : Stretch.UniformToFill };
+                var ratio = asset.PixelHeight / (double)Math.Max(1, asset.PixelWidth);
+                var isTall = ratio > 1.85;
+                var brush = new ImageBrush(thumb)
+                {
+                    Stretch = cropHint == PegCrop.None && !isTall ? Stretch.Uniform : Stretch.UniformToFill,
+                    AlignmentY = isTall ? AlignmentY.Top : AlignmentY.Center,
+                };
                 if (thumb.IsFrozen) brush.Freeze();
                 host.Background = brush;
+                host.OpacityMask = isTall ? LongCardFadeMask : null;
                 RenderOptions.SetBitmapScalingMode(host, BitmapScalingMode.HighQuality);
             }
         }
@@ -557,7 +617,7 @@ public partial class HomeWindow
         if(MessageBox.Show(this,$"从本次会话永久移除 {items.Length} 条内容？此操作无法撤销。","移除内容",MessageBoxButton.OKCancel,MessageBoxImage.Warning,MessageBoxResult.Cancel)!=MessageBoxResult.OK)return;
         _batch=true;
         try { foreach(var x in items) { if(x.Entry is null)_editedStore.Remove(x.Id);else _history.Remove(x.Id); } }
-        finally { _batch=false; RefreshHistory(); }
+        finally { _batch=false; RefreshHistory(animateFlip: true); }
     }
     private async void ExportMany(Asset[] items)
     {
