@@ -6,17 +6,17 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/liukkshui/Sillshot/releases/download/v1.3.0/Pixline-Setup-v1.3.0.exe"><strong>下载安装版 EXE</strong></a>
+  <a href="https://github.com/liukkshui/Pixline/releases/download/v1.3.0/Pixline-Setup-v1.3.0.exe"><strong>下载安装版 EXE</strong></a>
   &nbsp; · &nbsp;
-  <a href="https://github.com/liukkshui/Sillshot/releases/download/v1.3.0/Pixline-v1.3.0-win-x64-portable.zip"><strong>下载免安装版 ZIP</strong></a>
+  <a href="https://github.com/liukkshui/Pixline/releases/download/v1.3.0/Pixline-v1.3.0-win-x64-portable.zip"><strong>下载免安装版 ZIP</strong></a>
 </p>
 
 <p align="center">
   Windows x64 &nbsp; / &nbsp; v1.3.0 &nbsp; / &nbsp;
-  <a href="https://github.com/liukkshui/Sillshot/releases/latest">最新版本</a> &nbsp; / &nbsp;
+  <a href="https://github.com/liukkshui/Pixline/releases/latest">最新版本</a> &nbsp; / &nbsp;
   <a href="docs/版本更新总结.md">版本总结</a> &nbsp; / &nbsp;
   <a href="docs/guide.md">使用指南</a> &nbsp; / &nbsp;
-  <a href="https://github.com/liukkshui/Sillshot/issues">反馈问题</a>
+  <a href="https://github.com/liukkshui/Pixline/issues">反馈问题</a>
 </p>
 
 ## 先挂起来，等会儿一起用

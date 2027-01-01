@@ -1,6 +1,6 @@
 # 轻幕 Pixline 使用指南
 
-[返回首页](../README.md) · [旧版说明（窗拍）](https://github.com/liukkshui/Sillshot/blob/e9290ab11f0c6fce9873d53588aab04ed9c52f63/README.md)
+[返回首页](../README.md) · [旧版说明（窗拍）](https://github.com/liukkshui/Pixline/blob/e9290ab11f0c6fce9873d53588aab04ed9c52f63/README.md)
 
 ## 晾衣绳
 
