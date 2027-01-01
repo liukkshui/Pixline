@@ -13,7 +13,9 @@ namespace Sillshot.Services;
 /// </summary>
 public sealed class FullScreenWatcher : IDisposable
 {
-    private const int PollIntervalMs = 400;
+    private const int PollIntervalMs = 600;
+    [ThreadStatic]
+    private static StringBuilder? t_classNameBuf;
 
     private readonly DispatcherTimer _timer;
     private FullscreenStatus _status;
@@ -86,7 +88,8 @@ public sealed class FullScreenWatcher : IDisposable
             var visible = NativeMethods.IsWindowVisible(hwnd);
             var minimized = NativeMethods.IsIconic(hwnd);
 
-            var classBuf = new StringBuilder(128);
+            var classBuf = t_classNameBuf ??= new StringBuilder(128);
+            classBuf.Clear();
             var len = NativeMethods.GetClassName(hwnd, classBuf, classBuf.Capacity);
             var className = len > 0 ? classBuf.ToString(0, len) : string.Empty;
 

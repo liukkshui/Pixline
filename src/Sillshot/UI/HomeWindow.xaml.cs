@@ -26,6 +26,9 @@ public partial class HomeWindow : Window
     private readonly EditedStore _editedStore;
     private readonly Sillshot.Core.Storage.MediaAssetManager? _assets;
 
+    /// <summary>当主页文字历史原地保存且具有显式关联的晾衣绳条目时，同步更新该条便笺。</summary>
+    public Action<Guid, string>? SyncLinkedShotText { get; set; }
+
     /// <summary>保存设置后由宿主回调：落盘 + 应用新配置（重绑热键、改队列上限等）。</summary>
     private readonly Action<AppSettings>? _onSettingsSaved;
 
@@ -65,10 +68,18 @@ public partial class HomeWindow : Window
         _onSettingsSaved = onSettingsSaved;
 
         // 设置面板复用原窗口的全部校验与回滚逻辑
-        _settingsPanel = new SettingsPanel(settings, applyHotkeys, probeAvailable, suspendHotkeys, assets, onClearHistory);
+        _settingsPanel = new SettingsPanel(settings, applyHotkeys, probeAvailable, suspendHotkeys, assets, onClearHistory is null ? null : () =>
+        {
+            onClearHistory();
+            _undoExpiry.Stop();
+            _undoStack.ClearAndRelease();
+            HideUndoToast();
+        });
         _settingsPanel.SaveRequested += OnSettingsSaved;
-        // v1.2.3：自动保存——面板任何设置项改动即触发保存（替代已移除的「保存设置」按钮）。
+        // 离散选项（开关/下拉/色块）立即生效并保存；文本框走防抖保存；失败提示在底部浮层同步可见。
         _settingsPanel.SettingChanged += OnSettingAutoSave;
+        _settingsPanel.SettingChangedImmediate += OnSettingImmediateSave;
+        _settingsPanel.WarningOccurred += Notify;
         SettingsHost.Children.Add(_settingsPanel);
         UpdateSessionHint(settings);
 
@@ -86,13 +97,13 @@ public partial class HomeWindow : Window
         {
             if (!IsVisible)
             {
-                _savedHistoryOffset = HistoryScroll.VerticalOffset;
+                SaveScrollAnchorForCurrentTab();
                 ReleaseHistoryCards();
+                _undoStack.PurgeExpired(DateTime.UtcNow, TimeSpan.FromSeconds(30));
             }
             else if (_currentPage == "history")
             {
-                RefreshHistory();
-                if (_savedHistoryOffset > 0) HistoryScroll.ScrollToVerticalOffset(_savedHistoryOffset);
+                RefreshHistory(animateFlip: false, restoreAnchor: true);
             }
         };
         Closed += (_,_) =>
@@ -100,7 +111,11 @@ public partial class HomeWindow : Window
             _history.Changed -= OnLibraryChanged;
             _editedStore.Changed -= OnLibraryChanged;
             _notice.Stop();
-            CancelCopy();
+            _undoToastTimer.Stop();
+            _refreshDebounceTimer.Stop();
+            _resizeDebounceTimer.Stop();
+            _undoExpiry.Stop();
+            _undoStack.Dispose();
         };
 
         // 初始选中项必须在**所有控件就绪之后**设置。
@@ -401,6 +416,45 @@ public partial class HomeWindow : Window
 
     // ---------------- 导航 ----------------
 
+    private void OnNavLayout(object sender, RoutedEventArgs e)
+    {
+        var selected = NavSettings?.IsChecked == true ? NavSettings :
+            NavGuide?.IsChecked == true ? NavGuide : NavHistory;
+        if (selected != null) MoveNavThumb(selected, animate: false);
+    }
+
+    private void MoveNavThumb(RadioButton target, bool animate)
+    {
+        if (!NavRail.IsLoaded || target.ActualWidth <= 0 || target.ActualHeight <= 0) return;
+        var pos = target.TranslatePoint(new Point(), NavRail);
+        double from = NavOffset.Y;
+        double stretch = NavStretch.ScaleY;
+        bool ready = NavThumb.Visibility == Visibility.Visible;
+        NavOffset.BeginAnimation(TranslateTransform.YProperty, null);
+        NavStretch.BeginAnimation(ScaleTransform.ScaleYProperty, null);
+        NavThumb.Width = target.ActualWidth;
+        NavThumb.Height = target.ActualHeight;
+        NavOffset.X = pos.X;
+        NavOffset.Y = pos.Y;
+        NavThumb.Visibility = Visibility.Visible;
+
+        double distance = Math.Abs(pos.Y - from);
+        if (!animate || !ready || !SystemParameters.ClientAreaAnimation || distance < 1) return;
+        var duration = TimeSpan.FromMilliseconds(185 + Math.Min(120, distance * .32));
+        NavOffset.BeginAnimation(TranslateTransform.YProperty,
+            new DoubleAnimation(from, pos.Y, duration)
+            {
+                EasingFunction = new CubicEase { EasingMode = EasingMode.EaseInOut },
+                FillBehavior = FillBehavior.Stop
+            });
+        var pulse = new DoubleAnimationUsingKeyFrames { Duration = duration, FillBehavior = FillBehavior.Stop };
+        pulse.KeyFrames.Add(new LinearDoubleKeyFrame(stretch, KeyTime.FromPercent(0)));
+        pulse.KeyFrames.Add(new SplineDoubleKeyFrame(1 + Math.Min(.28, distance / 850),
+            KeyTime.FromPercent(.45), new KeySpline(.3, 0, .6, 1)));
+        pulse.KeyFrames.Add(new SplineDoubleKeyFrame(1, KeyTime.FromPercent(1), new KeySpline(.3, 0, .3, 1)));
+        NavStretch.BeginAnimation(ScaleTransform.ScaleYProperty, pulse);
+    }
+
     private void OnNavChanged(object sender, RoutedEventArgs e)
     {
         if (sender is not RadioButton rb || rb.Tag is not string page) return;
@@ -408,6 +462,7 @@ public partial class HomeWindow : Window
         // 显式互斥：WPF 的 GroupName 在程序化赋值与容器嵌套下并不总是可靠，
         // 实测出现过两个导航项同时显示为选中态。这里手动保证只有一项被勾中。
         SyncNavSelection(rb);
+        MoveNavThumb(rb, animate: true);
 
         ShowPage(page);
     }
@@ -470,7 +525,12 @@ public partial class HomeWindow : Window
     {
         // 只有真的换页才播淡入：同页刷新（历史/编辑成品）时重播会闪一下。
         var changed = !string.Equals(_currentPage, page, StringComparison.Ordinal);
-        if (changed && _currentPage == "history") ReleaseHistoryCards();
+        if (changed && _currentPage == "settings") FlushAutoSave();
+        if (changed && _currentPage == "history")
+        {
+            SaveScrollAnchorForCurrentTab();
+            ReleaseHistoryCards();
+        }
         _currentPage = page;
 
         PageHistory.Visibility = page == "history" ? Visibility.Visible : Visibility.Collapsed;
@@ -498,10 +558,14 @@ public partial class HomeWindow : Window
             }
             // 切换筛选会通过 Checked 刷新列表，避免重复生成卡片。
             if (changed && FilterAll.IsChecked != true) FilterAll.IsChecked = true;
-            else RefreshHistory();
+            else RefreshHistory(animateFlip: false, restoreAnchor: true);
         }
 
-        if (page == "settings") _settingsPanel.RefreshStorageUsageAsync();
+        if (page == "settings")
+        {
+            _settingsPanel.SyncAutoStartToggleFromSystem();
+            _settingsPanel.RefreshStorageUsageAsync();
+        }
         if (changed) PlayPageFadeIn(PageElement(page));
     }
 
@@ -580,26 +644,14 @@ public partial class HomeWindow : Window
         if (target.ActualWidth <= 0 || !FilterTrack.IsVisible) return;
         double x = target.TranslatePoint(new Point(), FilterTrack).X;
         double width = target.ActualWidth;
-        // Sample the displayed values, not the last destination, on rapid reversals.
-        double fromX = ThumbOffset.X, fromWidth = FilterThumb.Width;
-        ThumbOffset.BeginAnimation(TranslateTransform.XProperty, null);
-        FilterThumb.BeginAnimation(WidthProperty, null);
-        ThumbOffset.X = x;
-        FilterThumb.Width = width;
-        if (!animate || !SystemParameters.ClientAreaAnimation || !double.IsFinite(fromWidth)) return;
-        DoubleAnimation Slide(double from, double to) => new(from, to, TimeSpan.FromMilliseconds(190))
-        {
-            EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut },
-            FillBehavior = FillBehavior.Stop
-        };
-        ThumbOffset.BeginAnimation(TranslateTransform.XProperty, Slide(fromX, x));
-        FilterThumb.BeginAnimation(WidthProperty, Slide(fromWidth, width));
+        FilterThumb.Move(FilterLabels, x, width, animate);
     }
 
     private void OnFilterChanged(object sender, RoutedEventArgs e)
     {
         if (HistoryScroll == null || sender is not RadioButton rb) return;
 
+        SaveScrollAnchorForCurrentTab();
         MoveFilterThumb(rb, true);
         // 同导航项：显式互斥，避免两个筛选按钮同时高亮
         foreach (var f in new[] { FilterAll, FilterImages, FilterText, FilterEdited })
@@ -608,9 +660,8 @@ public partial class HomeWindow : Window
             if (f.IsChecked == true) f.IsChecked = false;
         }
 
-        _picked.Clear(); _anchor = null;
-        HistoryScroll.ScrollToTop();
-        RefreshHistory();
+        ClearHomeSelectionState();
+        RefreshHistory(animateFlip: false, restoreAnchor: true);
     }
 
     private HistoryFilter CurrentFilter()
@@ -620,222 +671,7 @@ public partial class HomeWindow : Window
         return HistoryFilter.All;
     }
 
-    // ---------------- 文字编辑 ----------------
-
-    /// <summary>
-    /// 双击历史记录里的文字 → 弹输入框改内容（v1.0，用户要求）。
-    ///
-    /// HistoryEntry 的 Text 是 init-only（不可变），所以这里采取
-    /// 「移除旧的 + 追加新的」：新条目会出现在列表最前面，
-    /// 这符合「刚改过的东西应该最容易被找到」的直觉。
-    /// </summary>
-    private bool _editingHistoryText;
-
-    private void EditHistoryText(HistoryEntry entry)
-    {
-        if (_editingHistoryText || entry.Kind != HistoryKind.Text) return;
-        _editingHistoryText = true;
-        try
-        {
-            EditHistoryTextCore(entry);
-        }
-        finally
-        {
-            _editingHistoryText = false;
-        }
-    }
-
-    private void EditHistoryTextCore(HistoryEntry entry)
-    {
-        var dialog = new Window
-        {
-            Title = "编辑文字",
-            Owner = this,
-            WindowStyle = WindowStyle.None,
-            AllowsTransparency = true,
-            Background = Brushes.Transparent,
-            ResizeMode = ResizeMode.NoResize,
-            ShowInTaskbar = false,
-            FontFamily = new FontFamily("Microsoft YaHei UI, Segoe UI"),
-            WindowStartupLocation = WindowStartupLocation.Manual,
-            Left = Left,
-            Top = Top,
-            Width = ActualWidth > 0 ? ActualWidth : Width,
-            Height = ActualHeight > 0 ? ActualHeight : Height,
-        };
-
-        var cardScale = new ScaleTransform(0.96, 0.96);
-        var card = new Border
-        {
-            Width = 480,
-            Height = 340,
-            Background = (Brush)Application.Current.FindResource("GlassPopoverSolidBrush"),
-            BorderBrush = new SolidColorBrush(Color.FromArgb(0x22, 0x00, 0x00, 0x00)),
-            BorderThickness = new Thickness(1),
-            CornerRadius = new CornerRadius(20),
-            Padding = new Thickness(26, 22, 26, 20),
-            HorizontalAlignment = HorizontalAlignment.Center,
-            VerticalAlignment = VerticalAlignment.Center,
-            RenderTransform = cardScale,
-            RenderTransformOrigin = new Point(0.5, 0.5),
-            Effect = (System.Windows.Media.Effects.Effect)Application.Current.FindResource("WindowShadow"),
-            Opacity = 0,
-        };
-
-        var root = new Grid();
-        root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-        root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-        root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
-        root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-
-        // 标题
-        root.Children.Add(new TextBlock
-        {
-            Text = "编辑文字",
-            FontSize = 17,
-            FontWeight = FontWeights.SemiBold,
-            Foreground = Tokens.TextPrimary,
-        });
-
-        // 副标题说明
-        var hint = new TextBlock
-        {
-            Text = "修改后保存会同步更新到历史记录顶部（Ctrl+Enter 快速保存）",
-            FontSize = 12.5,
-            Foreground = Tokens.TextSecondary,
-            Margin = new Thickness(0, 6, 0, 14),
-        };
-        Grid.SetRow(hint, 1);
-        root.Children.Add(hint);
-
-        // 圆角浅灰输入容器（取代默认直角蓝框）
-        var box = new TextBox
-        {
-            Text = entry.Text ?? "",
-            AcceptsReturn = true,
-            TextWrapping = TextWrapping.Wrap,
-            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
-            FontSize = 13.5,
-            Foreground = Tokens.TextPrimary,
-            Background = Brushes.Transparent,
-            BorderThickness = new Thickness(0),
-            Padding = new Thickness(2),
-            VerticalContentAlignment = VerticalAlignment.Top,
-        };
-
-        var inputShell = new Border
-        {
-            Background = new SolidColorBrush(Color.FromRgb(0xF5, 0xF5, 0xF7)),
-            BorderBrush = new SolidColorBrush(Color.FromRgb(0xE5, 0xE5, 0xEA)),
-            BorderThickness = new Thickness(1),
-            CornerRadius = new CornerRadius(12),
-            Padding = new Thickness(12, 10, 10, 10),
-            Child = box,
-        };
-        Grid.SetRow(inputShell, 2);
-        root.Children.Add(inputShell);
-
-        // 底部：左侧字数统计 + 右侧保存/取消按钮
-        var footer = new Grid { Margin = new Thickness(0, 16, 0, 0) };
-        footer.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        footer.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-
-        var countText = new TextBlock
-        {
-            Text = $"共 {box.Text.Length} 字",
-            FontSize = 12,
-            Foreground = Tokens.TextSecondary,
-            VerticalAlignment = VerticalAlignment.Center,
-        };
-        box.TextChanged += (_, _) => countText.Text = $"共 {box.Text.Length} 字";
-        footer.Children.Add(countText);
-
-        var buttons = new StackPanel { Orientation = Orientation.Horizontal };
-        var ok = new Button
-        {
-            Content = "保存", Width = 88, Height = 32,
-            Style = Tokens.PrimaryButtonStyle,
-        };
-        var cancel = new Button
-        {
-            Content = "取消", Width = 88, Height = 32,
-            Margin = new Thickness(10, 0, 0, 0), IsCancel = true,
-            Style = Tokens.SecondaryButtonStyle,
-        };
-        buttons.Children.Add(ok);
-        buttons.Children.Add(cancel);
-        Grid.SetColumn(buttons, 1);
-        footer.Children.Add(buttons);
-
-        Grid.SetRow(footer, 3);
-        root.Children.Add(footer);
-        card.Child = root;
-
-        // 暗色遮罩严格贴合主窗口圆角外框（不溢出阴影透明边距）
-        var scrim = new Border
-        {
-            Margin = OuterFrame.Margin,
-            CornerRadius = OuterFrame.CornerRadius,
-            Background = (Brush)Application.Current.FindResource("ScrimBrush"),
-            Child = card,
-        };
-        dialog.Content = scrim;
-
-        // 弹簧入场动效（与关闭窗拍同一套手感）
-        Sillshot.UI.Apple.AppleSpring? enterSpring = null;
-        dialog.Loaded += (_, _) =>
-        {
-            var spring = Sillshot.UI.Apple.Springs.Make(0.78, 0.28);
-            enterSpring = spring;
-            spring.Retarget(1);
-            Sillshot.UI.Apple.SpringLoop.Drive(spring, v =>
-            {
-                var scale = 0.96 + (0.04 * v);
-                cardScale.ScaleX = scale;
-                cardScale.ScaleY = scale;
-                card.Opacity = Math.Clamp(v, 0, 1);
-            });
-            box.Focus();
-            box.CaretIndex = box.Text.Length;
-        };
-        dialog.Closed += (_, _) =>
-        {
-            if (enterSpring is not null)
-            {
-                Sillshot.UI.Apple.SpringLoop.Stop(enterSpring);
-                enterSpring = null;
-            }
-        };
-
-        void SaveAndClose()
-        {
-            var text = box.Text.Trim();
-            if (text.Length > 0)
-            {
-                _history.Remove(entry.Id);
-                _history.AddText(text);
-            }
-            dialog.DialogResult = true;
-        }
-
-        ok.Click += (_, _) => SaveAndClose();
-        cancel.Click += (_, _) => dialog.DialogResult = false;
-        dialog.PreviewKeyDown += (_, ev) =>
-        {
-            if (ev.Key == Key.Enter && (Keyboard.Modifiers & ModifierKeys.Control) != 0)
-            {
-                ev.Handled = true;
-                SaveAndClose();
-            }
-            else if (ev.Key == Key.Escape)
-            {
-                ev.Handled = true;
-                dialog.DialogResult = false;
-            }
-        };
-
-        dialog.ShowDialog();
-    }
+    // 独立文字编辑弹窗已移除：文字与图片编辑均统一在 QuickPreviewWindow 原地完成。
 
     // ---------------- 设置保存 ----------------
 
@@ -885,11 +721,17 @@ public partial class HomeWindow : Window
         _autoSaveTimer.Start();
     }
 
+    private void OnSettingImmediateSave()
+    {
+        _autoSaveTimer?.Stop();
+        _settingsPanel.TrySave();
+    }
+
     private System.Windows.Threading.DispatcherTimer CreateAutoSaveTimer()
     {
         var t = new System.Windows.Threading.DispatcherTimer
         {
-            Interval = TimeSpan.FromMilliseconds(600),
+            Interval = TimeSpan.FromMilliseconds(400),
         };
         t.Tick += (_, _) =>
         {
@@ -899,7 +741,7 @@ public partial class HomeWindow : Window
         return t;
     }
 
-    /// <summary>把防抖窗口里还没落盘的改动立刻保存（关窗前调用，避免丢最后一下修改）。</summary>
+    /// <summary>把防抖窗口里还没落盘的改动立刻保存（关窗/切页/退出前调用，避免丢最后一下修改）。</summary>
     private void FlushAutoSave()
     {
         if (_autoSaveTimer is not { IsEnabled: true }) return;
@@ -909,9 +751,10 @@ public partial class HomeWindow : Window
 
     // ---------------- 关闭行为 ----------------
 
-    /// <summary>程序退出流程触发时调用，跳过「关闭询问」（否则退出会被弹窗再问一次）。</summary>
+    /// <summary>程序退出流程触发时调用，先落盘待保存设置与窗口尺寸，再跳过「关闭询问」。</summary>
     public void ForceQuit()
     {
+        FlushAutoSave();
         FlushWindowSizeSave();
         _forceQuit = true;
     }
@@ -952,11 +795,9 @@ public partial class HomeWindow : Window
 
             case CloseChoice.Exit:
                 if (remember) PersistCloseAction(CloseActionValue.Exit);
-                Log.Info("首页关闭：退出程序");
-                // 让 App 走完整退出流程（释放托盘、热键等）；异步投递避免 OnClosing 内同步 Shutdown 抛异常。
-                _forceQuit = true;
+                Log.Info("首页关闭：请求退出程序");
                 e.Cancel = true;
-                Dispatcher.BeginInvoke(() => Application.Current.Shutdown());
+                _ = RequestGuardedAppShutdownAsync();
                 return;
         }
     }
@@ -965,10 +806,9 @@ public partial class HomeWindow : Window
     {
         if (action == CloseActionValue.Exit)
         {
-            Log.Info("首页关闭：按设置直接退出程序");
-            _forceQuit = true;
+            Log.Info("首页关闭：按设置请求退出程序");
             e.Cancel = true;
-            Dispatcher.BeginInvoke(() => Application.Current.Shutdown());
+            _ = RequestGuardedAppShutdownAsync();
             return;
         }
 
@@ -976,6 +816,16 @@ public partial class HomeWindow : Window
         Log.Info("首页关闭：按设置收起到托盘");
         e.Cancel = true;
         Hide();
+    }
+
+    private async Task RequestGuardedAppShutdownAsync()
+    {
+        if (!await Sillshot.UI.QuickPreview.QuickPreviewService.Shared.RequestCloseAsync(
+                Sillshot.Core.QuickPreview.LeaveReason.AppShutdown))
+            return;
+
+        _forceQuit = true;
+        Application.Current.Shutdown();
     }
 
     /// <summary>
@@ -988,6 +838,7 @@ public partial class HomeWindow : Window
     {
         var next = SettingsStore.CloneWith(_settings, s => s.CloseAction = action);
         _settings = next;
+        _settingsPanel.SyncCloseAction(action);
         _onSettingsSaved?.Invoke(next);
         Log.Info($"关闭行为已记住：{CloseActionValue.Describe(action)}");
     }

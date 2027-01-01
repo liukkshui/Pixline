@@ -87,10 +87,19 @@ public sealed class TrayIcon : IDisposable
         }
         if (_taskbarCreatedMsg != 0 && (uint)msg == _taskbarCreatedMsg)
         {
+            _retryTimer?.Stop();
+            _retryIndex = 0;
             Log.Info("检测到 TaskbarCreated（任务栏启动/重启），重新挂载托盘图标");
             RefreshTrayIcon();
         }
         return IntPtr.Zero;
+    }
+
+    internal void CheckAfterResume()
+    {
+        _retryIndex = 0;
+        if (!_icon.Visible || _iconHandle == IntPtr.Zero) RefreshTrayIcon();
+        else DiagnoseIfInvisible();
     }
 
     private void RefreshTrayIcon()
@@ -260,6 +269,16 @@ public sealed class TrayIcon : IDisposable
     public Action? OpenHome { get; set; }
 
     private static Icon LoadIcon() => IconFactory.CreateTrayIcon();
+
+    public void ShowBalloon(string title, string text, int timeoutMs = 4000)
+    {
+        try
+        {
+            if (!_icon.Visible) return;
+            _icon.ShowBalloonTip(timeoutMs, title, text, ToolTipIcon.Info);
+        }
+        catch { /* 系统禁用气泡或托盘未就绪时静默忽略 */ }
+    }
 
     public void Dispose()
     {

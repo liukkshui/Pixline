@@ -23,6 +23,29 @@ namespace Sillshot.Capture;
 /// </summary>
 public partial class CaptureOverlay : Window
 {
+    private const int WM_KEYUP = 0x0101;
+    private const int WM_SYSKEYDOWN = 0x0104;
+    private const int WM_SYSKEYUP = 0x0105;
+    private const int WM_SYSCHAR = 0x0106;
+    private const int WM_SYSCOMMAND = 0x0112;
+    private const int SC_KEYMENU = 0xF100;
+    private const int VK_MENU = 0x12;
+    private const int VK_LMENU = 0xA4;
+    private const int VK_RMENU = 0xA5;
+    private const int VK_F10 = 0x79;
+
+    // 预冻结的轻量视觉反馈画刷（零每帧分配）。
+    private static readonly SolidColorBrush s_moveStrokeBrush = CreateFrozenBrush(0xFF, 0x0A, 0x84, 0xFF);
+    private static readonly SolidColorBrush s_moveTagBorderBrush = CreateFrozenBrush(0x99, 0x0A, 0x84, 0xFF);
+    private static readonly SolidColorBrush s_defaultTagBorderBrush = CreateFrozenBrush(0x40, 0xFF, 0xFF, 0xFF);
+
+    private static SolidColorBrush CreateFrozenBrush(byte a, byte r, byte g, byte b)
+    {
+        var brush = new SolidColorBrush(Color.FromArgb(a, r, g, b));
+        brush.Freeze();
+        return brush;
+    }
+
     /// <summary>嗅探探测的节流间隔（毫秒）。Probe 是 UIA 调用，很贵，不能每个 MouseMove 都跑。</summary>
     private const int ProbeIntervalMs = 50;
 
@@ -36,13 +59,22 @@ public partial class CaptureOverlay : Window
     private const int ProbeSlowLimit = 5;
 
     private readonly BitmapSource _frozen;
+    private readonly CaptureSelectionSession _session;
+    private readonly LoupePlacementEngine _loupePlacement = new();
     private double _scale;
+    private double _sniffScale;
     private readonly int _originX;
     private readonly int _originY;
-    private bool _dragging;
     private bool _completed;
-    private Point _startPx;
-    private Int32Rect _selection;
+    private bool _visualMoveMode;
+
+    // 尺寸标签与嗅探标签的轻量测量/位置缓存，避免每帧重复 Measure 或冗余 Canvas.SetLeft/Top。
+    private int _tagWidthPx = -1, _tagHeightPx = -1;
+    private bool _cachedSizeMoveIcon;
+    private double _cachedSizeTagMaxWidth = double.NaN;
+    private Size _cachedSizeTagSize;
+    private double _lastSizeTagLeft = double.NaN, _lastSizeTagTop = double.NaN;
+    private Rect _lastSniffTagRect = Rect.Empty;
 
     /// <summary>按下时的位置（物理像素），用于在抬起时区分「单击」与「拖框」。</summary>
     private Point _downPx;
@@ -75,20 +107,20 @@ public partial class CaptureOverlay : Window
     /// <summary>光标移入本屏覆盖层时触发，供多屏协调器切换焦点与清理其余屏悬停框。</summary>
     public event Action<CaptureOverlay>? PointerEntered;
 
-    /// <summary>当前是否正在拖动选区。</summary>
-    public bool IsDragging => _dragging;
+    /// <summary>当前是否正在拖动选区（含自由框选与按住 Alt 整体移动）。</summary>
+    public bool IsDragging => _session.IsDragging;
 
     /// <summary>已选区域对应的屏幕绝对物理像素矩形。</summary>
-    public Int32Rect SelectedScreenRectPx => new(
-        _selection.X + _originX,
-        _selection.Y + _originY,
-        _selection.Width,
-        _selection.Height);
+    public Int32Rect SelectedScreenRectPx => _session.SelectedScreenRectPx;
 
-    /// <summary>清理非拖动状态下的悬停嗅探框（光标切去另一块屏时调用）。</summary>
+    /// <summary>清理非拖动状态下的悬停嗅探框与放大镜（光标切去另一块屏时调用）。</summary>
     public void ClearTransientVisuals()
     {
-        if (!_dragging) SetSniffed(null);
+        if (!_session.IsDragging)
+        {
+            SetSniffed(null);
+            HideLens();
+        }
     }
 
     /// <param name="frozen">冻结后的物理像素位图（BGRA32，@96 DPI 元数据）。</param>
@@ -102,7 +134,11 @@ public partial class CaptureOverlay : Window
             throw new ArgumentOutOfRangeException(nameof(scale), scale, "缩放比例必须是正数");
 
         InitializeComponent();
+        var configured = (Application.Current as App)?.ColorCopyKey?.ToUpperInvariant();
+        _copyKey = configured is { Length: 1 } && configured[0] is >= 'A' and <= 'Z'
+            ? (Key)((int)Key.A + (configured[0]-'A')) : Key.V;
         _frozen = frozen;
+        _session = new CaptureSelectionSession(frozen.PixelWidth, frozen.PixelHeight, originX, originY);
         _scale = scale;
         _originX = originX;
         _originY = originY;
@@ -119,10 +155,33 @@ public partial class CaptureOverlay : Window
         // 一进来就整屏压暗：冻结帧本身不动，只是告诉用户覆盖层已经接管了输入。
         ResetSelection();
 
+        _lensTimer.Tick += LensTick;
+        _cursorWatchTimer.Tick += CursorWatchTick;
+        MouseLeave += (_, _) => HideLens();
         Loaded += OnLoaded;
+        Deactivated += OnWindowDeactivated;
         PreviewKeyDown += OnPreviewKeyDown;
+        PreviewKeyUp += OnPreviewKeyUp;
         Closed += (_, _) =>
         {
+            HideLens();
+            _lensTimer.Tick -= LensTick;
+            _cursorWatchTimer.Stop();
+            _cursorWatchTimer.Tick -= CursorWatchTick;
+            Deactivated -= OnWindowDeactivated;
+            _hwndSource?.RemoveHook(WndProc);
+            _hwndSource = null;
+            _lens?.Dispose();
+            _lens = null;
+            _lensSource = null;
+            _lastLayout = null;
+            _loupePlacement.Reset();
+            if (_captionSampleBuf is not null)
+            {
+                Array.Clear(_captionSampleBuf);
+                _captionSampleBuf = null;
+            }
+            LensImage.Source = null;
             if (IsMouseCaptured) ReleaseMouseCapture();
             if (!_completed)
             {
@@ -155,12 +214,8 @@ public partial class CaptureOverlay : Window
         _selectionOnly = false;
         if (_result is null) return null;
 
-        // _selection 是相对冻结帧（虚拟屏左上角）的坐标，必须加上原点才是屏幕绝对坐标。
-        return new Int32Rect(
-            _selection.X + _originX,
-            _selection.Y + _originY,
-            _selection.Width,
-            _selection.Height);
+        // _session.Selection 是相对冻结帧（虚拟屏左上角）的坐标，必须加上原点才是屏幕绝对坐标。
+        return _session.SelectedScreenRectPx;
     }
 
     protected override void OnSourceInitialized(EventArgs e)
@@ -175,7 +230,84 @@ public partial class CaptureOverlay : Window
         NativeMethods.SetWindowLongPtr(
             hwnd, NativeMethods.GWL_EXSTYLE, new IntPtr(ex | NativeMethods.WS_EX_TOOLWINDOW));
 
+        _hwndSource = HwndSource.FromHwnd(hwnd);
+        _hwndSource?.AddHook(WndProc);
+
         PlaceOnMonitor();
+    }
+
+    /// <summary>
+    /// 1. 拦截 SC_KEYMENU 与 WM_SYSCHAR，彻底避免 Alt 触发 Win32 隐形菜单栏、系统提示音或卡死放大镜；
+    /// 2. 直接捕获左/右 Alt 的按下（WM_SYSKEYDOWN）与松开（WM_SYSKEYUP/WM_KEYUP），
+    ///    在按住左键且已形成有效选区时平滑切换「整体移动选区」模式，同时绝不干扰 Alt+Tab 与 Alt+F4。
+    /// </summary>
+    private IntPtr WndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
+    {
+        if (msg == WM_SYSCOMMAND && (wParam.ToInt64() & 0xFFF0) == SC_KEYMENU)
+        {
+            handled = true;
+            return IntPtr.Zero;
+        }
+        if (msg == WM_SYSCHAR)
+        {
+            handled = true;
+            return IntPtr.Zero;
+        }
+        if (msg == WM_SYSKEYDOWN)
+        {
+            int vk = wParam.ToInt32();
+            if (vk is VK_MENU or VK_LMENU or VK_RMENU)
+            {
+                bool isRightAlt = vk == VK_RMENU || (vk == VK_MENU && (lParam.ToInt64() & (1L << 24)) != 0);
+                bool isRepeat = (lParam.ToInt64() & (1L << 30)) != 0;
+                var (cx, cy) = CurrentPointerPhysicalPx();
+                if (_session.OnAltKeyDown(isRightAlt, isRepeat, cx, cy))
+                    ApplySelectionModeVisuals();
+                handled = true;
+                return IntPtr.Zero;
+            }
+            if (vk == VK_F10)
+            {
+                handled = true;
+                return IntPtr.Zero;
+            }
+        }
+        else if (msg is WM_SYSKEYUP or WM_KEYUP)
+        {
+            int vk = wParam.ToInt32();
+            if (vk is VK_MENU or VK_LMENU or VK_RMENU)
+            {
+                bool isRightAlt = vk == VK_RMENU || (vk == VK_MENU && (lParam.ToInt64() & (1L << 24)) != 0);
+                var (cx, cy) = CurrentPointerPhysicalPx();
+                if (_session.OnAltKeyUp(isRightAlt, cx, cy))
+                    ApplySelectionModeVisuals();
+                if (msg == WM_SYSKEYUP)
+                {
+                    handled = true;
+                    return IntPtr.Zero;
+                }
+            }
+            else if (msg == WM_SYSKEYUP && vk == VK_F10)
+            {
+                handled = true;
+                return IntPtr.Zero;
+            }
+        }
+        return IntPtr.Zero;
+    }
+
+    private void OnWindowDeactivated(object? sender, EventArgs e)
+    {
+        if (_completed) return;
+        var (cx, cy) = CurrentPointerPhysicalPx();
+        if (_session.OnWindowDeactivated(cx, cy))
+            ApplySelectionModeVisuals();
+        // Alt+Tab 切走窗口且左键未按下时彻底清理半成品拖动状态，防止回来后状态卡死。
+        if (_session.IsDragging && Mouse.LeftButton != MouseButtonState.Pressed)
+        {
+            _downSniffed = null;
+            ResetSelection();
+        }
     }
 
     private void PlaceOnMonitor()
@@ -197,10 +329,19 @@ public partial class CaptureOverlay : Window
         _scale = dpi.DpiScaleX;
         Width = _frozen.PixelWidth / _scale;
         Height = _frozen.PixelHeight / _scale;
-        if (SelectionMath.IsUsable(_selection))
+        _lastLayout = null;
+        _lastLoupeLeft = double.NaN;
+        _lastLoupeTop = double.NaN;
+        _lastSizeTagLeft = double.NaN;
+        _lastSizeTagTop = double.NaN;
+        _cachedSizeTagMaxWidth = double.NaN;
+        _lensX = -1;
+        if (SelectionMath.IsUsable(_session.Selection))
             RenderSelection();
         else
             RenderDim();
+        if (Loupe.Visibility == Visibility.Visible && NativeMethods.GetCursorPos(out var cursor))
+            QueueLens(new Point((cursor.X - _originX) / _scale, (cursor.Y - _originY) / _scale));
     }
 
     protected override void OnDpiChanged(DpiScale oldDpi, DpiScale newDpi)
@@ -214,81 +355,355 @@ public partial class CaptureOverlay : Window
     {
         base.OnMouseEnter(e);
         PointerEntered?.Invoke(this);
+        QueueLens(e.GetPosition(Root));
     }
 
     private void OnLoaded(object sender, RoutedEventArgs e)
     {
         PlaceOnMonitor();
         SyncScaleFromDpi(VisualTreeHelper.GetDpi(this));
+        // 记录启动截图瞬间左右 Alt 物理状态：若由 Alt+Z / Alt+C 触发且 Alt 尚未松开，
+        // 标记忽略该残留 Alt 直至其完整释放，绝不误入移动模式。
+        _session.InitializeAltState(NativeMethods.IsLeftAltPressed(), NativeMethods.IsRightAltPressed());
+        if (NativeMethods.GetCursorPos(out var cursor))
+        {
+            _lastPolledCursorX = cursor.X;
+            _lastPolledCursorY = cursor.Y;
+            QueueLens(new Point((cursor.X - _originX) / _scale, (cursor.Y - _originY) / _scale));
+        }
+        if (!_completed)
+            _cursorWatchTimer.Start();
 
         var dpi = VisualTreeHelper.GetDpi(this);
         Log.Debug($"覆盖层 {_frozen.PixelWidth}x{_frozen.PixelHeight}px @({_originX},{_originY}) " +
                   $"scale={_scale:F3} dpi={dpi.DpiScaleX:F3} 窗口={Width:F1}x{Height:F1}dip");
     }
 
+    private HwndSource? _hwndSource;
+    private readonly System.Windows.Threading.DispatcherTimer _lensTimer =
+        new(System.Windows.Threading.DispatcherPriority.Render);
+    // 兜底光标同步：仅在截图窗口存活期间运行（关闭立即停止），静止时 0 渲染 0 分配，
+    // 仅当系统焦点锁/外部菜单短暂吞掉 WM_MOUSEMOVE 且物理光标确实移动时接管刷新，防止放大镜卡死。
+    private readonly System.Windows.Threading.DispatcherTimer _cursorWatchTimer =
+        new(System.Windows.Threading.DispatcherPriority.Render) { Interval = TimeSpan.FromMilliseconds(32) };
+    private readonly Key _copyKey;
+    private GlassLens? _lens;
+    private BitmapSource? _lensSource;
+    private Point _lensPoint;
+    private long _lastLensFrame;
+    private long _lastMouseMoveTick;
+    private int _lastPolledCursorX = int.MinValue, _lastPolledCursorY = int.MinValue;
+    private int _lensX = -1, _lensY = -1;
+    private double _lastLoupeLeft = double.NaN, _lastLoupeTop = double.NaN;
+    private bool? _lastDarkCaption;
+    private bool _placementDirty;
+    private LoupeLayoutInput? _lastLayout;
+    private bool _captionDark = true;
+    private int[]? _captionSampleBuf;
+
+    private void CursorWatchTick(object? sender, EventArgs e)
+    {
+        if (_completed || !IsVisible)
+        {
+            _cursorWatchTimer.Stop();
+            return;
+        }
+        if (!NativeMethods.GetCursorPos(out var cursor)) return;
+        if (Environment.TickCount64 - _lastMouseMoveTick <= 40) return;
+        if (cursor.X == _lastPolledCursorX && cursor.Y == _lastPolledCursorY) return;
+        _lastPolledCursorX = cursor.X;
+        _lastPolledCursorY = cursor.Y;
+
+        // 正常 OnMouseMove 活跃时不介入；仅当 MouseMove 未送达时兜底同步放大镜。
+
+        bool insideMonitor = cursor.X >= _originX && cursor.X < _originX + _frozen.PixelWidth &&
+                             cursor.Y >= _originY && cursor.Y < _originY + _frozen.PixelHeight;
+        if (!insideMonitor)
+        {
+            if (!_session.IsDragging && Loupe.Visibility == Visibility.Visible)
+                HideLens();
+            return;
+        }
+        QueueLens(new Point((cursor.X - _originX) / _scale, (cursor.Y - _originY) / _scale));
+    }
+
+    private void HideLens()
+    {
+        _lensTimer.Stop();
+        if (Loupe.Visibility != Visibility.Collapsed)
+            Loupe.Visibility = Visibility.Collapsed;
+        _lastLayout = null;
+        _lastLoupeLeft = double.NaN;
+        _lastLoupeTop = double.NaN;
+    }
+
+    private void QueueLens(Point point)
+    {
+        _lensPoint = point;
+        long delay = 16 - (Environment.TickCount64 - _lastLensFrame);
+        if (delay <= 0 || Loupe.Visibility != Visibility.Visible)
+            LensTick(null, EventArgs.Empty);
+        else if (!_lensTimer.IsEnabled)
+        {
+            _lensTimer.Interval = TimeSpan.FromMilliseconds(delay);
+            _lensTimer.Start();
+        }
+    }
+
+    private void LensTick(object? sender, EventArgs e)
+    {
+        _lensTimer.Stop();
+        if (_completed || !IsVisible) return;
+        ShowLens(_lensPoint);
+    }
+
+    private void ShowLens(Point point)
+    {
+        double width = _frozen.PixelWidth / _scale, height = _frozen.PixelHeight / _scale;
+        // 仅当光标已离开当前显示器（跨到另一块显示器）时才隐藏本屏放大镜；
+        // 光标在本屏内时放大镜始终保持显示，绝不通过隐藏规避遮挡。
+        if (point.X < 0 || point.Y < 0 || point.X >= width || point.Y >= height)
+        {
+            HideLens();
+            return;
+        }
+        // DIP conversion can return 119.999999 for physical pixel 120.
+        int x = Math.Min(_frozen.PixelWidth - 1, (int)(point.X * _scale + 1e-6));
+        int y = Math.Min(_frozen.PixelHeight - 1, (int)(point.Y * _scale + 1e-6));
+        var desiredKey = GlassLensMapKey.Create(_scale);
+        if (_lens == null || _lens.MapKey != desiredKey)
+        {
+            _lens?.Dispose();
+            _lens = new GlassLens(_scale);
+            LensImage.Source = _lens.Surface;
+            _lensX = -1;
+            _lastDarkCaption = null;
+        }
+
+        // 在单次协同计算中同时确定放大镜方位与尺寸标签避让位置（零堆分配、零循环跳动）。
+        var (loupeLeft, loupeTop, posChanged) = ApplyFloatingPlacements(point, width, height);
+
+        bool pixelChanged = _lensX != x || _lensY != y;
+        if (pixelChanged || posChanged)
+        {
+            _lensSource ??= _frozen.Format == PixelFormats.Bgr32 || _frozen.Format == PixelFormats.Bgra32
+                || _frozen.Format == PixelFormats.Pbgra32 ? _frozen
+                : new FormatConvertedBitmap(_frozen, PixelFormats.Bgr32, null, 0);
+            if (pixelChanged)
+            {
+                _lens.Update(_lensSource, x, y);
+                _lensX = x;
+                _lensY = y;
+                int rgb = _lens.CenterRgb;
+                LensCoords.Text = $"({x},{y}) #{rgb:X6}";
+            }
+            bool darkCaption = SampleCaptionBackgroundIsLight(_lensSource, loupeLeft, loupeTop);
+            if (_lastDarkCaption != darkCaption)
+            {
+                _lastDarkCaption = darkCaption;
+                LensCoords.Foreground = darkCaption ? Brushes.Black : Brushes.White;
+                CoordHalo.Color = darkCaption ? Colors.White : Colors.Black;
+            }
+        }
+        _placementDirty = false;
+        _lastLensFrame = Environment.TickCount64;
+        if (Loupe.Visibility != Visibility.Visible)
+            Loupe.Visibility = Visibility.Visible;
+    }
+
+    /// <summary>
+    /// 统一在单次布局计算中确定放大镜与尺寸标签的协同位置（当前显示器本地 DIP 空间），
+    /// 位置未变时不重复写 Canvas 属性，避免双向反馈循环跳动与冗余布局开销。
+    /// </summary>
+    private (double LoupeLeft, double LoupeTop, bool LoupeMoved) ApplyFloatingPlacements(
+        Point cursorDip, double screenWidthDip, double screenHeightDip)
+    {
+        var currentSelPx = _session.Selection;
+        bool hasSelection = _session.IsDragging && SizeTag.Visibility == Visibility.Visible;
+        Rect selectionDip = hasSelection ? ToDip(currentSelPx) : Rect.Empty;
+        bool hasSizeTag = hasSelection;
+
+        bool hasOtherTag = !hasSelection && SniffTag.Visibility == Visibility.Visible &&
+                           _lastSniffTagRect.Width > 0 && _lastSniffTagRect.Height > 0;
+
+        var input = new LoupeLayoutInput(
+            CursorX: cursorDip.X,
+            CursorY: cursorDip.Y,
+            ScreenWidth: screenWidthDip,
+            ScreenHeight: screenHeightDip,
+            LoupeWidth: Loupe.Width,
+            LoupeHeight: Loupe.Height,
+            IsDragging: _session.IsDragging,
+            IsMovingSelection: _session.IsMoving,
+            HasSelection: hasSelection,
+            SelectionRect: selectionDip,
+            AnchorX: _session.AnchorX / _scale,
+            AnchorY: _session.AnchorY / _scale,
+            ActiveX: _session.ActiveX / _scale,
+            ActiveY: _session.ActiveY / _scale,
+            HasSizeTag: hasSizeTag,
+            SizeTagWidth: hasSizeTag ? _cachedSizeTagSize.Width : 0,
+            SizeTagHeight: hasSizeTag ? _cachedSizeTagSize.Height : 0,
+            HasOtherTag: hasOtherTag,
+            OtherTagRect: hasOtherTag ? _lastSniffTagRect : Rect.Empty);
+
+        // 拖动绘制与放大镜采样可能共用同一帧，避免重复评分。
+        if (_lastLayout is { } last && last.Equals(input))
+            return (_lastLoupeLeft, _lastLoupeTop, _placementDirty);
+        _lastLayout = input;
+        var result = _loupePlacement.Compute(in input);
+
+        bool loupeMoved = false;
+        if (result.LoupeRect.X != _lastLoupeLeft)
+        {
+            Canvas.SetLeft(Loupe, result.LoupeRect.X);
+            _lastLoupeLeft = result.LoupeRect.X;
+            loupeMoved = true;
+        }
+        if (result.LoupeRect.Y != _lastLoupeTop)
+        {
+            Canvas.SetTop(Loupe, result.LoupeRect.Y);
+            _lastLoupeTop = result.LoupeRect.Y;
+            loupeMoved = true;
+        }
+
+        if (result.HasSizeTag)
+        {
+            if (result.SizeTagRect.X != _lastSizeTagLeft)
+            {
+                Canvas.SetLeft(SizeTag, result.SizeTagRect.X);
+                _lastSizeTagLeft = result.SizeTagRect.X;
+            }
+            if (result.SizeTagRect.Y != _lastSizeTagTop)
+            {
+                Canvas.SetTop(SizeTag, result.SizeTagRect.Y);
+                _lastSizeTagTop = result.SizeTagRect.Y;
+            }
+        }
+
+        _placementDirty |= loupeMoved;
+        return (result.LoupeRect.X, result.LoupeRect.Y, _placementDirty);
+    }
+
+    /// <summary>
+    /// 采样放大框下方坐标文字背后的实际桌面背景亮度（叠加暗幕 #24000000 权重与滞回阈值），
+    /// 保证无边框文字在浅色/深色桌面上均清晰可读且不闪烁。
+    /// </summary>
+    private unsafe bool SampleCaptionBackgroundIsLight(BitmapSource source, double loupeLeftDip, double loupeTopDip)
+    {
+        int rx = Math.Clamp((int)Math.Round((loupeLeftDip + 18) * _scale), 0, source.PixelWidth - 1);
+        int rw = Math.Clamp((int)Math.Round(120 * _scale), 1, source.PixelWidth - rx);
+        int ry = Math.Clamp((int)Math.Round((loupeTopDip + 127) * _scale), 0, source.PixelHeight - 1);
+
+        if (_captionSampleBuf is null || _captionSampleBuf.Length < rw)
+            _captionSampleBuf = new int[rw];
+
+        fixed (int* bufPtr = _captionSampleBuf)
+        {
+            source.CopyPixels(new Int32Rect(rx, ry, rw, 1), (IntPtr)bufPtr, rw * sizeof(int), rw * sizeof(int));
+        }
+
+        long sum = 0;
+        int count = 0;
+        int step = Math.Max(1, (int)Math.Round(2 * _scale));
+        for (int i = 0; i < rw; i += step)
+        {
+            int rgb = _captionSampleBuf[i];
+            sum += 54 * ((rgb >> 16) & 255) + 183 * ((rgb >> 8) & 255) + 19 * (rgb & 255);
+            count++;
+        }
+        if (count == 0) return _captionDark;
+
+        // 暗幕 #24000000 透明度约 36/255，背景亮度约衰减至 219/255 ≈ 0.859。
+        long dimmedSum = sum * 219 / 255;
+        _captionDark = dimmedSum >= (_captionDark ? 115L : 145L) * 256 * count;
+        return _captionDark;
+    }
+
     protected override void OnMouseLeftButtonDown(MouseButtonEventArgs e)
     {
         base.OnMouseLeftButtonDown(e);
-        if (_dragging) return;
-        _dragging = true;
-        _startPx = ToPx(e.GetPosition(Root));
+        if (_session.IsDragging) return;
+        var dip = e.GetPosition(Root);
+        var (cx, cy) = ToPxInt(dip);
+        // 同步物理 Alt 键态（避免启动热键 Alt 早已释放但窗口未收到 KeyUp 导致残留锁未解）。
+        _session.ReconcileAltState(NativeMethods.IsLeftAltPressed(), NativeMethods.IsRightAltPressed(), cx, cy);
         // 记下按下点：抬起时靠它判断「单击」还是「拖框」。不能用选区尺寸判断——
         // 用户可能点在嗅探框里只挪了 2px，那时选区几乎为零，会把单击误判成空拖。
-        _downPx = _startPx;
+        _downPx = new Point(cx, cy);
         // 记下按下前看到的嗅探框：紧接着的 SetSniffed(null) 会把 _sniffed 清掉，
         // 而单击采纳要用的正是用户按下时看到的那个框。
         _downSniffed = _sniffed;
-        // 进入拖动前清掉嗅探高亮，否则拖框时黄框还挂着。
+        // 进入拖动前清掉嗅探高亮，否则拖框时候选框还挂着。
         SetSniffed(null);
         // 新的一次拖选从空白开始，不沿用上一次留下的框（包括空拖之后残留的）。
         ResetSelection();
+        _session.BeginSelection(cx, cy);
+        ApplySelectionModeVisuals();
         CaptureMouse();
+        QueueLens(dip);
         e.Handled = true;
     }
 
     protected override void OnMouseMove(MouseEventArgs e)
     {
         base.OnMouseMove(e);
+        _lastMouseMoveTick = Environment.TickCount64;
+        _lastPolledCursorX = int.MinValue; // Reconcile once after the final mouse event.
+        var dip = e.GetPosition(Root);
+        _lensPoint = dip;
         // 左键还必须真的按着：鼠标捕获可能已经丢了（Alt+Tab、别的窗口 SetCapture、UAC 弹窗），
-        // 只信 _dragging 的话选区会跟着不按键的光标跑，下一次零星的松开还会提交出一个假矩形。
-        if (!_dragging || e.LeftButton != MouseButtonState.Pressed)
+        // 只信 IsDragging 的话选区会跟着不按键的光标跑，下一次零星的松开还会提交出一个假矩形。
+        if (!_session.IsDragging || e.LeftButton != MouseButtonState.Pressed)
         {
             // 不在拖动中才探测：拖动时探测会跟着鼠标乱闪，而且拖框要的精度比嗅探高。
-            // 走这个分支却还挂着 _dragging，说明左键已经松了（鼠标捕获丢了），
-            // 这次拖作废——顺手清掉按下时记下的嗅探框，免得之后零星的松开把它当成单击采纳。
-            if (_dragging) _downSniffed = null;
-            ProbeUnderCursor(e.GetPosition(Root));
-            return;
+            // 走这个分支却还挂着拖动状态，说明左键已经松了（鼠标捕获丢了），
+            // 这次拖作废——顺手清掉按下时记下的嗅探框与半成品选区。
+            if (_session.IsDragging)
+            {
+                _downSniffed = null;
+                ResetSelection();
+            }
+            ProbeUnderCursor(dip);
         }
-        UpdateSelection(e.GetPosition(Root));
+        else
+        {
+            UpdateSelection(dip);
+        }
+        // 先更新本次指针对应的选区与标签，再采样，避免旧选区干扰方向迟滞。
+        QueueLens(dip);
     }
 
     protected override void OnLostMouseCapture(MouseEventArgs e)
     {
         base.OnLostMouseCapture(e);
-        if (!_dragging) return;
-        // 拖到一半被打断：丢掉半成品选区，等用户重新拖。
-        _dragging = false;
+        if (!_session.IsDragging) return;
+        // 拖到一半被打断：丢掉半成品选区并退出移动模式，等用户重新拖。
+        _downSniffed = null;
         ResetSelection();
+        QueueLens(Mouse.GetPosition(Root));
     }
 
     protected override void OnMouseLeftButtonUp(MouseButtonEventArgs e)
     {
         base.OnMouseLeftButtonUp(e);
-        if (!_dragging) return;
-        _dragging = false;
-        var adopt = IsClick(e.GetPosition(Root)) ? _downSniffed : null;
+        if (!_session.IsDragging) return;
+        var dip = e.GetPosition(Root);
+        var (cx, cy) = ToPxInt(dip);
+        QueueLens(dip);
+        var adopt = !_session.IsMoving && IsClick(dip) ? _downSniffed : null;
         _downSniffed = null;
-        // 收尾也要更新：消息队列可能把最后一次 move 合并掉，只按 up 的位置重新算一遍。
-        UpdateSelection(e.GetPosition(Root));
+        // 收尾更新：若正在按住 Alt 移动，直接按移动状态提交当前选区，绝不重算为普通拖动。
+        var finalRect = _session.CompleteSelection(cx, cy);
+        ApplySelectionModeVisuals();
         if (IsMouseCaptured) ReleaseMouseCapture();
-        if (!SelectionMath.IsUsable(_selection))
+        if (!SelectionMath.IsUsable(finalRect))
         {
             // 空拖：如果刚才是「单击」（位移小于 ClickSlopPx）且按下时有嗅探框，就采纳它，
-            // 一次点击直接截图，不必再拖边框；Shift 锁正方形对他不适用（嗅探区域是控件边界）。
+            // 一次点击直接截图，不必再拖边框。
             if (adopt is not null)
             {
-                _selection = adopt.Value;
+                _session.AdoptSelection(adopt.Value);
                 Commit();
                 return;
             }
@@ -297,15 +712,16 @@ public partial class CaptureOverlay : Window
             ResetSelection();
             return;
         }
+        RenderSelection();
         Commit();
     }
 
     /// <summary>抬起点距按下点是否小于 <see cref="ClickSlopPx"/>（物理像素），即「单击」而非拖框。</summary>
     private bool IsClick(Point dip)
     {
-        var px = ToPx(dip);
-        var dx = px.X - _downPx.X;
-        var dy = px.Y - _downPx.Y;
+        var (px, py) = ToPxInt(dip);
+        var dx = px - _downPx.X;
+        var dy = py - _downPx.Y;
         return dx * dx + dy * dy < ClickSlopPx * ClickSlopPx;
     }
 
@@ -319,12 +735,45 @@ public partial class CaptureOverlay : Window
 
     private void UpdateSelection(Point dip)
     {
-        var px = ToPx(dip);
-        var rect = SelectionMath.Normalize((int)_startPx.X, (int)_startPx.Y, (int)px.X, (int)px.Y);
-        if (Keyboard.Modifiers.HasFlag(ModifierKeys.Shift)) rect = SelectionMath.Square(rect);
-        _selection = SelectionMath.Clamp(rect, _frozen.PixelWidth, _frozen.PixelHeight);
-        RenderSelection();
+        var (cx, cy) = ToPxInt(dip);
+        // 一旦拖出点击范围，折回起点也不应误采纳整个候选窗口。
+        if (_downSniffed is not null && !IsClick(dip))
+            _downSniffed = null;
+        // 在现有鼠标事件中轻量同步物理 Alt 键态作为键盘事件丢失兜底（无额外轮询与内存分配）。
+        if (_session.ReconcileAltState(NativeMethods.IsLeftAltPressed(), NativeMethods.IsRightAltPressed(), cx, cy))
+            ApplySelectionModeVisuals();
+        if (_session.UpdatePointer(cx, cy))
+            RenderSelection();
     }
+
+    /// <summary>切换「自由框选」与「按住 Alt 整体移动选区」的轻量视觉反馈（仅状态变化时更新）。</summary>
+    private void ApplySelectionModeVisuals()
+    {
+        bool moving = _session.IsMoving;
+        if (_visualMoveMode == moving) return;
+        _visualMoveMode = moving;
+
+        Cursor = moving ? Cursors.SizeAll : Cursors.Cross;
+        Sel.Stroke = moving ? s_moveStrokeBrush : Brushes.White;
+        MoveIcon.Visibility = moving ? Visibility.Visible : Visibility.Collapsed;
+        SizeTag.BorderBrush = moving ? s_moveTagBorderBrush : s_defaultTagBorderBrush;
+
+        if (moving) _downSniffed = null;
+        if (_session.IsDragging && SelectionMath.IsUsable(_session.Selection))
+            RenderSelection();
+    }
+
+    /// <summary>获取当前鼠标相对冻结帧左上角的物理像素坐标（优先使用 Win32 实时物理坐标）。</summary>
+    private (int X, int Y) CurrentPointerPhysicalPx()
+    {
+        if (NativeMethods.GetCursorPos(out var pt))
+            return (pt.X - _originX, pt.Y - _originY);
+        return ToPxInt(Mouse.GetPosition(Root));
+    }
+
+    /// <summary>DIP → 物理像素整数。鼠标位置从这个边界进入像素世界。</summary>
+    private (int X, int Y) ToPxInt(Point dip) =>
+        CaptureSelectionSession.DipToPhysicalPixel(dip.X, dip.Y, _scale);
 
     /// <summary>DIP → 物理像素。鼠标位置从这个边界进入像素世界。</summary>
     private Point ToPx(Point dip) => new(dip.X * _scale, dip.Y * _scale);
@@ -356,7 +805,7 @@ public partial class CaptureOverlay : Window
         }
         var bounds = new Rect(0,0,_frozen.PixelWidth/_scale,_frozen.PixelHeight/_scale);
         if (_dimOuter.Rect != bounds) _dimOuter.Rect = bounds;
-        var hole = SelectionMath.IsUsable(_selection) ? _selection : _sniffed;
+        var hole = SelectionMath.IsUsable(_session.Selection) ? _session.Selection : _sniffed;
         var inner = hole is null ? Rect.Empty : ToDip(hole.Value);
         if (_dimHole.Rect != inner) _dimHole.Rect = inner;
     }
@@ -395,7 +844,7 @@ public partial class CaptureOverlay : Window
 
         if (sw.ElapsedMilliseconds > ProbeBudgetMs)
         {
-            // 慢探测的结果可能是「很久以前的坐标对应的控件」，采信它会让黄框乱跳，直接当没命中。
+            // 慢探测的结果可能是「很久以前的坐标对应的控件」，采信它会让候选框乱跳，直接当没命中。
             // 注意：这里**不**每次超预算都 SetSniffed(null)——那本身又是一次全屏暗幕重绘，
             // 慢宿主下等于每次移动都重建一次几何。只在真正停用时清一次。
             if (++_probeSlowCount >= ProbeSlowLimit)
@@ -411,7 +860,7 @@ public partial class CaptureOverlay : Window
         if (hit is null)
         {
             // v0.5.1 诊断：嗅探没命中时把原因记下来（节流后频率很低，不会刷日志）。
-            // 没有这行就只能靠猜——"黄框不出现"可能是没找到窗口、也可能是被过滤了。
+            // 没有这行就只能靠猜——"候选框不出现"可能是没找到窗口、也可能是被过滤了。
             if (WindowSniffer.LastRejectReason is { } reason)
             {
                 Log.Debug($"嗅探未命中 @{screenX},{screenY}: {reason}");
@@ -468,12 +917,16 @@ public partial class CaptureOverlay : Window
         // 注意早退条件必须是「两个都 null」——_sniffed 有值而新 region 为 null 时仍要走完整路径把框清掉。
         if (region is null && _sniffed is null) return;
 
+        if (region is { } next && _sniffed is { } last && next.Equals(last)
+            && _sniffScale == _scale && SniffText.Text == label) return;
+        _sniffScale = _scale;
         _sniffed = region;
 
         if (region is null)
         {
             SniffBox.Visibility = Visibility.Collapsed;
             SniffTag.Visibility = Visibility.Collapsed;
+            _lastSniffTagRect = Rect.Empty;
             // 没嗅探框了，暗幕相应恢复成「要么挖手拖选区、要么整屏压暗」。
             RenderDim();
             return;
@@ -488,15 +941,10 @@ public partial class CaptureOverlay : Window
         Canvas.SetLeft(SniffBox, dip.X);
         Canvas.SetTop(SniffBox, dip.Y);
 
-        // 沿用既有「宽 × 高」格式（与 SizeTag 一致），名字后面接一个空格。
-        var size = $"{px.Width} × {px.Height}";
-        SniffText.Text = label.Length == 0 ? size : $"{label} {size}";
-        SniffTag.Visibility = Visibility.Visible;
-        Canvas.SetLeft(SniffTag, Math.Max(0, dip.X));
-        // 标签默认放框上方（与 SizeTag 相同的 26px 偏移）；框贴着屏幕顶时翻进框内顶部，
-        // 免得标签跑出屏幕看不见。
-        var tagTop = dip.Y - 26;
-        Canvas.SetTop(SniffTag, tagTop < 0 ? Math.Max(0, dip.Y + 2) : tagTop);
+        SniffText.Text = label;
+        SniffSize.Margin = new Thickness(label.Length == 0 ? 0 : 8, 0, 0, 0);
+        SniffSize.Text = $"{px.Width} × {px.Height}";
+        _lastSniffTagRect = PositionTag(SniffTag, dip);
 
         // 暗幕给嗅探框挖洞：框内保持原样亮着，才能判断要不要截这块。
         RenderDim();
@@ -504,8 +952,9 @@ public partial class CaptureOverlay : Window
 
     private void RenderSelection()
     {
+        var current = _session.Selection;
         // 物理像素 → DIP。画布上的所有元素都活在 DIP 里。
-        var sel = ToDip(_selection);
+        var sel = ToDip(current);
 
         Sel.Visibility = Visibility.Visible;
         Sel.Width = sel.Width;
@@ -516,44 +965,107 @@ public partial class CaptureOverlay : Window
         // 暗幕用 EvenOdd 在整屏矩形里挖掉选区：洞里的冻结帧保持原样，洞外压暗。
         RenderDim();
 
-        SizeText.Text = $"{_selection.Width} × {_selection.Height}";
-        SizeTag.Visibility = Visibility.Visible;
-        Canvas.SetLeft(SizeTag, Math.Max(0, sel.X));
-        Canvas.SetTop(SizeTag, Math.Max(0, sel.Y - 26));
+
+        if (SizeTag.Visibility != Visibility.Visible)
+            SizeTag.Visibility = Visibility.Visible;
+
+        EnsureSizeTagMeasured(current);
+        double width = _frozen.PixelWidth / _scale, height = _frozen.PixelHeight / _scale;
+        ApplyFloatingPlacements(_lensPoint, width, height);
+    }
+
+    /// <summary>仅当尺寸标签文案、移动图标或最大宽度变化时才重新 Measure，Alt 整体移动期间 0 次 Measure。</summary>
+    private void EnsureSizeTagMeasured(Int32Rect current)
+    {
+        const double gap = 4;
+        double width = _frozen.PixelWidth / _scale;
+        double maxWidth = Math.Clamp(width - 2 * gap, 0, 320);
+        bool moveIconVisible = MoveIcon.Visibility == Visibility.Visible;
+
+        bool textChanged = _tagWidthPx != current.Width || _tagHeightPx != current.Height;
+        if (textChanged)
+        {
+            SizeText.Text = $"{current.Width} × {current.Height}";
+            _tagWidthPx = current.Width;
+            _tagHeightPx = current.Height;
+        }
+
+        if (!textChanged &&
+            _cachedSizeTagSize.Width > 0 &&
+            _cachedSizeMoveIcon == moveIconVisible &&
+            _cachedSizeTagMaxWidth == maxWidth)
+        {
+            return;
+        }
+
+        _cachedSizeMoveIcon = moveIconVisible;
+        _cachedSizeTagMaxWidth = maxWidth;
+        SizeTag.MaxWidth = maxWidth;
+        SizeTag.Child.InvalidateMeasure();
+        SizeTag.InvalidateMeasure();
+        SizeTag.Measure(new Size(maxWidth, double.PositiveInfinity));
+        _cachedSizeTagSize = SizeTag.DesiredSize;
+    }
+
+    private Rect PositionTag(Border tag, Rect selection)
+    {
+        const double gap = 4;
+        double width = _frozen.PixelWidth / _scale, height = _frozen.PixelHeight / _scale;
+        tag.MaxWidth = Math.Clamp(width - 2 * gap, 0, 320);
+        tag.Visibility = Visibility.Visible;
+        // 标签文字可能刚刚变化；同步测量前主动使父级布局失效，避免沿用上一帧宽度。
+        tag.Child.InvalidateMeasure();
+        tag.InvalidateMeasure();
+        tag.Measure(new Size(tag.MaxWidth, double.PositiveInfinity));
+        var size = tag.DesiredSize;
+        double y = selection.Top - gap - size.Height;
+        if (y < gap)
+            y = selection.Height < size.Height + 2 * gap
+                ? selection.Bottom + gap : selection.Top + gap;
+        double x = Math.Clamp(selection.Left, gap, Math.Max(gap, width - size.Width - gap));
+        y = Math.Clamp(y, gap, Math.Max(gap, height - size.Height - gap));
+        Canvas.SetLeft(tag, x);
+        Canvas.SetTop(tag, y);
+        return new Rect(x, y, size.Width, size.Height);
     }
 
     /// <summary>丢弃当前选区，回到「整屏压暗、没有洞」的初始画面。</summary>
     private void ResetSelection()
     {
-        _selection = default;
+        _session.Reset();
+        ApplySelectionModeVisuals();
         Sel.Visibility = Visibility.Collapsed;
         SizeTag.Visibility = Visibility.Collapsed;
-        // 只清选区：_sniffed 不动（Alt+Tab 回来后用户还想用那个黄框）。
+        _lastLayout = null;
+        _lastSizeTagLeft = double.NaN;
+        _lastSizeTagTop = double.NaN;
+        // 只清选区：_sniffed 不动（Alt+Tab 回来后用户还想用那个候选框）。
         RenderDim();
     }
 
     private void Commit()
     {
         if (_completed) return;
+        var rect = _session.Selection;
         // A stored CroppedBitmap would keep its entire monitor alive. Selection-only
         // results are temporary; a full-screen shot already owns exactly its pixels.
         if (_selectionOnly)
         {
-            _result = new CroppedBitmap(_frozen,_selection);
+            _result = new CroppedBitmap(_frozen, rect);
             _result.Freeze();
         }
-        else if (_frozen.IsFrozen && _selection.Width == _frozen.PixelWidth &&
-                 _selection.Height == _frozen.PixelHeight)
+        else if (_frozen.IsFrozen && rect.Width == _frozen.PixelWidth &&
+                 rect.Height == _frozen.PixelHeight)
             _result = _frozen;
         else
-            _result = BitmapRegion.Copy(_frozen,_selection);
+            _result = BitmapRegion.Copy(_frozen, rect);
 
         // 长截图模式只把 _result 当作「用户已确认」的信号，真正的返回值是 ShowDialogAndSelect
         // 换算出的屏幕绝对矩形；这里除了日志分支外与普通截图路径完全一致。
         if (_selectionOnly)
-            Log.Debug($"长截图选区 {_selection.X + _originX},{_selection.Y + _originY} {_selection.Width}x{_selection.Height}px");
+            Log.Debug($"长截图选区 {rect.X + _originX},{rect.Y + _originY} {rect.Width}x{rect.Height}px");
         else
-            Log.Debug($"选区 {_selection.X + _originX},{_selection.Y + _originY} {_selection.Width}x{_selection.Height}px");
+            Log.Debug($"选区 {rect.X + _originX},{rect.Y + _originY} {rect.Width}x{rect.Height}px");
 
         _completed = true;
         Completed?.Invoke(this, _result);
@@ -564,13 +1076,55 @@ public partial class CaptureOverlay : Window
     {
         _result = null;
         if (_completed) return;
+        _downSniffed = null;
+        ResetSelection();
+        if (IsMouseCaptured) ReleaseMouseCapture();
         _completed = true;
         Completed?.Invoke(this, null);
         Close();
     }
 
+    private void OnPreviewKeyUp(object sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.System && e.SystemKey is Key.LeftAlt or Key.RightAlt or Key.F10)
+        {
+            if (e.SystemKey is Key.LeftAlt or Key.RightAlt)
+            {
+                var (cx, cy) = CurrentPointerPhysicalPx();
+                if (_session.OnAltKeyUp(e.SystemKey == Key.RightAlt, cx, cy))
+                    ApplySelectionModeVisuals();
+            }
+            e.Handled = true;
+        }
+    }
+
     private void OnPreviewKeyDown(object sender, KeyEventArgs e)
     {
+        if (e.Key == Key.System && e.SystemKey is Key.LeftAlt or Key.RightAlt or Key.F10)
+        {
+            if (e.SystemKey is Key.LeftAlt or Key.RightAlt)
+            {
+                var (cx, cy) = CurrentPointerPhysicalPx();
+                if (_session.OnAltKeyDown(e.SystemKey == Key.RightAlt, e.IsRepeat, cx, cy))
+                    ApplySelectionModeVisuals();
+            }
+            e.Handled = true;
+            return;
+        }
+        if (e.Key == _copyKey && Keyboard.Modifiers == ModifierKeys.None && !NativeMethods.IsAltPressed() && !_completed)
+        {
+            e.Handled = true;
+            if (e.IsRepeat || !NativeMethods.GetCursorPos(out var cursor)) return;
+            // Flush a pending throttled pointer move before copying.
+            _lensTimer.Stop();
+            ShowLens(new Point((cursor.X-_originX)/_scale,(cursor.Y-_originY)/_scale));
+            if (_lens == null || Loupe.Visibility != Visibility.Visible) return;
+            if (Services.ClipboardService.TrySetText($"#{_lens.CenterRgb:X6}", out _))
+                Cancel();
+            else
+                LensCoords.Text = "复制失败，请重试";
+            return;
+        }
         if (e.Key == Key.Escape)
         {
             e.Handled = true;
@@ -580,7 +1134,7 @@ public partial class CaptureOverlay : Window
         {
             // 有手拖的选区优先（用户明确框过的比悬停命中的更可信）；
             // 没有就采纳嗅探框，这样「悬停 → 直接 Enter」也能截，不用先点一下。
-            if (SelectionMath.IsUsable(_selection))
+            if (SelectionMath.IsUsable(_session.Selection))
             {
                 e.Handled = true;
                 Commit();
@@ -588,7 +1142,7 @@ public partial class CaptureOverlay : Window
             else if (_sniffed is not null)
             {
                 e.Handled = true;
-                _selection = _sniffed.Value;
+                _session.AdoptSelection(_sniffed.Value);
                 Commit();
             }
         }

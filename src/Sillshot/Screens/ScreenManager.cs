@@ -22,6 +22,7 @@ public sealed class ScreenManager : IDisposable
     private const int SinkSize = 1;
 
     private readonly ShotStore _store;
+    internal Func<bool>? BatchFilePolicy { get; set; }
     private readonly bool _allowTempFiles;
     private PegOptions _pegOptions;
     private string _lineColorMode;
@@ -31,7 +32,30 @@ public sealed class ScreenManager : IDisposable
     private readonly List<EdgeHotspot> _hotspots = new();
     private readonly DispatcherTimer _rebuildTimer;
     private readonly HwndSource _screenSink;
-    private bool _disposed;
+    private readonly RopeColorScheduler _ropeColorScheduler;
+    private volatile bool _disposed;
+    private int _failures;
+    private bool _retryForce;
+    private bool _blocked;
+    private bool _recovering;
+    internal void SetBlocked(bool blocked)
+    {
+        if (_disposed || blocked == _blocked) return;
+        _blocked = blocked;
+        _rebuildTimer.Stop();
+        if (blocked)
+        {
+            Services.ShotDragService.Interrupt();
+            foreach (var hotspot in _hotspots) hotspot.Hide();
+            foreach (var line in _lines) line.SuspendInteraction();
+        }
+        else
+        {
+            _recovering = true;
+            ScheduleRebuild("session resume");
+        }
+    }
+
     private bool _suspended;
     private bool _rebuildPending;
     private bool _pendingForce;
@@ -49,6 +73,7 @@ public sealed class ScreenManager : IDisposable
         _lineColorMode = LineColorModeValue.Normalize(lineColorMode);
         _visibleCount = Math.Clamp(visibleCount, 1, 20);
         _dispatcher = Dispatcher.CurrentDispatcher;
+        _ropeColorScheduler = new RopeColorScheduler(_dispatcher, () => _lines);
         _rebuildTimer = new DispatcherTimer(DispatcherPriority.Normal, _dispatcher)
         {
             Interval = TimeSpan.FromMilliseconds(RebuildDebounceMs)
@@ -75,7 +100,11 @@ public sealed class ScreenManager : IDisposable
     }
 
     /// <summary>改配色模式：下一次重建时生效（配色的窗口属性是 init-only）。</summary>
-    public void SetLineColorMode(string mode) => _lineColorMode = LineColorModeValue.Normalize(mode);
+    public void SetLineColorMode(string mode)
+    {
+        _lineColorMode = LineColorModeValue.Normalize(mode);
+        _ropeColorScheduler.NotifyActivityChanged();
+    }
 
     /// <summary>
     /// 改相框高度上限 / 便笺字体字号：这些值在 PegView 构造时算进尺寸，只能重建窗口才生效。
@@ -88,6 +117,13 @@ public sealed class ScreenManager : IDisposable
     {
         _visibleCount = Math.Clamp(count, 1, 20);
         foreach (var line in _lines) line.SetVisibleCount(_visibleCount);
+    }
+
+    /// <summary>改「绳子粗细」：即时应用到所有显示器绳索，无需重建窗口。</summary>
+    public void SetRopeThicknessScale(double scale)
+    {
+        _pegOptions = _pegOptions with { RopeThicknessScale = scale };
+        foreach (var line in _lines) line.SetRopeThicknessScale(scale);
     }
 
     public IReadOnlyList<LineWindow> Lines => _lines;
@@ -137,7 +173,7 @@ public sealed class ScreenManager : IDisposable
     private IntPtr OnScreenMessage(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
     {
         if (msg == NativeMethods.WM_DISPLAYCHANGE) ScheduleRebuild("WM_DISPLAYCHANGE");
-        else if (msg == NativeMethods.WM_SETTINGCHANGE && wParam.ToInt32() == NativeMethods.SPI_SETLOGICALDPIOVERRIDE)
+        else if (msg == 0x02E0 || (msg == NativeMethods.WM_SETTINGCHANGE && (wParam.ToInt64() == NativeMethods.SPI_SETLOGICALDPIOVERRIDE || wParam.ToInt64() == 0x002F)))
             ScheduleRebuild("WM_SETTINGCHANGE(SPI_SETLOGICALDPIOVERRIDE)");
         return IntPtr.Zero;
     }
@@ -153,6 +189,7 @@ public sealed class ScreenManager : IDisposable
     private void ScheduleRebuild(string reason)
     {
         if (_disposed) return;
+        if (_dispatcher.HasShutdownStarted || _dispatcher.HasShutdownFinished) return;
         if (!_dispatcher.CheckAccess())
         {
             // SystemEvents 的回调在它自己的线程上，重建必须回 UI 线程。
@@ -162,7 +199,7 @@ public sealed class ScreenManager : IDisposable
 
         if (_suspended)
         {
-            CaptureDisplayChanged?.Invoke();
+            if (!_blocked) CaptureDisplayChanged?.Invoke();
             // 覆盖层开着时不能拆窗口：把这次变化并进“截图结束后重建一次”。
             _rebuildPending = true;
             Log.Debug($"屏幕变化：{reason}，截图结束后再重建");
@@ -171,6 +208,7 @@ public sealed class ScreenManager : IDisposable
 
         Log.Debug($"屏幕变化：{reason}，{RebuildDebounceMs}ms 后重建");
         _rebuildTimer.Stop();
+        _rebuildTimer.Interval = TimeSpan.FromMilliseconds(RebuildDebounceMs);
         _rebuildTimer.Start();
     }
 
@@ -178,6 +216,7 @@ public sealed class ScreenManager : IDisposable
     public void SuspendForCapture()
     {
         if (_disposed) return;
+        if (_rebuildTimer.IsEnabled) _rebuildPending = true;
         _suspended = true;
         _rebuildTimer.Stop();
         foreach (var hotspot in _hotspots) hotspot.Hide();
@@ -195,7 +234,7 @@ public sealed class ScreenManager : IDisposable
         _rebuildPending = false;
         _pendingForce = false;
 
-        if (pending) Rebuild(force);
+        if (pending || _recovering) { _retryForce |= force; ScheduleRebuild("capture ended"); }
         // 拓扑没变时 Rebuild 会跳过；这里兜底把（隐藏过的）热区放回来。Show 对已显示窗口是 no-op。
         ShowHotspots();
         Log.Debug($"截图结束：恢复热区{(pending ? "，已处理延迟的屏幕重建" : "")}");
@@ -218,16 +257,52 @@ public sealed class ScreenManager : IDisposable
         }
         _rebuildTimer.Stop();
 
+        _retryForce |= force;
+        if (_blocked) return;
+        try { RebuildStable(_retryForce); }
+        catch (Exception ex)
+        {
+            int delay = DisplayRecovery.RetryMs(++_failures);
+            Log.Error($"屏幕刷新失败，重试延时 {delay}ms", ex);
+            if (delay > 0 && !_disposed && !_blocked)
+            {
+                _rebuildTimer.Interval = TimeSpan.FromMilliseconds(delay);
+                _rebuildTimer.Start();
+            }
+            else if (!_disposed && !_blocked)
+            {
+                _failures = 0;
+                _recovering = false;
+                if (_hasTopology) ShowHotspots();
+            }
+        }
+    }
+
+    private void RebuildStable(bool force)
+    {
         var screens = Forms.Screen.AllScreens;
-        var primaryName = Forms.Screen.PrimaryScreen?.DeviceName ?? "";
+        if (screens.Count(x => x.Primary) != 1 ||
+            screens.Any(x => !DisplayRecovery.Valid(MonitorGeometry.For(x).PhysicalBounds,
+                new PixelRect(x.WorkingArea.Left, x.WorkingArea.Top, x.WorkingArea.Width, x.WorkingArea.Height),
+                MonitorGeometry.For(x).Scale)))
+            throw new InvalidOperationException("显示器工作区尚未就绪");
+        var primaryName = screens.Single(x => x.Primary).DeviceName;
         var topology = DescribeTopology(screens);
         if (!force && _hasTopology && string.Equals(topology, _topology, StringComparison.Ordinal))
         {
             // 壁纸/主题变化也会走 Desktop：拓扑和缩放都没变就别拆窗口。
+            _failures = 0;
+            if (_recovering)
+            {
+                _recovering = false;
+                ShowHotspots();
+                ScreensChanged?.Invoke();
+            }
             Log.Debug($"屏幕拓扑未变化，跳过重建：{topology}");
             return;
         }
 
+        Services.ShotDragService.Interrupt();
         var openDevices = _lines
             .Where(l => l.IsOpen)
             .Select(l => l.DeviceName)
@@ -245,14 +320,20 @@ public sealed class ScreenManager : IDisposable
                 var geometry = MonitorGeometry.For(screen);
                 // 每屏一条线 + 一个顶边热区，两者同生同灭。
                 // （不再有独立底板窗：条子直接浮在桌面上，背景保持完全透明。）
-                var line = new LineWindow(geometry, _store, _pegOptions)
+                bool primary = screen.Primary;
+                var reusable = force ? null : _lines.FirstOrDefault(x => !x.IsClosed &&
+                    x.DeviceName == screen.DeviceName && x.Geometry == geometry && x.IsPrimary == primary);
+                var line = reusable ?? new LineWindow(geometry, _store, _pegOptions)
                 {
                     DeviceName = screen.DeviceName,
                     IsPrimary = string.Equals(screen.DeviceName, primaryName, StringComparison.OrdinalIgnoreCase),
                     AllowTempFiles = _allowTempFiles,
+                    BatchFilePolicy = () => BatchFilePolicy?.Invoke() ?? _allowTempFiles,
                     LineColorMode = _lineColorMode,
+                    ColorScheduler = _ropeColorScheduler,
                     VisibleCount = _visibleCount
                 };
+                newLines.Add(line);
                 var hotspot = new EdgeHotspot(geometry, allBounds)
                 {
                     DeviceName = screen.DeviceName,
@@ -260,16 +341,15 @@ public sealed class ScreenManager : IDisposable
                 };
                 hotspot.Triggered += () => LineRequested?.Invoke(line);
 
-                newLines.Add(line);
                 newHotspots.Add(hotspot);
             }
         }
         catch (Exception ex)
         {
             Log.Error("屏幕重建失败，保留现有窗口", ex);
-            foreach (var line in newLines) line.Dispose();
+            foreach (var line in newLines.Except(_lines)) line.Dispose();
             foreach (var hotspot in newHotspots) hotspot.Dispose();
-            return;
+            throw;
         }
 
         var oldLines = _lines.ToList();
@@ -279,7 +359,10 @@ public sealed class ScreenManager : IDisposable
         _hotspots.Clear();
         _hotspots.AddRange(newHotspots);
 
-        foreach (var line in oldLines) line.Dispose();
+        _failures = 0;
+        _retryForce = _recovering = false;
+        foreach (var line in oldLines.Except(newLines)) line.Dispose();
+        foreach (var line in oldLines.Intersect(newLines)) line.ResetInteraction();
         foreach (var hotspot in oldHotspots) hotspot.Dispose();
         ShowHotspots();
 
@@ -293,9 +376,10 @@ public sealed class ScreenManager : IDisposable
 
         foreach (var line in _lines)
         {
-            if (openDevices.Contains(line.DeviceName)) line.ShowRestored();
+            if (!oldLines.Contains(line) && openDevices.Contains(line.DeviceName)) line.ShowRestored();
         }
 
+        _ropeColorScheduler.SyncDevices(_lines.Select(l => l.DeviceName));
         ScreensChanged?.Invoke();
     }
 
@@ -308,13 +392,13 @@ public sealed class ScreenManager : IDisposable
                 var bounds = screen.Bounds;
                 var geometry = MonitorGeometry.For(screen);
                 return $"{screen.DeviceName}:{bounds.Left},{bounds.Top},{bounds.Width},{bounds.Height}" +
-                       $"@{geometry.Scale:0.###}";
+                       $"@{geometry.Scale:0.###}:{screen.Primary}:{screen.WorkingArea}";
             }));
     }
 
     private void ShowHotspots()
     {
-        if (_hotspotsGloballyPaused)
+        if (_hotspotsGloballyPaused || _blocked || _recovering || _suspended)
         {
             foreach (var hotspot in _hotspots) hotspot.Hide();
             return;
@@ -371,6 +455,7 @@ public sealed class ScreenManager : IDisposable
         _screenSink.RemoveHook(OnScreenMessage);
         _screenSink.Dispose();
 
+        _ropeColorScheduler.Dispose();
         DisposeAll();
     }
 }

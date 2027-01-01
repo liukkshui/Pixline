@@ -77,7 +77,7 @@ public abstract class EraserAnnotation : Annotation
     /// 只画**边界提示**，不铺原图（v0.5.1）。
     ///
     /// 用途：已提交的擦除标注在编辑器里只需要一条"这里擦过"的淡虚线。
-    /// 真正的"露出原图"由 <see cref="EditorOverlay"/> 的剔除逻辑实现
+    /// 真正的"露出原图"由 <see cref="EditorSurface"/> 的剔除逻辑实现
     /// （不画被剔除的标注，画布底层的原图自然露出来），
     /// 所以这里绝不能再填色或贴图——那会把刚露出来的原图重新盖住。
     /// </summary>

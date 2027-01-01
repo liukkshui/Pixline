@@ -58,6 +58,7 @@ public partial class App : Application
     /// </summary>
     private bool _launchMinimized;
     private AppSettings _settings = new();
+    internal string ColorCopyKey => _settings.ColorCopyKey;
     private string _settingsPath = SettingsStore.GetDefaultPath();
 
     private void OnFullScreenStatusChanged(FullscreenStatus status)
@@ -96,27 +97,81 @@ public partial class App : Application
         return FullScreenWatcher.QueryStatusNow().IsMonitorSuppressed(monitorBounds);
     }
 
-    private void OnSessionLocked()
+    private readonly DisplayRecovery _environment = new();
+    private DispatcherTimer? _resumeTimer;
+    private bool _exiting, _editingHotkeys;
+    private bool InputBlocked => _exiting || _environment.Blocked || _resumeTimer != null;
+    private void OnConnectionChanged(bool connected) => QueueTransition(disconnected: !connected);
+    private void OnSessionLocked() => QueueTransition(locked: true);
+    private void OnSessionUnlocked() => QueueTransition(locked: false);
+    private void OnPowerChanged(object sender, Microsoft.Win32.PowerModeChangedEventArgs args)
     {
-        // SystemEvents.SessionSwitch 在自己的线程上触发：所有 WPF/Dispatcher 操作必须
-        // 回 UI 线程执行，否则跨线程访问 DispatcherTimer/Canvas/Window 会抛异常。
-        Dispatcher.InvokeAsync(() =>
-        {
-            if (_screens is null) return;
-            _screens.SetHotspotsEnabled(false);
-            foreach (var line in _screens.Lines) line.SlideOut();
-        });
+        if (args.Mode == Microsoft.Win32.PowerModes.Suspend) QueueTransition(sleeping: true);
+        if (args.Mode == Microsoft.Win32.PowerModes.Resume) QueueTransition(sleeping: false);
     }
 
-    private void OnSessionUnlocked()
+    private void QueueTransition(bool? locked = null, bool? sleeping = null, bool? disconnected = null)
     {
-        // 同上：SystemEvents 线程上只能查 QueryStatusNow()（纯 P/Invoke），UI 操作仍要 marshal。
-        var status = FullScreenWatcher.QueryStatusNow();
+        if (Dispatcher.HasShutdownStarted) return;
         Dispatcher.InvokeAsync(() =>
         {
-            _screens?.SetHotspotsEnabled(true);
-            SyncFullscreenSuppression(status, retractSuppressedLines: false);
-        });
+            if (_exiting || !_environment.Transition(locked, sleeping, disconnected)) return;
+            _resumeTimer?.Stop();
+            _resumeTimer = null;
+            if (_environment.Blocked)
+            {
+                _scrollRunner?.SuspendDesktop();
+                MultiMonitorCaptureSession.Interrupt();
+                _clipboardWatcher?.Pause();
+                _screens?.SetBlocked(true);
+                _wheelTarget = null;
+                return;
+            }
+            var generation = _environment.Generation;
+            var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(350) };
+            _resumeTimer = timer;
+            timer.Tick += (_, _) =>
+            {
+                timer.Stop();
+                if (_exiting || generation != _environment.Generation || _resumeTimer != timer) return;
+                _resumeTimer = null;
+                _screens?.SetBlocked(false);
+                _scrollRunner?.ResumeDesktop();
+                _clipboardWatcher?.Start();
+                SyncFullscreenSuppression(FullScreenWatcher.QueryStatusNow(), retractSuppressedLines: false);
+                if (!_editingHotkeys && _hotkeys is { } keys)
+                {
+                    foreach (var (id, gesture) in new[] { (1, _settings.HotkeyCapture), (2, _settings.HotkeyToggleLine), (5, _settings.HotkeyScrollCapture) })
+                        if (!keys.IsRegisteredAs(id, gesture) && !keys.Register(id, gesture))
+                            _tray?.ShowBalloon("快捷键不可用", $"{gesture} 已被占用，请在设置中更换。");
+                }
+                _tray?.CheckAfterResume();
+            };
+            timer.Start();
+        }, DispatcherPriority.Send);
+    }
+
+    private void RestoreVisibleWindows()
+    {
+        if (InputBlocked) return;
+        foreach (var w in Windows.OfType<Window>().ToArray())
+        {
+            if (!w.IsVisible || w.WindowState != WindowState.Normal ||
+                w is not (HomeWindow or UI.QuickPreview.QuickPreviewWindow) && w.Owner is null) continue;
+            try
+            {
+                var hwnd = new System.Windows.Interop.WindowInteropHelper(w).Handle;
+                if (hwnd == IntPtr.Zero || !NativeMethods.GetWindowRect(hwnd, out var r)) continue;
+                var (work, scale) = ScreenWorkArea.GetPhysicalWorkArea(w);
+                if (w is UI.QuickPreview.QuickPreviewWindow preview) preview.RefreshMonitor(work, scale);
+                var rect = new PixelRect(r.Left, r.Top, r.Right-r.Left, r.Bottom-r.Top);
+                var fit = DisplayRecovery.Constrain(rect, work);
+                if (fit != rect)
+                    NativeMethods.SetWindowPos(hwnd, IntPtr.Zero, fit.Left, fit.Top, fit.Width, fit.Height,
+                        NativeMethods.SWP_NOACTIVATE | NativeMethods.SWP_NOZORDER);
+            }
+            catch (Exception ex) { Log.Error("恢复窗口工作区失败", ex); }
+        }
     }
 
     protected override void OnStartup(StartupEventArgs e)
@@ -234,7 +289,7 @@ public partial class App : Application
 
         SettingsStore.MigrateDefaultIfNeeded();
         _settings = SettingsStore.Load(_settingsPath);
-        Sillshot.UI.Apple.Motion.DynamicEffectsEnabled = _settings.EnableDynamicEffects;
+        Sillshot.UI.Apple.Motion.DynamicEffectsEnabled = true;
 
         // 按设置同步自启项：若启用但缺失/路径过期/被 StartupApproved 禁用，就地补写修复。
         Sillshot.Startup.AutoStart.SyncWithSetting(_settings.LaunchAtLogin);
@@ -250,7 +305,14 @@ public partial class App : Application
         _tray.CaptureMenuText = $"截图  {_settings.HotkeyCapture}";
         _tray.ToggleLineMenuText = $"显示/隐藏  {_settings.HotkeyToggleLine}";
         _tray.CaptureRequested += () => Dispatcher.InvokeAsync(StartCapture);
-        _tray.QuitRequested += () => { _home?.ForceQuit(); Shutdown(); };
+        _tray.QuitRequested += () => Dispatcher.InvokeAsync(async () =>
+        {
+            if (!await Sillshot.UI.QuickPreview.QuickPreviewService.Shared.RequestCloseAsync(
+                    Sillshot.Core.QuickPreview.LeaveReason.AppShutdown))
+                return;
+            _home?.ForceQuit();
+            Shutdown();
+        });
         // v1.1：托盘「设置…」不再弹独立小窗，直接打开首页并切到设置页。
         // 全程序只有 SettingsPanel 这一份设置实现，避免两套界面各存一份逻辑。
         _tray.OpenSettings = () => Dispatcher.InvokeAsync(ShowSettingsPage);
@@ -290,6 +352,7 @@ public partial class App : Application
         // 编辑完成的成品进「已编辑照片」：优先按 AssetId 匹配来源历史记录（避免原图淘汰重载后 ReferenceEquals 失效）。
         Sillshot.Line.PegView.EditedAssetSink += OnPegEditedAsset;
         Sillshot.Line.PegView.EditorClosed += OnEditorClosed;
+        Sillshot.Line.PegView.LinkedHistoryTextUpdater = (historyId, text) => _history?.UpdateText(historyId, text);
         Sillshot.Line.LineWindow.AnyRetracted += OnLineRetracted;
         Sillshot.Line.PegView.OverwriteOnEdit = _settings.OverwriteOnEdit;
         // 复制文本到别处 → 自动挂一张便笺上绳；每 400ms 轮询剪贴板序列号。
@@ -306,12 +369,19 @@ public partial class App : Application
         // 之后每条线共用；改这些设置走 SetPegOptions + 强制重建。
         var pegOptions = BuildPegOptions(_settings);
         var screens = new ScreenManager(store, _settings.WriteTempFiles, _settings.LineColorMode, _settings.VisibleCount, pegOptions);
+        screens.BatchFilePolicy = () => _settings.WriteTempFiles &&
+            _settings.ResolveEffectiveStorageMode() == Sillshot.Core.Storage.StorageMode.SmartCache;
         _screens = screens;
-        screens.CaptureDisplayChanged += () => _scrollRunner?.CheckDisplays();
+        screens.CaptureDisplayChanged += () =>
+        {
+            MultiMonitorCaptureSession.InterruptIfChanged();
+            _scrollRunner?.CheckDisplays();
+        };
+        screens.ScreensChanged += RestoreVisibleWindows;
         screens.SetHotspotRealtimeSuppression(IsMonitorPausedForFullscreenGame);
         screens.LineRequested += line =>
         {
-            if (IsMonitorPausedForFullscreenGame(line.Geometry.PhysicalBounds))
+            if (InputBlocked || line.IsClosed || IsMonitorPausedForFullscreenGame(line.Geometry.PhysicalBounds))
             {
                 Log.Debug($"全屏/游戏免打扰：屏蔽热区自动弹出 device={line.DeviceName}");
                 return;
@@ -356,6 +426,7 @@ public partial class App : Application
         _hotkeys = new HotkeyService();
         _hotkeys.Pressed += id =>
         {
+            if (InputBlocked) return;
             Log.Info($"hotkey {id}");
             // 不要在 WndProc 里直接开 ShowDialog 的嵌套消息泵：等钩子返回后再跑。
             if (id == 1) Dispatcher.InvokeAsync(StartCapture);
@@ -379,7 +450,9 @@ public partial class App : Application
         _fullScreen = new FullScreenWatcher();
         _fullScreen.StatusChanged += OnFullScreenStatusChanged;
         SyncFullscreenSuppression(_fullScreen.Status, retractSuppressedLines: false);
+        Microsoft.Win32.SystemEvents.PowerModeChanged += OnPowerChanged;
         _session = new SessionWatcher();
+        _session.ConnectionChanged += OnConnectionChanged;
         _session.Locked += OnSessionLocked;
         _session.Unlocked += OnSessionUnlocked;
 
@@ -471,6 +544,7 @@ public partial class App : Application
 
             _home.QuickCapture = StartCapture;
             _home.QuickScrollCapture = BeginScrollCapture;
+            _home.SyncLinkedShotText = (shotId, text) => _store?.ReplaceText(shotId, text);
             _home.RehangAsset = (asset, fallback, text) =>
             {
                 if (_store is null) return false;
@@ -520,12 +594,22 @@ public partial class App : Application
     private bool ApplySettings(AppSettings next)
     {
         if (_hotkeys is null) return false;
-        if (_hotkeys.Register(1, next.HotkeyCapture) &&
-            _hotkeys.Register(2, next.HotkeyToggleLine) &&
-            _hotkeys.Register(5, next.HotkeyScrollCapture) && ApplyStorageConfig(next))
+
+        bool captureChanged = !string.Equals(_settings.HotkeyCapture, next.HotkeyCapture, StringComparison.OrdinalIgnoreCase);
+        bool toggleChanged = !string.Equals(_settings.HotkeyToggleLine, next.HotkeyToggleLine, StringComparison.OrdinalIgnoreCase);
+        bool scrollChanged = !string.Equals(_settings.HotkeyScrollCapture, next.HotkeyScrollCapture, StringComparison.OrdinalIgnoreCase);
+
+        // 仅对真正发生变化的快捷键执行注销重绑，防止未改动的热键因外部程序占用而阻断所有其他设置项保存。
+        bool captureOk = !captureChanged || _hotkeys.IsRegisteredAs(1, next.HotkeyCapture) || _hotkeys.Register(1, next.HotkeyCapture);
+        bool toggleOk = captureOk && (!toggleChanged || _hotkeys.IsRegisteredAs(2, next.HotkeyToggleLine) || _hotkeys.Register(2, next.HotkeyToggleLine));
+        bool scrollOk = toggleOk && (!scrollChanged || _hotkeys.IsRegisteredAs(5, next.HotkeyScrollCapture) || _hotkeys.Register(5, next.HotkeyScrollCapture));
+
+        if (captureOk && toggleOk && scrollOk && ApplyStorageConfig(next))
         {
-            ApplyRuntimeConfig(next);
+            var previous = _settings;
+            // 先更新 _settings，再应用运行时配置（确保 SyncFullscreenSuppression 等内部回调读到最新值）。
             _settings = next;
+            ApplyRuntimeConfig(previous, next);
             // 清除间隔可能变了：按新值重启计时器（StartClearTimer 对 0=禁用会直接移除）。
             StartClearTimer();
             // 菜单快捷键提示随设置变（下次弹出时生效）。
@@ -537,10 +621,10 @@ public partial class App : Application
             return true;
         }
 
-        // 回滚到旧热键，保证旧的组合仍然生效。
-        _hotkeys.Register(1, _settings.HotkeyCapture);
-        _hotkeys.Register(2, _settings.HotkeyToggleLine);
-        _hotkeys.Register(5, _settings.HotkeyScrollCapture);
+        // 仅回滚本次实际改动过的热键
+        if (captureChanged) _hotkeys.Register(1, _settings.HotkeyCapture);
+        if (toggleChanged) _hotkeys.Register(2, _settings.HotkeyToggleLine);
+        if (scrollChanged) _hotkeys.Register(5, _settings.HotkeyScrollCapture);
         return false;
     }
 
@@ -566,9 +650,11 @@ public partial class App : Application
     private Action SuspendHotkeys()
     {
         if (_hotkeys is null) return () => { };
+        _editingHotkeys = true;
         _hotkeys.UnregisterAll();
         return () =>
         {
+            _editingHotkeys = false;
             if (_hotkeys is null) return;
             if (!_hotkeys.Register(1, _settings.HotkeyCapture)) Log.Error("恢复截图热键失败");
             if (!_hotkeys.Register(2, _settings.HotkeyToggleLine)) Log.Error("恢复切换热键失败");
@@ -585,7 +671,7 @@ public partial class App : Application
         PegOptions.FromSettings(settings, FontCatalog.Installed());
 
     /// <summary>队列上限 / 清理时限即时生效：直接写进 store，不重启就淘汰或扩容。</summary>
-    private void ApplyRuntimeConfig(AppSettings next)
+    private void ApplyRuntimeConfig(AppSettings previous, AppSettings next)
     {
         if (_store is null) return;
 
@@ -598,19 +684,25 @@ public partial class App : Application
 
         // 配色模式是 LineWindow 的 init-only 属性，改不了只能重建；只在真的变了才折腾。
         var colorChanged =
-            LineColorModeValue.Normalize(_settings.LineColorMode) != LineColorModeValue.Normalize(next.LineColorMode);
+            LineColorModeValue.Normalize(previous.LineColorMode) != LineColorModeValue.Normalize(next.LineColorMode);
         if (colorChanged) _screens?.SetLineColorMode(next.LineColorMode);
 
         // 「每屏显示数」即时生效，不重建：直接把新窗口推进到每条线。
-        if (_settings.VisibleCount != next.VisibleCount)
+        if (previous.VisibleCount != next.VisibleCount)
         {
             _screens?.SetVisibleCount(next.VisibleCount);
+        }
+
+        // 「绳子粗细」即时生效，不重建：直接更新每条线的粗细缩放系数。
+        if (RopeThicknessValue.Normalize(previous.RopeThickness) != RopeThicknessValue.Normalize(next.RopeThickness))
+        {
+            _screens?.SetRopeThicknessScale(RopeThicknessValue.ScaleFor(next.RopeThickness));
         }
 
         // 相框高度上限 / 便笺字体字号：值在 PegView 构造时算进尺寸，只能重建窗口才生效。
         // 先把新选项换进去，最后**统一**重建一次：配色模式和便笺样式同时改时，
         // 各建一次会让条子拆装两遍、肉眼看到闪一下。任一项变了就重建，两项都变也只建一次。
-        var pegChanged = PegOptionsChanged(_settings, next);
+        var pegChanged = PegOptionsChanged(previous, next);
         if (pegChanged) _screens?.SetPegOptions(BuildPegOptions(next));
         if (colorChanged || pegChanged) _screens?.Rebuild(force: true);
 
@@ -628,7 +720,7 @@ public partial class App : Application
             _clipboardWatcher.NoteColorProvider = fixedMode ? () => fixedKey : null;
         }
         Sillshot.Line.PegView.OverwriteOnEdit = next.OverwriteOnEdit;
-        Sillshot.UI.Apple.Motion.DynamicEffectsEnabled = next.EnableDynamicEffects;
+        Sillshot.UI.Apple.Motion.DynamicEffectsEnabled = true;
         SyncFullscreenSuppression(_fullScreen?.Status ?? FullscreenStatus.None, retractSuppressedLines: false);
     }
 
@@ -684,6 +776,7 @@ public partial class App : Application
             {
                 Log.Info($"系统内存紧张（load={load}% avail={avail / (1024 * 1024)}MB），回收可重建缓存");
                 _assets.OnMemoryPressure();
+                GlassLensMapCache.Default.Clear();
             }
         };
         _idleMemoryTimer.Start();
@@ -706,7 +799,6 @@ public partial class App : Application
         // 停留时间也是构造时快照进 LineWindow 的（_options.DwellMs），改了不重建就不生效。
         DwellTime.DwellMs(before.LineDwellSeconds) != DwellTime.DwellMs(after.LineDwellSeconds) ||
         StackExpandLimit.Clamp(before.StackExpandVisibleMax) != StackExpandLimit.Clamp(after.StackExpandVisibleMax) ||
-        before.EnableDynamicEffects != after.EnableDynamicEffects ||
         !string.Equals(before.NoteColorMode, after.NoteColorMode, StringComparison.OrdinalIgnoreCase) ||
         !string.Equals(before.FixedNoteColor, after.FixedNoteColor, StringComparison.OrdinalIgnoreCase) ||
         !string.Equals(before.NoteFontFamily, after.NoteFontFamily, StringComparison.OrdinalIgnoreCase);
@@ -735,12 +827,13 @@ public partial class App : Application
     private void StartCapture()
     {
         // 覆盖层自己有消息泵，热键在覆盖层开着时还能再触发一次，先把重入挡住。
-        if (_capturing)
+        if (InputBlocked || _capturing)
         {
             Log.Debug("截图进行中，忽略重复热键");
             return;
         }
         _capturing = true;
+        using var previewBusy = Sillshot.UI.QuickPreview.QuickPreviewService.Shared.EnterModalBusyScope();
         // 冻结帧会把抓到的画面原样显示出来，所以抓之前必须先把自家的条子全部撤掉。
         var hidden = new List<LineWindow>();
         try
@@ -765,6 +858,7 @@ public partial class App : Application
                 NativeMethods.DwmFlush();
             }
 
+            if (InputBlocked) return;
             var shot = MultiMonitorCaptureSession.Capture(out var screenBounds);
             if (shot is null)
             {
@@ -790,7 +884,7 @@ public partial class App : Application
             // 覆盖层关掉之后再把条子放回去（几块屏就放回几块）；重建关掉的旧窗口不能再 Show。
             foreach (var line in hidden)
             {
-                if (line.IsClosed || line.IsVisible) continue;
+                if (InputBlocked || line.IsClosed || line.IsVisible) continue;
                 line.Show();
             }
         }
@@ -807,9 +901,10 @@ public partial class App : Application
 
     private void BeginScrollCapture(Action? onFinished)
     {
-        if (_capturing) { onFinished?.Invoke(); return; }
+        if (InputBlocked || _capturing) { onFinished?.Invoke(); return; }
 
         _capturing = true;
+        var previewBusy = Sillshot.UI.QuickPreview.QuickPreviewService.Shared.EnterModalBusyScope();
         var hidden = new List<LineWindow>();
         bool completed = false;
         void Finish()
@@ -817,7 +912,11 @@ public partial class App : Application
             if (completed) return;
             completed = true;
             try { RestoreAfterScrollCapture(hidden); }
-            finally { onFinished?.Invoke(); }
+            finally
+            {
+                previewBusy.Dispose();
+                onFinished?.Invoke();
+            }
         }
         try
         {
@@ -839,6 +938,7 @@ public partial class App : Application
                 Interop.NativeMethods.DwmFlush();
             }
 
+            if (InputBlocked) { Finish(); return; }
             var rectPx = Capture.MultiMonitorCaptureSession.SelectRegion();
             if (rectPx is null)
             {
@@ -852,19 +952,16 @@ public partial class App : Application
             var scale2 = Interop.Dpi.ScaleAt(midX, midY);
 
             // 单屏校验：跨屏时缩放不一致，无法对齐。
-            var leftScale = Interop.Dpi.ScaleAt(rectPx.Value.X, midY);
-            var rightScale = Interop.Dpi.ScaleAt(rectPx.Value.X + rectPx.Value.Width - 1, midY);
-            if (Math.Abs(leftScale - rightScale) > 0.01)
+            var targetScreen = System.Windows.Forms.Screen.FromPoint(new System.Drawing.Point(midX, midY)).Bounds;
+            var targetBounds = new PixelRect(targetScreen.Left, targetScreen.Top, targetScreen.Width, targetScreen.Height);
+            var chosen = rectPx.Value;
+            if (!DisplayRecovery.Fits(targetBounds, new PixelRect(chosen.X, chosen.Y, chosen.Width, chosen.Height)))
             {
-                Log.Error("长截图选区跨越了不同缩放的显示器");
                 MessageBox.Show("长截图需要在单块屏幕内", "轻幕", MessageBoxButton.OK, MessageBoxImage.Warning);
                 Finish();
                 return;
             }
-
-            var targetScreen = System.Windows.Forms.Screen.FromPoint(new System.Drawing.Point(midX, midY)).Bounds;
-            var targetBounds = new PixelRect(targetScreen.Left, targetScreen.Top, targetScreen.Width, targetScreen.Height);
-
+            if (InputBlocked) { Finish(); return; }
             _scrollRunner ??= new ScrollCapture.ScrollCaptureRunner();
             _scrollRunner.DisplayMode = _settings.ScrollDisplayMode;
             _scrollRunner.Start(
@@ -891,7 +988,7 @@ public partial class App : Application
         _screens?.ResumeAfterCapture();
         foreach (var line in hidden)
         {
-            if (!line.IsClosed) line.Show();
+            if (!InputBlocked && !line.IsClosed && !line.IsVisible) line.Show();
         }
         hidden.Clear();
     }
@@ -907,10 +1004,14 @@ public partial class App : Application
 
         // 一图一档：先统一注册一次 MediaAssetManager，再共享给历史记录与晾衣绳，避免双倍写盘。
         Sillshot.Core.Storage.ImageAssetHandle? handle = _assets?.RegisterImage(shot);
-        if (handle is not null) _history?.AddAsset(handle);
-        else _history?.AddImage(shot);
+        var histEntry = handle is not null ? _history?.AddAsset(handle) : _history?.AddImage(shot);
 
         var added = handle is not null ? _store!.AddAsset(handle) : _store!.Add(shot);
+        if (histEntry is not null && _store.Shots.Contains(added))
+        {
+            added.LinkedHistoryId = histEntry.Id;
+            histEntry.LinkedShotId = added.Id;
+        }
         if (!_store.Shots.Contains(added))
         {
             Log.Error($"截图未入架：{shot.PixelWidth}x{shot.PixelHeight} 被上限/内存预算当场淘汰");
@@ -931,7 +1032,7 @@ public partial class App : Application
         }
 
         // 用户得看见新图落下来；但「截图后自动弹出」关掉时只上图、不弹条子。
-        if (ShouldAutoShowOnScreenshot())
+        if (!InputBlocked && ShouldAutoShowOnScreenshot())
         {
             var line = targetMonitorBounds is { } b
                 ? _screens?.LineAtPoint(b.Left + b.Width / 2, b.Top + b.Height / 2)
@@ -959,9 +1060,19 @@ public partial class App : Application
     /// </summary>
     private void WireClipboardAutoShow(ClipboardWatcher watcher)
     {
-        // v1.0：文字被捕获就进历史记录（不管是否上绳）。
-        // 用户要求：历史记录里要看得到复制过的文字；而「文字上绳」是另一个开关。
-        watcher.TextCaptured += text => _history?.AddText(text);
+        // 文字捕获后同时建立历史记录与晾衣绳的显式 ID 关联（仅显式关联才同步，绝不按正文模糊匹配）。
+        watcher.TextCapturedWithShot += (text, shot) =>
+        {
+            var hist = _history?.AddText(text);
+            if (hist is not null && shot is not null)
+            {
+                hist.NoteColorKey = shot.NoteColorKey;
+                hist.LinkedShotId = shot.Id;
+                shot.LinkedHistoryId = hist.Id;
+            }
+        };
+        watcher.TextTruncatedForSafety += (origLen, keptLen) =>
+            _tray?.ShowBalloon("轻幕 · 便笺容量保护", $"复制的文本共 {origLen:N0} 字，已按安全容量保护保留前 {keptLen:N0} 字。");
 
         // v1.0：「文字上绳」开关在启动时同步一次，之后改设置也要跟着变（见 ApplySettings）。
         watcher.HangTextToLine = _settings.TextToLine;
@@ -972,7 +1083,7 @@ public partial class App : Application
             Dispatcher.InvokeAsync(() =>
             {
                 var line = _screens?.LineAtCursor();
-                if (line is null || IsMonitorPausedForFullscreenGame(line.Geometry.PhysicalBounds)) return;
+                if (InputBlocked || line is null || IsMonitorPausedForFullscreenGame(line.Geometry.PhysicalBounds)) return;
                 line.SlideIn();
             });
         };
@@ -999,7 +1110,7 @@ public partial class App : Application
             Dispatcher.InvokeAsync(() =>
             {
                 var line = _screens?.LineAtCursor();
-                if (line is null || IsMonitorPausedForFullscreenGame(line.Geometry.PhysicalBounds)) return;
+                if (InputBlocked || line is null || IsMonitorPausedForFullscreenGame(line.Geometry.PhysicalBounds)) return;
                 line.SlideIn();
             });
         };
@@ -1011,6 +1122,7 @@ public partial class App : Application
     /// </summary>
     private void TogglePrimaryLine()
     {
+        if (InputBlocked) return;
         if (_screens is null) return;
         var line = _screens.LineAtCursor();
         if (line is null) return;
@@ -1020,6 +1132,11 @@ public partial class App : Application
 
     protected override void OnExit(ExitEventArgs e)
     {
+        _exiting = true;
+        Microsoft.Win32.SystemEvents.PowerModeChanged -= OnPowerChanged;
+        _resumeTimer?.Stop();
+        _resumeTimer = null;
+        MultiMonitorCaptureSession.Interrupt();
         // 停掉定时清除与存储调度，避免退出途中再次触发。
         _clearTimer?.Dispose();
         _clearTimer = null;
@@ -1030,6 +1147,7 @@ public partial class App : Application
 
         Sillshot.Line.PegView.EditedAssetSink -= OnPegEditedAsset;
         Sillshot.Line.PegView.EditorClosed -= OnEditorClosed;
+        Sillshot.Line.PegView.LinkedHistoryTextUpdater = null;
         Sillshot.Line.LineWindow.AnyRetracted -= OnLineRetracted;
 
         // 停掉剪贴板监听，避免退出途中回写再次上绳。
@@ -1042,6 +1160,9 @@ public partial class App : Application
         _editedStore?.Clear();
         _assets?.Dispose();
         _assets = null;
+
+        // 关闭并释放统一快速预览窗口与资源
+        Sillshot.UI.QuickPreview.QuickPreviewService.Shared.Dispose();
 
         // 停掉全局弹簧渲染循环与长截图全局键盘钩子。
         Sillshot.UI.Apple.SpringLoop.StopAll();
@@ -1057,6 +1178,7 @@ public partial class App : Application
         // 先退订静态事件（SystemEvents.SessionSwitch 持有强引用）：不解绑进程退出后仍被吊住。
         if (_session is not null)
         {
+            _session.ConnectionChanged -= OnConnectionChanged;
             _session.Locked -= OnSessionLocked;
             _session.Unlocked -= OnSessionUnlocked;
             _session.Dispose();

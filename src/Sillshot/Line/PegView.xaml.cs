@@ -19,7 +19,7 @@ namespace Sillshot.Line;
 /// <summary>
 /// 挂在绳子上的一个相框。尺寸按图片比例缩进「200 宽 × 实例最大高度」的框里，普通图完整显示，长图和超宽图仅在缩略图内取景；
 /// 顶部夹子（Clip）的中心就是绳子锚点，摆动绕它旋转。
-/// 手势：单击复制、拖动拖出、双击打开、右键/长按菜单。
+/// 手势：单击反馈、拖动拖出、双击打开、右键/长按菜单。
 /// </summary>
 public partial class PegView : UserControl
 {
@@ -109,7 +109,9 @@ public partial class PegView : UserControl
     private Point _pressPoint;
     private bool _pressed;
     private bool _dragged;
-    private bool _openOnPress;
+    // Capture can be lost before MouseUp. Match the first down on this exact
+    // control; native ClickCount still provides system time and distance limits.
+    [ThreadStatic] private static WeakReference<PegView>? _firstClickPeg;
     private bool _useLightForeground = true;
     private LineTone _tone = LineTone.Light;
 
@@ -123,6 +125,249 @@ public partial class PegView : UserControl
     /// <summary>Ctrl+单击 / 菜单「加入/取消多选」：请求切换该条目的多选状态。
     /// 参数 = 条目 id。选择集由 LineWindow 统一维护，PegView 只上报意图。</summary>
     public event Action<Guid>? SelectionToggleRequested;
+
+    /// <summary>按住 Alt+单击：进入/切换快速多选合并模式，松开 Alt 后立即合并。</summary>
+    public event Action<Guid>? AltSelectionToggleRequested;
+
+    /// <summary>请求打开统一快速预览（空格或右键菜单）。</summary>
+    public event Action<Guid>? QuickPreviewRequested;
+
+    /// <summary>请求在统一预览与编辑中心原地打开图片标注或便笺编辑。</summary>
+    public event Action<Guid, Sillshot.Core.QuickPreview.PreviewInitialMode>? UnifiedEditRequested;
+
+    /// <summary>鼠标悬停进出卡片通知（供 LineWindow 按需挂载/卸载临时空格监听）。</summary>
+    public event Action<PegView, bool>? HoverStateChanged;
+
+    /// <summary>由 LineWindow 统一拖拽协调器接管的鼠标手势委托（返回 true 表示已接管）。</summary>
+    internal Func<PegView, MouseButtonEventArgs, bool>? DragPointerDownHandler { get; set; }
+    internal Func<PegView, MouseEventArgs, bool>? DragPointerMoveHandler { get; set; }
+    internal Func<PegView, MouseButtonEventArgs, bool>? DragPointerUpHandler { get; set; }
+    internal bool SuppressHoverBrowse { get; set; }
+
+    internal bool IsHovered => _hovered;
+    internal bool IsDraggingOrPressed => _dragged || _pressed;
+    internal void CopyCurrentToClipboard() => CopyOrCopyText();
+    internal void CancelClickForDrag() { ResetClickSequence(); _dragged = true; _pressed = false; }
+
+    /// <summary>构造轻量无夹子拖拽虚影视觉内容（复用已有缩略图/便笺外观，绝不解码完整原图）。</summary>
+    internal UIElement CreateGhostVisual(out double cardWidthDip, out double cardHeightDip)
+    {
+        if (Shot.Kind == ShotKind.Text)
+        {
+            cardWidthDip = NoteCard.Width > 10 ? NoteCard.Width : 156;
+            cardHeightDip = NoteCard.Height > 10 ? NoteCard.Height : 112;
+            var ghostNote = new StickyNoteCard { Width = cardWidthDip, Height = cardHeightDip };
+            ghostNote.SetColor(Shot.NoteColorKey);
+            ghostNote.SetContent(
+                NoteTextPolicy.BuildCardPreviewText(Shot.Text),
+                _options.FontFamily,
+                EffectiveNoteFontSize,
+                _options.Bold ? FontWeights.Bold : FontWeights.Normal,
+                _options.Italic ? FontStyles.Italic : FontStyles.Normal);
+            return ghostNote;
+        }
+
+        cardWidthDip = Frame.Width > 10 ? Frame.Width : 160;
+        cardHeightDip = Frame.Height > 10 ? Frame.Height : 96;
+        var img = new Image
+        {
+            Source = _pan?.Image ?? Preview.Source,
+            Stretch = Stretch.UniformToFill,
+            Width = cardWidthDip,
+            Height = cardHeightDip,
+            SnapsToDevicePixels = true,
+        };
+        RenderOptions.SetBitmapScalingMode(img, BitmapScalingMode.HighQuality);
+
+        var border = new Border
+        {
+            Width = cardWidthDip,
+            Height = cardHeightDip,
+            CornerRadius = new CornerRadius(10),
+            ClipToBounds = true,
+            Background = Brushes.WhiteSmoke,
+            Clip = new RectangleGeometry(new Rect(0, 0, cardWidthDip, cardHeightDip), 10, 10),
+            OpacityMask = PanSurface.Visibility == Visibility.Visible ? PanSurface.OpacityMask : Frame.OpacityMask,
+            Child = img,
+        };
+        return border;
+    }
+
+    internal void SetDragPressedVisual(bool pressed)
+    {
+        _pressDown = pressed;
+        bool reduced = UI.Apple.Motion.Reduced || !SystemParameters.ClientAreaAnimation;
+        int dur = LineMotionProfile.EffectiveDurationMs(LineMotionProfile.PressMs, reduced);
+        if (pressed)
+        {
+            FreezeSway();
+            EndBrowse();
+            AnimateScaleTo(LineMotionProfile.PressScale, dur);
+            ClipControl.AnimateOpenTo(2.0, Math.Max(40, dur));
+        }
+        else
+        {
+            AnimateScaleTo(_hovered ? 1.035 : 1.0, dur);
+            ClipControl.AnimateOpenTo(0, Math.Max(40, dur));
+        }
+    }
+
+    internal void SetDragLiftedVisual(bool lifted)
+    {
+        bool reduced = UI.Apple.Motion.Reduced || !SystemParameters.ClientAreaAnimation;
+        int dur = LineMotionProfile.EffectiveDurationMs(LineMotionProfile.LiftMs, reduced);
+        if (lifted)
+        {
+            FreezeSway();
+            EndBrowse();
+            AnimateScaleTo(LineMotionProfile.LiftScale, dur);
+            FrameShadow.BlurRadius = 28;
+            FrameShadow.ShadowDepth = 8;
+            FrameShadow.Opacity = 0.36;
+            ClipControl.AnimateOpenTo(4.0, Math.Max(50, dur));
+        }
+        else
+        {
+            AnimateScaleTo(_hovered ? 1.035 : 1.0, dur);
+            FrameShadow.BlurRadius = 20;
+            FrameShadow.ShadowDepth = 5;
+            FrameShadow.Opacity = 0.28;
+            ClipControl.AnimateOpenTo(0, Math.Max(50, dur));
+        }
+    }
+
+    internal void SetExternalDragSourceVisual(bool active)
+    {
+        bool reduced = UI.Apple.Motion.Reduced || !SystemParameters.ClientAreaAnimation;
+        int dur = LineMotionProfile.EffectiveDurationMs(LineMotionProfile.GhostFadeInMs, reduced);
+        double targetOpacity = active ? LineMotionProfile.SourceExternalDragOpacity : 1.0;
+        if (dur <= 0)
+        {
+            Body.BeginAnimation(OpacityProperty, null);
+            Body.Opacity = targetOpacity;
+        }
+        else
+        {
+            Body.BeginAnimation(OpacityProperty, new DoubleAnimation(targetOpacity, TimeSpan.FromMilliseconds(dur))
+            {
+                EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
+            });
+        }
+        ClipControl.AnimateOpenTo(active ? 5.0 : 0.0, active ? 100 : 140);
+    }
+
+    internal void SetStackTargetHighlight(bool active)
+    {
+        bool reduced = UI.Apple.Motion.Reduced || !SystemParameters.ClientAreaAnimation;
+        int dur = LineMotionProfile.EffectiveDurationMs(LineMotionProfile.LiftMs, reduced);
+        if (active)
+        {
+            FreezeSway();
+            if (Shot.Kind == ShotKind.Text && NoteCard.Width > 0)
+            {
+                DropHalo.Width = NoteCard.Width;
+                DropHalo.Height = NoteCard.Height;
+            }
+            DropHalo.Visibility = Visibility.Visible;
+            AnimateScaleTo(LineMotionProfile.StackTargetScale, dur);
+        }
+        else
+        {
+            DropHalo.Visibility = Visibility.Collapsed;
+            AnimateScaleTo(_hovered ? 1.035 : 1.0, dur);
+        }
+    }
+
+    internal void SetImmediateReorderTranslation(double dx, double dy)
+    {
+        ReorderShift.BeginAnimation(TranslateTransform.XProperty, null);
+        ReorderShift.BeginAnimation(TranslateTransform.YProperty, null);
+        ReorderShift.X = dx;
+        ReorderShift.Y = dy;
+    }
+
+    internal void AnimateReorderOffset(double targetX, double targetY, double inertiaSwayDeg = 0, int? customMs = null)
+    {
+        bool reduced = UI.Apple.Motion.Reduced || !SystemParameters.ClientAreaAnimation;
+        int durMs = LineMotionProfile.EffectiveDurationMs(customMs ?? LineMotionProfile.ShiftNeighborMs, reduced);
+        if (durMs <= 0)
+        {
+            SetImmediateReorderTranslation(targetX, targetY);
+            return;
+        }
+
+        var dur = TimeSpan.FromMilliseconds(durMs);
+        var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
+        ReorderShift.BeginAnimation(TranslateTransform.XProperty, new DoubleAnimation(targetX, dur) { EasingFunction = ease });
+        ReorderShift.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(targetY, dur) { EasingFunction = ease });
+
+        if (Math.Abs(inertiaSwayDeg) > 0.1)
+            ImpulseSway(Math.Clamp(inertiaSwayDeg, -LineMotionProfile.NeighborShiftSwayDeg, LineMotionProfile.NeighborShiftSwayDeg));
+    }
+
+    internal double DragOffsetX => ReorderShift.X;
+    internal void ShowStackDropHint(bool show)
+    {
+        StackDropHint.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
+        Frame.Opacity = NoteCard.Opacity = show ? 0.55 : 1;
+    }
+
+    internal void ResetDragVisualsImmediate()
+    {
+        ShowStackDropHint(false);
+        SetImmediateReorderTranslation(0, 0);
+        Body.BeginAnimation(OpacityProperty, null);
+        Body.Opacity = 1.0;
+        DropHalo.Visibility = Visibility.Collapsed;
+        FrameShadow.BlurRadius = 20;
+        FrameShadow.ShadowDepth = 5;
+        FrameShadow.Opacity = 0.28;
+        ClipControl.AnimateOpenTo(0, 60);
+        _pressDown = false;
+        AnimateScaleTo(_hovered ? 1.035 : 1.0, 0);
+    }
+
+    internal void PlaySettleFeedback(double impulseDeg = 2.2)
+    {
+        SetDragLiftedVisual(false);
+        bool reduced = UI.Apple.Motion.Reduced || !SystemParameters.ClientAreaAnimation;
+        if (!reduced)
+        {
+            double clamped = Math.Clamp(impulseDeg, -LineMotionProfile.SettleMaxSwayDeg, LineMotionProfile.SettleMaxSwayDeg);
+            ImpulseSway(clamped);
+        }
+    }
+
+    internal void ImpulseSway(double angleDeg)
+    {
+        if (UI.Apple.Motion.Reduced || !SystemParameters.ClientAreaAnimation) return;
+        _pendulum.Kick(angleDeg * Math.PI / 180.0 * 3.0);
+        AnimationNeeded?.Invoke();
+    }
+
+    private void AnimateScaleTo(double target, int durationMs)
+    {
+        if (durationMs <= 0)
+        {
+            HoverScale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
+            HoverScale.BeginAnimation(ScaleTransform.ScaleYProperty, null);
+            HoverScale.ScaleX = target;
+            HoverScale.ScaleY = target;
+            return;
+        }
+        var dur = TimeSpan.FromMilliseconds(durationMs);
+        var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
+        HoverScale.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(target, dur) { EasingFunction = ease });
+        HoverScale.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(target, dur) { EasingFunction = ease });
+    }
+    internal void SetPreviewPaused(bool paused)
+    {
+        if (paused)
+        {
+            EndBrowse();
+            FreezeSway();
+        }
+    }
 
     /// <summary>
     /// 本相框被拖出且落点真的接收了数据（DoDragDrop 返回非 None）后触发。
@@ -141,6 +386,12 @@ public partial class PegView : UserControl
     /// 不在任何有效组里时返回 null，菜单不插这一项。
     /// </summary>
     public Func<Guid, (string Header, Action Run)?>? GroupMenuRequested;
+
+    /// <summary>展开图集多选右键菜单回调：若当前成员处于图集多选态，由 StackPeg 接管批量菜单。</summary>
+    internal Func<PegView, Guid, bool>? StackMemberContextMenuHandler;
+
+    /// <summary>晾衣绳全局多选右键菜单回调：若当前独立卡片属于多选集合且去重总数 ≥ 2，由 LineWindow 接管。</summary>
+    internal Func<FrameworkElement, Guid, bool>? MultiSelectContextMenuHandler;
 
     /// <summary>当前多选数量（绳层回填）——用于"混杂类型"禁用提示项的显示判断。</summary>
     public Func<int>? StackSelectionCount;
@@ -193,7 +444,7 @@ public partial class PegView : UserControl
     {
         if (_isSelected)
         {
-            _selectionBadgeText.Text = SelectionOrder.ToString();
+            _selectionBadgeText.Text = _isStackedMember || SelectionOrder == 0 ? "✓" : SelectionOrder.ToString();
             _selectionBadge.Visibility = Visibility.Visible;
         }
         else
@@ -322,6 +573,12 @@ public partial class PegView : UserControl
     {
         get => _useLightForeground;
         set => Tone = value ? LineTone.Light : LineTone.Dark;
+    }
+
+    /// <summary>自动颜色模式下根据该卡片位置的局部背景明暗协同调整夹子对比度。</summary>
+    public void SetAdaptiveClipBackground(double localLuminance, bool isComplex, bool isAutoMode)
+    {
+        ClipControl.SetAdaptiveBackground(localLuminance, isComplex, isAutoMode);
     }
 
     public PegView(Shot shot, ShotStore store, bool allowTempFiles, PegOptions? options = null)
@@ -485,14 +742,19 @@ public partial class PegView : UserControl
         _renderedAssetId = shot.Asset?.Id;
         _renderedRevision = shot.ImageRevision;
         var asset = shot.Asset;
-        BitmapSource? thumb;
-        try
+        BitmapSource? thumb = asset == null
+            ? shot.GetFullImage()
+            : asset.TryGetCachedThumbnail(thumbW, thumbH, layout.Crop, "peg");
+
+        if (thumb == null && asset != null)
         {
-            thumb = asset == null ? shot.GetFullImage()
-                : await asset.GetThumbnailAsync(thumbW, thumbH, layout.Crop, "peg", token);
+            try
+            {
+                thumb = await asset.GetThumbnailAsync(thumbW, thumbH, layout.Crop, "peg", token);
+            }
+            catch (OperationCanceledException) { return; }
+            if (token.IsCancellationRequested || asset != shot.Asset || _renderedRevision != shot.ImageRevision) return;
         }
-        catch (OperationCanceledException) { return; }
-        if (token.IsCancellationRequested || asset != shot.Asset || _renderedRevision != shot.ImageRevision) return;
         if (thumb == null) { _renderedRevision = -1; return; }
         Preview.Source = canPan ? null : thumb;
         Preview.Visibility = canPan ? Visibility.Collapsed : Visibility.Visible;
@@ -696,6 +958,7 @@ public partial class PegView : UserControl
         BrowseAt(e);
         _hovered = true;
         ApplyHoverScale(HoverInMs);
+        HoverStateChanged?.Invoke(this, true);
     }
 
     protected override void OnMouseLeave(MouseEventArgs e)
@@ -704,15 +967,34 @@ public partial class PegView : UserControl
         EndBrowse();
         _hovered = false;
         ApplyHoverScale(HoverOutMs);
+        HoverStateChanged?.Invoke(this, false);
+    }
+
+    internal void ResetClickSequence()
+    {
+        if (_firstClickPeg?.TryGetTarget(out var first) == true && ReferenceEquals(first, this))
+            _firstClickPeg = null;
     }
 
     protected override void OnMouseLeftButtonDown(MouseButtonEventArgs e)
     {
         base.OnMouseLeftButtonDown(e);
+        bool samePeg = _firstClickPeg?.TryGetTarget(out var first) == true && ReferenceEquals(first, this);
+        _firstClickPeg = null;
         EndBrowse();
         try
         {
-            // v1.2.5：Ctrl+单击 = 切换多选。命中即消费，不进入复制/拖拽手势。
+            // 按住 Alt+单击 = 快速多选合并模式（松开 Alt 立刻合并）。
+            // 使用 GetAsyncKeyState 兜底：条子为 WS_EX_NOACTIVATE 无焦点窗口，读物理键态最可靠。
+            if (Keyboard.Modifiers.HasFlag(ModifierKeys.Alt) || Interop.NativeMethods.IsAltPressed())
+            {
+                CancelPress();
+                AltSelectionToggleRequested?.Invoke(Shot.Id);
+                e.Handled = true;
+                return;
+            }
+
+            // v1.2.5：Ctrl+单击 = 切换多选。命中即消费，不进入拖拽或双击预览手势。
             if (Keyboard.Modifiers.HasFlag(ModifierKeys.Control))
             {
                 CancelPress();
@@ -721,23 +1003,34 @@ public partial class PegView : UserControl
                 return;
             }
 
-            if (e.ClickCount >= 2)
+            // Shift 修饰键操作不触发普通双击预览。
+            var hasModifiers = (Keyboard.Modifiers & (ModifierKeys.Control | ModifierKeys.Shift | ModifierKeys.Alt)) != 0
+                               || Interop.NativeMethods.IsAltPressed();
+
+            if (e.ClickCount == 2 && samePeg && !hasModifiers)
             {
-                // 双击不等松开：本次按下不再参与单击复制或拖拽。
                 CancelPress();
-                _openOnPress = true;
-                OpenShot();
+                QuickPreviewRequested?.Invoke(Shot.Id);
                 e.Handled = true;
                 return;
             }
 
-            _openOnPress = false;
+            if (e.ClickCount == 1 && !hasModifiers) _firstClickPeg = new(this);
             _dragged = false;
             _pressPoint = e.GetPosition(this);
             _pressed = true;
             _pressDown = true;
-            // 按下当帧就给反馈：在 hover 的 1.035 基础上压掉 3%，90 ms 收完。
-            ApplyHoverScale(90);
+
+            // 若 LineWindow 统一拖拽协调器已挂载，由协调器接管按压与方向仲裁（避免双状态冲突）
+            if (DragPointerDownHandler is not null && DragPointerDownHandler(this, e))
+            {
+                _longPress.Start();
+                e.Handled = true;
+                return;
+            }
+
+            // 按下当帧就给反馈：80ms 轻微缩小至 98%
+            SetDragPressedVisual(true);
             CaptureMouse();
             _longPress.Start();
         }
@@ -751,7 +1044,13 @@ public partial class PegView : UserControl
     protected override void OnMouseMove(MouseEventArgs e)
     {
         base.OnMouseMove(e);
-        BrowseAt(e);
+        if (!SuppressHoverBrowse) BrowseAt(e);
+        if (DragPointerMoveHandler is not null && DragPointerMoveHandler(this, e))
+        {
+            _longPress.Stop();
+            e.Handled = true;
+            return;
+        }
         if (!_pressed) return;
 
         try
@@ -785,6 +1084,7 @@ public partial class PegView : UserControl
                 return;
             }
 
+            ResetClickSequence();
             _dragged = true;
             CancelPress();
 
@@ -814,13 +1114,18 @@ public partial class PegView : UserControl
 
         try
         {
-            var wasPressed = _pressed;
-            var wasDragged = _dragged;
-            var opened = _openOnPress;
+            if (DragPointerUpHandler is not null && DragPointerUpHandler(this, e))
+            {
+                _longPress.Stop();
+                _pressed = false;
+                _dragged = false;
+                e.Handled = true;
+                return;
+            }
+
 
             _pressed = false;
             _dragged = false;
-            _openOnPress = false;
             if (_pressDown)
             {
                 _pressDown = false;
@@ -829,13 +1134,11 @@ public partial class PegView : UserControl
             _longPress.Stop();
             ClearDragTilt();
             ReleaseMouseCapture();
-
-            if (!wasPressed || wasDragged || opened) return;
-            CopyOrCopyText();
+            // 全局已彻底取消单击复制：单击不写入剪贴板、不打开预览，仅保留按压反馈与拖拽/双击预览。
         }
         catch (Exception ex)
         {
-            Log.Error($"单击复制处理失败 shot={_shotId}", ex);
+            Log.Error($"相框左键抬起处理失败 shot={_shotId}", ex);
         }
     }
 
@@ -861,6 +1164,7 @@ public partial class PegView : UserControl
 
         // 长按 = 菜单：吃掉这次按下，松手时不能再复制或拖。
         _pressed = false;
+        ResetClickSequence();
         _dragged = true;
         ReleaseMouseCapture();
         ShowMenu();
@@ -888,7 +1192,7 @@ public partial class PegView : UserControl
         else CopyImage();
     }
 
-    /// <summary>单击复制位图回剪贴板。</summary>
+    /// <summary>复制位图回剪贴板。</summary>
     private async void CopyImage()
     {
         if (!TryResolveShot(out var shot)) return;
@@ -898,15 +1202,15 @@ public partial class PegView : UserControl
 
         if (!ClipboardService.TrySetImage(full, out var error))
         {
-            Log.Error($"单击复制失败 shot={shot.Id}: {error}");
+            Log.Error($"复制失败 shot={shot.Id}: {error}");
             return;
         }
 
-        Log.Info($"单击复制成功 shot={shot.Id} {full.PixelWidth}x{full.PixelHeight}");
+        Log.Info($"复制成功 shot={shot.Id} {full.PixelWidth}x{full.PixelHeight}");
         ShowCopiedFeedback();
     }
 
-    /// <summary>单击复制便笺文本回剪贴板。</summary>
+    /// <summary>复制便笺文本回剪贴板。</summary>
     private void CopyText()
     {
         if (!TryResolveShot(out var shot)) return;
@@ -914,11 +1218,11 @@ public partial class PegView : UserControl
 
         if (!ClipboardService.TrySetText(text, out var error))
         {
-            Log.Error($"单击复制文本失败 shot={shot.Id}: {error}");
+            Log.Error($"复制文本失败 shot={shot.Id}: {error}");
             return;
         }
 
-        Log.Info($"单击复制文本成功 shot={shot.Id} 长度={text.Length}");
+        Log.Info($"复制文本成功 shot={shot.Id} 长度={text.Length}");
         ShowCopiedFeedback();
     }
 
@@ -1077,11 +1381,111 @@ public partial class PegView : UserControl
 
         try
         {
+            if (StackMemberContextMenuHandler?.Invoke(this, shot.Id) == true)
+                return;
+            if (MultiSelectContextMenuHandler?.Invoke(this, shot.Id) == true)
+                return;
+
             var menu = new ContextMenu
             {
                 PlacementTarget = this,
                 Placement = PlacementMode.MousePoint
             };
+
+            var inValidGroup = shot.GroupId is { } memberGid && _store.IsGroupAlive(memberGid);
+            if (inValidGroup)
+            {
+                var mPreview = new MenuItem { Header = "空格预览" };
+                mPreview.Click += (_, _) => QuickPreviewRequested?.Invoke(shot.Id);
+                menu.Items.Add(mPreview);
+
+                var mCopy = new MenuItem { Header = shot.Kind == ShotKind.Text ? "复制文字" : "复制" };
+                mCopy.Click += (_, _) => CopyOrCopyText();
+                menu.Items.Add(mCopy);
+
+                var mEdit = new MenuItem { Header = "编辑" };
+                var editMode = shot.Kind == ShotKind.Text
+                    ? Sillshot.Core.QuickPreview.PreviewInitialMode.NoteEdit
+                    : Sillshot.Core.QuickPreview.PreviewInitialMode.ImageEdit;
+                mEdit.Click += (_, _) => UnifiedEditRequested?.Invoke(shot.Id, editMode);
+                menu.Items.Add(mEdit);
+
+                var mSave = new MenuItem { Header = "另存为…" };
+                mSave.Click += (_, _) => SaveAs();
+                menu.Items.Add(mSave);
+
+                if (shot.Kind == ShotKind.Text)
+                {
+                    var mColorRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(4, 2, 4, 2) };
+                    foreach (var scheme in NotePalette.All)
+                    {
+                        var isCurrent = string.Equals(NotePalette.NormalizeKey(shot.NoteColorKey), scheme.Key, StringComparison.Ordinal);
+                        var swatch = new Border
+                        {
+                            Width = 18, Height = 18, CornerRadius = new CornerRadius(9),
+                            Background = new SolidColorBrush((Color)ColorConverter.ConvertFromString(scheme.BaseHex)),
+                            BorderBrush = isCurrent
+                                ? new SolidColorBrush(Color.FromRgb(0x0A, 0x84, 0xFF))
+                                : new SolidColorBrush(Color.FromArgb(0x55, 0x00, 0x00, 0x00)),
+                            BorderThickness = new Thickness(isCurrent ? 2 : 1),
+                            Margin = new Thickness(0, 0, 6, 0),
+                            Cursor = Cursors.Hand,
+                            ToolTip = scheme.DisplayName,
+                        };
+                        var key = scheme.Key;
+                        swatch.MouseLeftButtonUp += (_, ev) =>
+                        {
+                            _store.SetNoteColor(shot.Id, key);
+                            menu.IsOpen = false;
+                            ev.Handled = true;
+                        };
+                        mColorRow.Children.Add(swatch);
+                    }
+                    menu.Items.Add(new MenuItem
+                    {
+                        Header = new StackPanel
+                        {
+                            Children =
+                            {
+                                new TextBlock { Text = "便笺颜色", FontSize = 12, Margin = new Thickness(0, 0, 0, 4) },
+                                mColorRow,
+                            }
+                        },
+                        StaysOpenOnClick = true,
+                    });
+                }
+
+                menu.Items.Add(new Separator());
+
+                // 当前已经是封面的成员不重复提供「设为图集封面」
+                if (shot.GroupOrder > 0)
+                {
+                    var gid = shot.GroupId!.Value;
+                    var setCoverItem = new MenuItem { Header = "设为图集封面" };
+                    setCoverItem.Click += (_, _) => _store.SetGroupCover(gid, shot.Id);
+                    menu.Items.Add(setCoverItem);
+                }
+
+                if (GroupMenuRequested?.Invoke(shot.Id) is { } mGm)
+                {
+                    var detachItem = new MenuItem { Header = "从图集中取出" };
+                    detachItem.Click += (_, _) => mGm.Run();
+                    menu.Items.Add(detachItem);
+                }
+
+                var mSelect = new MenuItem { Header = _isSelected ? "取消多选" : "加入多选" };
+                mSelect.Click += (_, _) => SelectionToggleRequested?.Invoke(Shot.Id);
+                menu.Items.Add(mSelect);
+
+                menu.Items.Add(new Separator());
+
+                var mRemove = new MenuItem { Header = "移除" };
+                mRemove.Click += (_, _) => RemoveShot();
+                menu.Items.Add(mRemove);
+
+                LineMenu.Show(this, menu);
+                return;
+            }
 
             // ---- v1.2.5 叠放入口（选择集 ≥2 时置顶，规划 2.2）----
             // LineWindow 持有选择集：有有效叠放动作就给高亮首项；
@@ -1128,19 +1532,33 @@ public partial class PegView : UserControl
             }
             menu.Items.Add(new Separator());
 
+            // 统一快速预览 + 显式复制（取消默认复制后保留右键复制入口）
+            var previewItem = new MenuItem { Header = "快速预览 (Space)" };
+            previewItem.Click += (_, _) => QuickPreviewRequested?.Invoke(shot.Id);
+            menu.Items.Add(previewItem);
+
+            var copyItem = new MenuItem { Header = shot.Kind == ShotKind.Text ? "复制文字" : "复制图片" };
+            copyItem.Click += (_, _) => CopyOrCopyText();
+            menu.Items.Add(copyItem);
+            menu.Items.Add(new Separator());
+
             var pinItem = new MenuItem { Header = shot.Pinned ? "取消钉住" : "钉住" };
             pinItem.Click += (_, _) => TogglePinned();
 
-            // v0.3.5：编辑标注（图片）；便笺则提供紧凑圆形「便笺颜色」色块选择器。
+            // 编辑标注（图片）/ 编辑文字（便笺）：统一进入 QuickPreviewWindow 原地编辑，不弹独立编辑窗。
             if (shot.Kind == ShotKind.Image)
             {
                 var editItem = new MenuItem { Header = "编辑标注…" };
-                editItem.Click += (_, _) => EditAnnotations();
+                editItem.Click += (_, _) => UnifiedEditRequested?.Invoke(shot.Id, Sillshot.Core.QuickPreview.PreviewInitialMode.ImageEdit);
                 menu.Items.Add(editItem);
                 menu.Items.Add(new Separator());
             }
             else if (shot.Kind == ShotKind.Text)
             {
+                var editTextItem = new MenuItem { Header = "编辑文字…" };
+                editTextItem.Click += (_, _) => UnifiedEditRequested?.Invoke(shot.Id, Sillshot.Core.QuickPreview.PreviewInitialMode.NoteEdit);
+                menu.Items.Add(editTextItem);
+
                 var colorRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(4, 2, 4, 2) };
                 foreach (var scheme in NotePalette.All)
                 {
@@ -1184,15 +1602,6 @@ public partial class PegView : UserControl
                 menu.Items.Add(colorItem);
                 menu.Items.Add(new Separator());
             }
-            else if (shot.Kind == ShotKind.Text)
-            {
-                // v1.0：便笺右键直接改文字（用户要求）。
-                // 图片走「编辑标注…」，文字走这条，两类各自有对应的编辑入口。
-                var editTextItem = new MenuItem { Header = "编辑文字…" };
-                editTextItem.Click += (_, _) => EditNoteText();
-                menu.Items.Add(editTextItem);
-                menu.Items.Add(new Separator());
-            }
 
             var openItem = new MenuItem { Header = "打开" };
             openItem.Click += (_, _) => OpenShot();
@@ -1216,86 +1625,19 @@ public partial class PegView : UserControl
         }
     }
 
-    /// <summary>
-    /// 右键 →「编辑标注…」（v0.3.5）：把这张图送进全屏编辑器，
-    /// 确认后用结果**原地替换**这张图（id / 队龄 / 钉住状态都不变）。
-    ///
-    /// 取消则什么都不做——原图保持原样。
-    /// </summary>
-    private async void EditAnnotations()
-    {
-        if (!TryResolveShot(out var shot)) return;
-        if (shot.Kind != ShotKind.Image) return;
-
-        var lease = shot.Asset?.AcquireUsageLock();
-        var sourceAssetId = shot.Asset?.Id;
-        var editorSource = shot.Asset is { } resource ? await resource.GetFullImageAsync() : shot.GetFullImage();
-        if (editorSource is null)
-        {
-            lease?.Dispose();
-            return;
-        }
-
-        try
-        {
-            var editor = new Sillshot.Editor.EditorOverlay(editorSource);
-            editor.ShowNonModal(edited =>
-            {
-                try
-                {
-                    if (edited is null)
-                    {
-                        Log.Info($"编辑标注取消 shot={shot.Id}");
-                        return;
-                    }
-
-                    EditedSink?.Invoke(edited, editorSource);
-                    EditedAssetSink?.Invoke(edited, sourceAssetId);
-
-                    if (!TryResolveShot(out var current))
-                    {
-                        Log.Info($"编辑完成但原图已不在架上，仅存入已编辑照片 shot={shot.Id}");
-                        return;
-                    }
-
-                    if (OverwriteOnEdit)
-                    {
-                        if (_store.ReplaceImage(current.Id, edited))
-                        {
-                            Log.Info($"编辑标注完成（覆盖原图）shot={shot.Id} {edited.PixelWidth}x{edited.PixelHeight}");
-                        }
-                        else
-                        {
-                            Log.Error($"编辑标注后替换失败（图可能已被移走）shot={shot.Id}");
-                        }
-                    }
-                    else
-                    {
-                        _store.Add(edited);
-                        Log.Info($"编辑标注完成（另起一格）shot={shot.Id} {edited.PixelWidth}x{edited.PixelHeight}");
-                    }
-                }
-                catch (Exception ex)
-                {
-                    Log.Error($"编辑结果落盘失败 shot={shot.Id}", ex);
-                }
-                finally
-                {
-                    lease?.Dispose();
-                    EditorClosed?.Invoke();
-                }
-            });
-        }
-        catch (Exception ex)
-        {
-            lease?.Dispose();
-            Log.Error($"编辑标注失败 shot={shot.Id}", ex);
-        }
-    }
-
     public static event Action<BitmapSource, BitmapSource>? EditedSink;
     public static event Action<BitmapSource, Guid?>? EditedAssetSink;
     public static event Action? EditorClosed;
+
+    /// <summary>显式关联的历史记录便笺同步回调（仅在 Shot.LinkedHistoryId 存在时由统一编辑中心调用）。</summary>
+    public static Action<Guid, string>? LinkedHistoryTextUpdater { get; set; }
+
+    internal static void NotifyEditedAsset(BitmapSource edited, BitmapSource? source, Guid? sourceAssetId)
+    {
+        if (source is not null) EditedSink?.Invoke(edited, source);
+        EditedAssetSink?.Invoke(edited, sourceAssetId);
+        EditorClosed?.Invoke();
+    }
 
     /// <summary>
     /// 编辑后是否覆盖绳上原图（v1.0，来自 <see cref="Core.AppSettings.OverwriteOnEdit"/>）。
@@ -1304,86 +1646,6 @@ public partial class PegView : UserControl
     /// 默认 true 保持升级前的行为。
     /// </summary>
     public static bool OverwriteOnEdit { get; set; } = true;
-
-    /// <summary>
-    /// 便笺右键 →「编辑文字…」（v1.0）：弹输入框改这张便笺的内容。
-    ///
-    /// <see cref="Shot.Text"/> 是 init-only（不可变），所以采取
-    /// 「移除旧的 + 追加新的」：新便笺会出现在绳子最新一端，
-    /// 与首页历史记录里改文字的处理方式一致。
-    ///
-    /// 取消或留空都不改动原便笺——清空内容不该被理解成"删掉这张便笺"，
-    /// 想删请用「移除」。
-    /// </summary>
-    private void EditNoteText()
-    {
-        if (!TryResolveShot(out var shot)) return;
-        if (shot.Kind != ShotKind.Text) return;
-
-        var dialog = new Window
-        {
-            Title = "编辑文字",
-            Width = 460,
-            Height = 300,
-            WindowStartupLocation = WindowStartupLocation.CenterScreen,
-            ResizeMode = ResizeMode.CanResize,
-            ShowInTaskbar = false,
-        };
-
-        var grid = new Grid { Margin = new Thickness(16) };
-        grid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
-        grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-
-        var box = new TextBox
-        {
-            Text = shot.Text ?? string.Empty,
-            AcceptsReturn = true,
-            TextWrapping = TextWrapping.Wrap,
-            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
-            FontSize = 14,
-            Padding = new Thickness(8),
-        };
-        grid.Children.Add(box);
-
-        var buttons = new StackPanel
-        {
-            Orientation = Orientation.Horizontal,
-            HorizontalAlignment = HorizontalAlignment.Right,
-            Margin = new Thickness(0, 12, 0, 0),
-        };
-        var ok = new Button { Content = "保存", Width = 88, Height = 30, IsDefault = true };
-        var cancel = new Button
-        {
-            Content = "取消", Width = 88, Height = 30,
-            Margin = new Thickness(8, 0, 0, 0), IsCancel = true,
-        };
-        buttons.Children.Add(ok);
-        buttons.Children.Add(cancel);
-        Grid.SetRow(buttons, 1);
-        grid.Children.Add(buttons);
-
-        dialog.Content = grid;
-        box.Focus();
-        box.SelectAll();
-
-        ok.Click += (_, _) =>
-        {
-            var text = box.Text.Trim();
-            if (text.Length == 0)
-            {
-                // 留空不做事：清空内容不等于删除便笺
-                dialog.DialogResult = false;
-                return;
-            }
-
-            // 保留原颜色与位置，仅更新便笺文字。
-            _store.ReplaceText(shot.Id, text);
-            Log.Info($"便笺文字已编辑（保留原颜色）shot={shot.Id}");
-            dialog.DialogResult = true;
-        };
-
-        dialog.ShowDialog();
-    }
 
     private void TogglePinned()
     {
@@ -1600,6 +1862,14 @@ public partial class PegView : UserControl
     {
         _isStackedMember = stacked;
         _coveredTop = coveredTop;
+        if (stacked && expanded)
+        {
+            // The upper part may be covered by the preceding card.
+            _selectionBadge.VerticalAlignment = VerticalAlignment.Bottom;
+            _selectionBadge.HorizontalAlignment = HorizontalAlignment.Left;
+            var frame = FrameBounds;
+            _selectionBadge.Margin = new Thickness(frame.Left + 5, 0, 0, Math.Max(0, Height - frame.Bottom) + 5);
+        }
         _showBadge = !stacked || expanded || showClip;
         _pan?.Reset();
         UpdatePanBadge();

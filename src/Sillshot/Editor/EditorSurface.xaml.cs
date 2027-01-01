@@ -12,84 +12,37 @@ using Sillshot.Diagnostics;
 using Sillshot.Interop;
 using Sillshot.Services;
 
-/// <summary>编辑器当前选中的标注工具。</summary>
-public enum EditorTool
-{
-    None,
-
-    /// <summary>
-    /// 手型（v1.2.1）：不产生标注、不选标注，只**平移视图**。
-    /// 按住左键拖动 = 移动画布；滚轮 = 缩放（缩放不依赖手型，任何工具下都可用，v1.2.3 起普通滚轮即缩放）。
-    /// 图排在参考实现里与「选择」并列为两个不落墨的工具。
-    /// </summary>
-    Hand,
-
-    /// <summary>
-    /// 选择工具（v0.5.0 阶段四）：**不产生新标注**，只操作已有标注
-    /// （命中 / 拖动平移 / 框选 / Shift 加选 / Delete 删除）。
-    /// 排在所有绘制工具之前——它是「先选再改」的入口，常规截图工具条也把它放第一位。
-    /// </summary>
-    Select,
-
-    Rect,
-    Arrow,
-    Pen,
-    Mosaic,
-    Text,
-    SerialNumber,
-
-    // ---- v0.4.1 形状族（Task 4）：新工具走 ShapeAnnotation，旧 Rect 保留 ----
-    // v1.2.1：Bubble（思考气泡）入口从形状菜单移除，枚举值保留以防旧引用断裂。
-    Shape,        // 圆角矩形（ShapeAnnotation + ShapeKind.Rectangle）
-    Ellipse,
-    Diamond,
-
-    // ---- v0.4.1 高亮族（Task 5）----
-    Highlight,    // 矩形高亮（聚光灯语义，矩形洞）
-    Spotlight,    // 聚光灯（聚光灯语义，椭圆洞）
-    PenHighlight, // 画笔高亮（Task 11 补齐）：涂抹轨迹带保持明亮、其余压暗
-
-    // ---- v0.4.1 擦除族（Task 6）----
-    RectEraser,   // 矩形擦除：拖框，框内标注失效
-    PenEraser,    // 画笔擦除：涂抹，经过的标注失效
-
-    // ---- v0.4.1 滤镜族（Task 7）----
-    RectFilter,   // 矩形滤镜：拖框，整块施加当前滤镜种类
-    PenFilter,    // 画笔滤镜：涂抹，轨迹上施加当前滤镜种类
-
-    // ---- v0.4.1 说明性标注族（Task 8）----
-    // v1.2.1：ChatBubble（对话气泡）入口已按需求移除。
-    // 枚举值保留但不进任何菜单/按钮：旧会话文件或探针若仍引用它不至于编译失败，
-    // 新画的气泡不再可能通过 UI 产生。
-    Bracket,      // 括号包注：拖框，左右两侧各一个「⌐」
-
-    // ---- v0.4.1 测量族（Task 9）----
-    // 注意：这两个工具**不是**图形标注，数值由 Core 的 Measurement 换算，
-    // 标签位置也由 Core 算（DistanceLabelAnchor / AngleLabelAnchor），UI 层只负责画。
-    Distance,     // 测距：拖一条线，中点上方（陡线则右侧）贴长度标签
-    Angle,        // 测角：**两段拖拽**——先拖一条臂，再拖另一条臂
-
-    // ---- v0.4.1 放大镜族（Task 10）----
-    Magnifier,    // 放大镜：从圆心往外拖出镜片半径，镜片内是放大后的像素
-    Watermark,    // 水印：**单击即放置**（铺满整图，不需要拖）
-}
-
 /// <summary>
-/// 截图后的全屏编辑器（v0.3.2 微信风格）。
-///
-/// 与上一版「右下角悬浮窗」的区别：
-/// - **全屏铺开**，图片等比放大到整个屏幕，一进来就能画；
-/// - 底部一条工具条（图标 + 颜色 + ✓/✗），不在图上挡东西；
-/// - 马赛克是**涂抹式**：选马赛克后按住鼠标涂，涂过的地方才块化；
-/// - 六种颜色可选，新画的标注用当前颜色。
-///
-/// 所有标注都是**指令对象**（<see cref="Annotation"/>），存进 <see cref="UndoStack{T}"/>；
-/// 确认时把原图 + 全部标注烘焙成一张新位图返回。
+/// 可嵌入统一预览窗口的图片标注编辑控件（保留原全功能标注算法、工具与渲染引擎）。
+/// 所有标注均为不可变指令对象（<see cref="Annotation"/>），保存在 <see cref="UndoStack{T}"/> 中；
+/// 保存时以 100% 原始分辨率烘焙，不降采样、不额外弹出独立窗口。
 /// </summary>
-public partial class EditorOverlay : Window
+public partial class EditorSurface : UserControl
 {
-    private readonly BitmapSource _source;
+    private BitmapSource _source = null!;
     private readonly UndoStack<Annotation> _annotations = new();
+    private string _suggestedFileName = "轻幕.png";
+    private int _openContextMenuCount;
+    private bool _isFileDialogOpen;
+    private double? _pendingInitialZoom;
+    private Point? _pendingInitialOffset;
+    private readonly HashSet<ContextMenu> _trackedMenus = new();
+
+    public event Action<IReadOnlyList<object>>? AnnotationsChanged;
+    public event Action? SaveRequested;
+    public event Action? CancelRequested;
+    public event Action<string>? FeedbackToast;
+
+    public bool HasInlineEditor => InkLayer.Children.OfType<TextBox>().Any();
+
+    public bool IsTextInputActive =>
+        InkLayer.Children.OfType<TextBox>().Any() || Keyboard.FocusedElement is TextBox;
+
+    public bool IsContextMenuOpen => _openContextMenuCount > 0;
+    public bool IsFileDialogOpen => _isFileDialogOpen;
+    public double CurrentZoomPx => _zoom;
+    public Point CurrentViewOffsetDip => _viewOffset;
+    public bool HasActiveSession => _source is not null;
 
     /// <summary>
     /// 源图快照（v0.5.1），供**马赛克预览**取平均色与**橡皮擦预览**露出原图。
@@ -104,7 +57,6 @@ public partial class EditorOverlay : Window
     private SourceFrame? _frame;
 
     private EditorTool _tool = EditorTool.None;
-    private BitmapSource? _result;
 
     private Point _dragStart;
     private bool _dragging;
@@ -501,63 +453,29 @@ public partial class EditorOverlay : Window
     [DllImport("user32.dll")]
     private static extern bool GetMonitorInfo(IntPtr monitor, ref EditorMonitorInfo info);
 
-    public EditorOverlay(BitmapSource shot)
+    public EditorSurface()
     {
         InitializeComponent();
-        _source = shot;
-        Preview.Source = shot;
 
-        // v1.2.1：独立窗口 + 默认横向铺满工作区；改用目标屏物理像素工作区 + SetWindowPos 精准居中，
-        // 避免混合 DPI 副屏下首次显示按主屏缩放换算错位。
-        var (workPx, scale) = UI.ScreenWorkArea.GetPhysicalWorkArea(null);
-        var waDipW = workPx.Width / scale;
-        var waDipH = workPx.Height / scale;
-        var imgW = shot.PixelWidth * 96.0 / Math.Max(1.0, shot.DpiX);
-        var imgH = shot.PixelHeight * 96.0 / Math.Max(1.0, shot.DpiY);
-
-        var maxW = Math.Max(MinEditorWidth, waDipW * 0.96);
-        var maxH = Math.Max(MinEditorHeight, waDipH * 0.92);
-
-        var wantH = imgH * Math.Min(1.0, (maxW - 2 * EditorPadding) / imgW);
-        wantH = Math.Min(wantH, maxH - 2 * EditorPadding - 140);
-
-        var widthDip = maxW;
-        var heightDip = Math.Clamp(wantH + 2 * EditorPadding + 90, MinEditorHeight, maxH);
-        var dipBounds = new WindowBounds(0, 0, widthDip, heightDip, Math.Min(MinEditorWidth, widthDip), Math.Min(MinEditorHeight, heightDip));
-        var placement = WindowSizing.ToPhysicalCentered(workPx, scale, dipBounds);
-        UI.ScreenWorkArea.AttachPhysicalPlacement(this, placement);
-
-        // v1.2.3：画布铺满窗口（dock 工具栏浮在图片上，不再让位挤压布局）。
         CanvasHost.Margin = new Thickness(0);
         InkLayer.Background = Brushes.Transparent;
 
-        // 工具行宽度上限：窗口宽度扣掉工具条自身内边距，防止顶到圆角边框。
-        ToolRow.MaxWidth = Math.Max(200, Width - 48);
-
         UpdateUndoButtons();
         UpdateColorSelection();
-        SetFontSize(_fontSize);       // 初始化 A- / A+ 的可用状态与提示（Task 8）
-        SelectDistanceUnit(_distanceUnit);  // 初始化测距单位按钮的文案与提示（Task 9）
-        SelectArrowhead(_arrowhead);  // 初始化头型按钮字形与提示（Task 11）
-        SelectStrokeStyle(_strokeStyle);    // 初始化线型按钮字形与提示（Task 11）
-        SelectTool(EditorTool.Pen);   // 微信默认就是画笔
+        SetFontSize(_fontSize);
+        SelectDistanceUnit(_distanceUnit);
+        SelectArrowhead(_arrowhead);
+        SelectStrokeStyle(_strokeStyle);
+        SelectTool(EditorTool.Pen);
 
-        Loaded += (_, _) =>
+        SizeChanged += (_, _) =>
         {
-            Activate();
-            Focus();
-            InitializeView();
+            if (ActualWidth > 120)
+                ToolRow.MaxWidth = Math.Max(220, ActualWidth - 40);
+            if (_source is not null)
+                InitializeView();
         };
 
-        // 窗口尺寸变化（v1.2.3）：首次适配；之后保持用户缩放、重夹偏移并重绘。
-        SizeChanged += (_, _) => InitializeView();
-
-        PreviewKeyDown += OnPreviewKeyDown;
-        PreviewKeyUp += OnPreviewKeyUp;
-
-        // v1.2.3：鼠标事件挂 CanvasHost（整窗口画布，无变换）——
-        // 光标在图片外的黑边上也能拖动/缩放。滚轮走 Root 的隧道事件，
-        // 即使悬在 dock 工具栏按钮上也缩放（整个窗口一个行为）。
         CanvasHost.MouseLeftButtonDown += OnInkDown;
         CanvasHost.MouseMove += OnInkMove;
         CanvasHost.MouseLeftButtonUp += OnInkUp;
@@ -566,7 +484,6 @@ public partial class EditorOverlay : Window
         CanvasHost.MouseUp += OnInkAuxUp;
         Root.PreviewMouseWheel += OnInkWheel;
 
-        // 工具组按钮右键随时展开二级菜单；左键未激活时直接切入，已激活再点展开菜单。
         ToolShapeMenu.MouseRightButtonUp += (_, e) => { BuildShapeMenu(); OpenMenuOf(ToolShapeMenu); e.Handled = true; };
         ToolArrow.MouseRightButtonUp += (_, e) => { SelectTool(EditorTool.Arrow); BuildArrowMenu(); OpenMenuOf(ToolArrow); e.Handled = true; };
         ToolPen.MouseRightButtonUp += (_, e) => { BuildPenMenu(); OpenMenuOf(ToolPen); e.Handled = true; };
@@ -575,58 +492,124 @@ public partial class EditorOverlay : Window
         ToolMeasureMenu.MouseRightButtonUp += (_, e) => { BuildMeasureMenu(); OpenMenuOf(ToolMeasureMenu); e.Handled = true; };
     }
 
-    /// <summary>
-    /// 模态显示；确认返回烘焙后的位图，取消返回 null。
-    /// </summary>
-    public BitmapSource? ShowForEdit()
+    /// <summary>加载一张图片进入原地标注编辑会话（可无缝继承预览态的缩放倍率与视口位置）。</summary>
+    public void LoadSession(
+        BitmapSource shot,
+        double? initialZoomPx = null,
+        Point? initialOffsetDip = null,
+        string? suggestedFileName = null)
     {
-        _result = null;
-        ShowDialog();
-        return _result;
+        ArgumentNullException.ThrowIfNull(shot);
+        ResetTransientStates();
+
+        _source = shot;
+        _suggestedFileName = string.IsNullOrWhiteSpace(suggestedFileName)
+            ? $"轻幕-{DateTime.Now:yyyyMMdd-HHmmss}.png"
+            : suggestedFileName;
+        Preview.Source = shot;
+
+        _pendingInitialZoom = initialZoomPx;
+        _pendingInitialOffset = initialOffsetDip;
+        _viewInitialized = false;
+
+        SelectTool(EditorTool.Pen);
+        UpdateUndoButtons();
+        UpdateColorSelection();
+
+        if (CanvasHost.ActualWidth > 0 && CanvasHost.ActualHeight > 0)
+            InitializeView();
+        else
+            Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Loaded, InitializeView);
     }
 
-    /// <summary>
-    /// **非模态**显示（v1.2.1）：编辑器打开期间 UI 线程不再被模态循环占住，
-    /// 绳上的相框仍能响应鼠标——拖拽保存、拖进聊天窗口在编辑时照常可用。
-    ///
-    /// 完成/取消通过 <paramref name="onFinished"/> 回调交付结果
-    /// （确认 = 烘焙位图，取消 = null）；窗口自行 Close，调用方不持有引用。
-    /// </summary>
-    public void ShowNonModal(Action<BitmapSource?> onFinished)
+    /// <summary>获取当前标注对象不可变快照（供会话状态机与基准精确比对）。</summary>
+    public IReadOnlyList<object> GetAnnotationsSnapshotObjects()
     {
-        _result = null;
-        _finishedCallback = onFinished;
-
-        // 模态版天然"编辑器在最前"；非模态后失去 Topmost 会让编辑器被别的窗口盖住，
-        // 与"我正在编辑这张图"的预期不符。这里只在编辑会话期间置 Topmost，
-        // Closed 时恢复（false）——不是永久改变窗口行为。
-        Topmost = true;
-        Closed += (_, _) =>
-        {
-            Topmost = false;
-            var result = _result;
-            var cb = _finishedCallback;
-            _finishedCallback = null;
-            _frame = null;
-            _result = null;
-            cb?.Invoke(result);
-        };
-
-        Show();
-        Activate();
+        var snap = _annotations.Snapshot();
+        if (snap.Count == 0) return [];
+        var arr = new object[snap.Count];
+        for (int i = 0; i < snap.Count; i++) arr[i] = snap[i];
+        return arr;
     }
 
-    /// <summary>非模态完成回调（<see cref="ShowNonModal"/> 期间有效）。</summary>
-    private Action<BitmapSource?>? _finishedCallback;
+    /// <summary>以 100% 原始像素分辨率烘焙当前全部标注（超长图亦保持原始分辨率，不降采样）。</summary>
+    public BitmapSource RenderOriginalResolution()
+    {
+        if (_source is null) throw new InvalidOperationException("编辑器未加载源图片。");
+        CommitActiveInlineTextBoxes();
+        var baked = _annotations.Count == 0
+            ? _source
+            : AnnotationRenderer.Bake(_source, _annotations.Snapshot());
+        if (!baked.IsFrozen && baked.CanFreeze) baked.Freeze();
+        return baked;
+    }
 
-    // ================= v1.2.3 视图实现 =================
+    /// <summary>提交当前仍在画布上输入的内联文字/水印输入框。</summary>
+    public void CommitActiveInlineTextBoxes()
+    {
+        var boxes = InkLayer.Children.OfType<TextBox>().ToList();
+        if (boxes.Count == 0) return;
+        // 将焦点移回表面容器以触发文本框 LostFocus 提交
+        Focus();
+    }
+
+    /// <summary>直接放弃并移除画布上尚未提交的内联文字框。</summary>
+    public void DismissActiveInlineTextBoxes()
+    {
+        var boxes = InkLayer.Children.OfType<TextBox>().ToList();
+        foreach (var box in boxes)
+            InkLayer.Children.Remove(box);
+    }
+
+    /// <summary>更新保存按钮可用与保存中状态。</summary>
+    public void SetSaveButtonState(bool canSave, bool isSaving)
+    {
+        BtnOk.IsEnabled = !isSaving && canSave;
+        BtnOk.Content = isSaving ? "保存中…" : "保存";
+        BtnCancel.IsEnabled = !isSaving;
+    }
+
+    /// <summary>退出编辑或关闭窗口时彻底释放标注会话、帧快照与计时器。</summary>
+    public void DisposeSession()
+    {
+        ResetTransientStates();
+        Preview.Source = null;
+        _source = null!;
+    }
+
+    private void ResetTransientStates()
+    {
+        _inkRefresh?.Stop();
+        _pendingInk = null;
+        _dragging = false;
+        _panning = false;
+        _penPoints = null;
+        _mosaicPoints = null;
+        _penEraserPoints = null;
+        _penFilterPoints = null;
+        _penHighlightPoints = null;
+        _angleVertexPx = null;
+        _angleArmPx = null;
+        _marqueeStart = null;
+        _snapGuides = Array.Empty<SnapGuide>();
+        _activeHandle = null;
+        ClearSelection();
+        DismissActiveInlineTextBoxes();
+        _annotations.Clear();
+        _frame = null;
+        InkLayer.Children.Clear();
+        if (CanvasHost.IsMouseCaptured) CanvasHost.ReleaseMouseCapture();
+    }
+
+    // ================= 视图实现 =================
 
     /// <summary>
-    /// 首次视图初始化 + 窗口尺寸变化后的视图重夹。
-    /// 首次：按「整图可见」适配并居中；之后：保持用户缩放，只把偏移夹回合法区间。
+    /// 首次视图初始化 + 容器尺寸变化后的视图重夹。
+    /// 若预览态传入了视角则无缝继承，否则按「整图可见」适配并居中。
     /// </summary>
     private void InitializeView()
     {
+        if (_source is null) return;
         var hostW = CanvasHost.ActualWidth;
         var hostH = CanvasHost.ActualHeight;
         if (!(hostW > 0) || !(hostH > 0)) return;
@@ -637,9 +620,22 @@ public partial class EditorOverlay : Window
 
         if (!_viewInitialized)
         {
-            // 适配：整图可见 + 居中。
-            _zoom = Math.Clamp(Math.Min(hostW / pw, hostH / ph), MinZoom, MaxZoom);
-            _viewOffset = new Point((hostW - pw * _zoom) / 2, (hostH - ph * _zoom) / 2);
+            if (_pendingInitialZoom is { } iz && double.IsFinite(iz) && iz > 0)
+            {
+                _zoom = Math.Clamp(iz, MinZoom, MaxZoom);
+                var wInit = pw * _zoom;
+                var hInit = ph * _zoom;
+                _viewOffset = _pendingInitialOffset ?? new Point((hostW - wInit) / 2, (hostH - hInit) / 2);
+                ClampView(wInit, hInit, hostW, hostH);
+            }
+            else
+            {
+                _zoom = Math.Clamp(Math.Min(hostW / pw, hostH / ph), MinZoom, MaxZoom);
+                _viewOffset = new Point((hostW - pw * _zoom) / 2, (hostH - ph * _zoom) / 2);
+            }
+
+            _pendingInitialZoom = null;
+            _pendingInitialOffset = null;
             _lastHostW = hostW;
             _lastHostH = hostH;
             _viewInitialized = true;
@@ -647,7 +643,6 @@ public partial class EditorOverlay : Window
             return;
         }
 
-        // 窗口变了：缩放不变，偏移按新旧窗口尺寸平移保持视觉中心，再夹回合法区间。
         var w = pw * _zoom;
         var h = ph * _zoom;
         _viewOffset = new Point(
@@ -696,6 +691,7 @@ public partial class EditorOverlay : Window
     /// </summary>
     private void ApplyView()
     {
+        if (_source is null) return;
         var pw = _source.PixelWidth;
         var ph = _source.PixelHeight;
         if (pw <= 0 || ph <= 0) return;
@@ -826,7 +822,6 @@ public partial class EditorOverlay : Window
     }
 
     private bool _middlePanning;
-    private EditorTool? _spacePanRestoreTool;
 
     // 各工具组上次选用的子工具，左键切入组时一键恢复，无需每次弹菜单。
     private EditorTool _lastShapeTool = EditorTool.Shape;
@@ -857,6 +852,7 @@ public partial class EditorOverlay : Window
     /// </summary>
     private void OnInkWheel(object sender, MouseWheelEventArgs e)
     {
+        if (_source is null) return;
         var anchor = e.GetPosition(CanvasHost);
         var factor = e.Delta > 0 ? ZoomStep : 1 / ZoomStep;
         ZoomAt(_zoom * factor, anchor);
@@ -984,7 +980,7 @@ public partial class EditorOverlay : Window
             _ => "编辑",
         };
         var pct = (int)Math.Round(_zoom * 100);
-        Status.Text = $"{name}  ·  {pct}%  ·  空格/中键平移  ·  Ctrl+C 复制  ·  Enter 完成";
+        Status.Text = $"{name} · {pct}% · H/中键平移 · Ctrl+S 保存";
     }
 
     /// <summary>滤镜种类循环按钮：点一次换下一个，ToolTip 显示当前种类中文名。</summary>
@@ -1128,15 +1124,25 @@ public partial class EditorOverlay : Window
         OpenMenuOf(BtnArrowType);
     }
 
-    /// <summary>把按钮上挂的 ContextMenu 弹到按钮左下角。</summary>
-    private static void OpenMenuOf(Button button)
+    private void OnOpenMoreMenu(object sender, RoutedEventArgs e)
+    {
+        OpenMenuOf(BtnMoreMenu);
+    }
+
+    /// <summary>把按钮上挂的 ContextMenu 弹到按钮上方/下方，并追踪打开态防止外层失焦误关窗。</summary>
+    private void OpenMenuOf(Button button)
     {
         var menu = button.ContextMenu;
         if (menu is null) return;
 
-        // PlacementTarget 必须显式设，否则菜单会跑到屏幕左上角。
+        if (_trackedMenus.Add(menu))
+        {
+            menu.Opened += (_, _) => _openContextMenuCount++;
+            menu.Closed += (_, _) => _openContextMenuCount = Math.Max(0, _openContextMenuCount - 1);
+        }
+
         menu.PlacementTarget = button;
-        menu.Placement = System.Windows.Controls.Primitives.PlacementMode.Bottom;
+        menu.Placement = System.Windows.Controls.Primitives.PlacementMode.Top;
         menu.IsOpen = true;
     }
 
@@ -1313,12 +1319,15 @@ public partial class EditorOverlay : Window
         }
     }
 
-    private static void SetToolButton(Button b, bool active) =>
-        // v1.2.4：选中底色提高到 0x38（AppleIconButton 悬停是 0x2E）——
-        // 选中态必须明显压过悬停态，否则工具激活时用户分不清"选中的是哪个"。
+    private static void SetToolButton(Button b, bool active)
+    {
         b.Background = active
-            ? new SolidColorBrush(Color.FromArgb(0x38, 0xFF, 0xFF, 0xFF))
+            ? new SolidColorBrush(Color.FromArgb(0x1E, 0x0A, 0x84, 0xFF))
             : Brushes.Transparent;
+        b.Foreground = active
+            ? new SolidColorBrush(Color.FromRgb(0x0A, 0x84, 0xFF))
+            : new SolidColorBrush(Color.FromRgb(0x25, 0x29, 0x30));
+    }
 
     // ---- v0.5.0 阶段四：选择工具 ----
     private void OnToolSelect(object sender, RoutedEventArgs e) => SelectTool(EditorTool.Select);
@@ -1676,13 +1685,12 @@ public partial class EditorOverlay : Window
         {
             var selected = color == _color;
 
-            // 尺寸动画：选中 24、未选中 20，Spring 的临界阻尼近似（Fast 100ms EaseOut）
-            AnimateSize(box, selected ? 24 : 20);
+            AnimateSize(box, selected ? 22 : 18);
 
             box.BorderThickness = new Thickness(selected ? 2 : 1);
             box.BorderBrush = new SolidColorBrush(selected
-                ? Color.FromArgb(0xFF, 0xFF, 0xFF, 0xFF)
-                : Color.FromArgb(0x59, 0xFF, 0xFF, 0xFF));
+                ? Color.FromRgb(0x0A, 0x84, 0xFF)
+                : Color.FromArgb(0x35, 0x00, 0x00, 0x00));
         }
     }
 
@@ -2310,7 +2318,7 @@ public partial class EditorOverlay : Window
 
     private void OnInkDown(object sender, MouseButtonEventArgs e)
     {
-        if (_tool == EditorTool.None) return;
+        if (_source is null || _tool == EditorTool.None) return;
 
         // v1.2.1：手型最先拦——它不落墨、不选择，只平移视图。
         if (_tool == EditorTool.Hand)
@@ -2867,6 +2875,7 @@ public partial class EditorOverlay : Window
         Canvas.SetLeft(box, left);
         Canvas.SetTop(box, top);
         InkLayer.Children.Add(box);
+        BtnOk.IsEnabled = true;
         box.Focus();
         box.SelectAll();
 
@@ -2893,6 +2902,7 @@ public partial class EditorOverlay : Window
             if (committed) return;
             committed = true;
             InkLayer.Children.Remove(box);
+            UpdateUndoButtons();
         }
 
         box.KeyDown += (_, ev) =>
@@ -3062,6 +3072,7 @@ public partial class EditorOverlay : Window
         Canvas.SetLeft(box, Math.Max(0, canvasPoint.X));
         Canvas.SetTop(box, Math.Max(0, canvasPoint.Y));
         InkLayer.Children.Add(box);
+        BtnOk.IsEnabled = true;
         box.Focus();
 
         var closed = false;
@@ -3073,7 +3084,7 @@ public partial class EditorOverlay : Window
 
             var text = box.Text.Trim();
             InkLayer.Children.Remove(box);
-            if (text.Length == 0) return;
+            if (text.Length == 0) { UpdateUndoButtons(); return; }
 
             var sp = ToSourcePixel(canvasPoint);
             _annotations.Push(new TextAnnotation(text, sp.X, sp.Y, _fontSize, _color));
@@ -3086,6 +3097,7 @@ public partial class EditorOverlay : Window
             if (closed) return;
             closed = true;
             InkLayer.Children.Remove(box);
+            UpdateUndoButtons();
         }
 
         box.KeyDown += (_, ev) =>
@@ -3109,6 +3121,7 @@ public partial class EditorOverlay : Window
         var keepTextBoxes = InkLayer.Children.OfType<TextBox>().ToList();
         InkLayer.Children.Clear();
         foreach (var tb in keepTextBoxes) InkLayer.Children.Add(tb);
+        if (_source is null) return;
 
         var (imgRect, scale) = ImageDisplayRect();
 
@@ -3422,6 +3435,7 @@ public partial class EditorOverlay : Window
     {
         BtnUndo.IsEnabled = _annotations.CanUndo;
         BtnRedo.IsEnabled = _annotations.CanRedo;
+        AnnotationsChanged?.Invoke(GetAnnotationsSnapshotObjects());
     }
 
     // ---------------- 确认 / 取消 ----------------
@@ -3431,44 +3445,28 @@ public partial class EditorOverlay : Window
 
     private void Confirm()
     {
-        try
-        {
-            var baked = _annotations.Count == 0
-                ? _source
-                : AnnotationRenderer.Bake(_source, _annotations.Snapshot());
-
-            _result = ScaleDown(baked, OutputScale);
-        }
-        catch (Exception ex)
-        {
-            Log.Error("烘焙标注失败，改用原图", ex);
-            // 退回原图时也按同样比例缩放，保证「确认」的输出尺寸始终一致。
-            try { _result = ScaleDown(_source, OutputScale); }
-            catch { _result = _source; }
-        }
-        Close();
+        CommitActiveInlineTextBoxes();
+        SaveRequested?.Invoke();
     }
 
     private void Cancel()
     {
-        _result = null;
-        Close();
+        DismissActiveInlineTextBoxes();
+        CancelRequested?.Invoke();
     }
 
-    private void OnPreviewKeyDown(object sender, KeyEventArgs e)
+    /// <summary>由宿主 QuickPreviewWindow 在完成统一按键仲裁后转发给编辑器处理。</summary>
+    public bool HandleHostPreviewKeyDown(KeyEventArgs e)
     {
-        if (Keyboard.FocusedElement is TextBox) return;
+        if (_source is null || IsTextInputActive) return false;
 
-        // ---- v0.5.0 阶段四：选择工具的快捷键 ----
-        // 顺序很重要：Esc 在**有选中项**时只清选择，不能直接落到下面的「取消编辑」——
-        // 用户按 Esc 十次有九次是想放弃这次拖动/选择，而不是丢掉整张编辑图。
         if (_tool == EditorTool.Select && (_selectedIndex >= 0 || _selectedIndices.Count > 0))
         {
             if (e.Key == Key.Delete || e.Key == Key.Back)
             {
                 DeleteSelection();
                 e.Handled = true;
-                return;
+                return true;
             }
 
             if (e.Key == Key.Escape)
@@ -3476,11 +3474,10 @@ public partial class EditorOverlay : Window
                 ClearSelection();
                 RedrawInk(null, null);
                 e.Handled = true;
-                return;
+                return true;
             }
         }
 
-        // Ctrl+A 全选：只对选择工具有意义（其它工具下"全选"没有任何可全选的东西）。
         if (_tool == EditorTool.Select
             && e.Key == Key.A
             && (Keyboard.Modifiers & ModifierKeys.Control) != 0)
@@ -3488,18 +3485,9 @@ public partial class EditorOverlay : Window
             SelectAll();
             RedrawInk(null, null);
             e.Handled = true;
-            return;
+            return true;
         }
 
-        // v0.6.2：方向键微调选中项（对齐 Snow Shot 的精确位置调整）。
-        //
-        // 为什么值得做：用鼠标拖动永远差那么一两个像素，
-        // 而标注要对齐边框、对齐文字基线时必须精确。
-        //
-        // 步长规则（与绝大多数设计工具一致）：
-        //   - 方向键        1 像素（精细）
-        //   - Shift+方向键  10 像素（粗调）
-        // 只有「选择工具 + 有选中项」时才接管，否则方向键该干什么还干什么。
         if (_tool == EditorTool.Select && HasSelection)
         {
             var (dx, dy) = e.Key switch
@@ -3517,56 +3505,47 @@ public partial class EditorOverlay : Window
                 if (NudgeSelection(dx * step, dy * step))
                 {
                     e.Handled = true;
-                    return;
+                    return true;
                 }
             }
         }
 
-        if (e.Key == Key.Space && !e.IsRepeat && !_dragging && _tool != EditorTool.Hand)
+        if (e.Key == Key.Z && Keyboard.Modifiers == ModifierKeys.Control)
         {
-            _spacePanRestoreTool = _tool;
-            SelectTool(EditorTool.Hand);
+            OnUndo(this, new RoutedEventArgs());
             e.Handled = true;
-            return;
+            return true;
         }
-
-        if (e.Key == Key.Escape)
+        if ((e.Key == Key.Y && Keyboard.Modifiers == ModifierKeys.Control)
+            || (e.Key == Key.Z && Keyboard.Modifiers == (ModifierKeys.Control | ModifierKeys.Shift)))
         {
-            Cancel();
+            OnRedo(this, new RoutedEventArgs());
             e.Handled = true;
+            return true;
         }
-        else if (e.Key == Key.Enter) { Confirm(); e.Handled = true; }
-        else if (e.Key == Key.Z && Keyboard.Modifiers == ModifierKeys.Control) { OnUndo(null!, null!); e.Handled = true; }
-        else if ((e.Key == Key.Y && Keyboard.Modifiers == ModifierKeys.Control)
-              || (e.Key == Key.Z && Keyboard.Modifiers == (ModifierKeys.Control | ModifierKeys.Shift)))
-        {
-            OnRedo(null!, null!);
-            e.Handled = true;
-        }
-        else if (e.Key == Key.C && Keyboard.Modifiers == ModifierKeys.Control)
+        if (e.Key == Key.C && Keyboard.Modifiers == ModifierKeys.Control)
         {
             CopyCurrentToClipboard();
             e.Handled = true;
+            return true;
         }
-        else if (Keyboard.Modifiers == ModifierKeys.None && TryHandleToolHotkey(e.Key))
+        if (Keyboard.Modifiers == ModifierKeys.None && TryHandleToolHotkey(e.Key))
         {
             e.Handled = true;
+            return true;
         }
-        else { HandleViewShortcuts(e.Key); }
-    }
 
-    private void OnPreviewKeyUp(object sender, KeyEventArgs e)
-    {
-        if (e.Key == Key.Space && _spacePanRestoreTool is { } restore)
+        if ((Keyboard.Modifiers & ModifierKeys.Control) != 0
+            && e.Key is Key.D0 or Key.D1 or Key.OemPlus or Key.Add or Key.OemMinus or Key.Subtract)
         {
-            _spacePanRestoreTool = null;
-            if (_panning) HandleHandUp();
-            SelectTool(restore);
+            HandleViewShortcuts(e.Key);
             e.Handled = true;
+            return true;
         }
+
+        return false;
     }
 
-    /// <summary>单键快速切换高频工具（不在输入框且无修饰键时触发）。</summary>
     private bool TryHandleToolHotkey(Key key)
     {
         switch (key)
@@ -3586,33 +3565,49 @@ public partial class EditorOverlay : Window
         }
     }
 
-    /// <summary>Ctrl+C：把当前已烘焙的编辑结果直接复制到剪贴板（不关窗，便于中途粘贴）。</summary>
     private void OpenShapeOptions(object sender, RoutedEventArgs e) { BuildShapeMenu(); OpenMenuOf(ToolShapeMenu); }
     private void OpenArrowOptions(object sender, RoutedEventArgs e) { BuildArrowMenu(); OpenMenuOf(ToolArrow); }
     private void OpenPenOptions(object sender, RoutedEventArgs e) { BuildPenMenu(); OpenMenuOf(ToolPen); }
     private void OpenTextOptions(object sender, RoutedEventArgs e) { BuildTextMenu(); OpenMenuOf(ToolText); }
 
     private void CopyOutput(object sender, RoutedEventArgs e) => CopyCurrentToClipboard();
+
     private void SaveOutput(object sender, RoutedEventArgs e)
     {
+        if (_source is null) return;
+        _isFileDialogOpen = true;
         try
         {
-            var baked = _annotations.Count == 0 ? _source : AnnotationRenderer.Bake(_source, _annotations.Snapshot());
-            if (Sillshot.UI.AssetViewer.Save(this, ScaleDown(baked, OutputScale), null, $"轻幕-{DateTime.Now:yyyyMMdd-HHmmss}.png")) Status.Text = "已保存 PNG";
+            var output = RenderOriginalResolution();
+            var owner = Window.GetWindow(this);
+            if (Sillshot.UI.AssetViewer.Save(owner, output, null, _suggestedFileName))
+            {
+                Status.Text = "已另存为原分辨率 PNG";
+                FeedbackToast?.Invoke("已另存为 PNG");
+            }
         }
-        catch (Exception ex) { Log.Error("保存成品失败",ex); Status.Text="无法生成图片"; }
+        catch (Exception ex)
+        {
+            Log.Error("另存为成品失败", ex);
+            Status.Text = "无法生成图片";
+            FeedbackToast?.Invoke("另存为失败");
+        }
+        finally
+        {
+            _isFileDialogOpen = false;
+        }
     }
 
     private void CopyCurrentToClipboard()
     {
+        if (_source is null) return;
         try
         {
-            var baked = _annotations.Count == 0
-                ? _source
-                : AnnotationRenderer.Bake(_source, _annotations.Snapshot());
-            var output = ScaleDown(baked, OutputScale);
+            var output = RenderOriginalResolution();
             var ok = ClipboardService.TrySetImage(output);
-            Status.Text = ok ? "已复制当前编辑图到剪贴板" : "复制失败（剪贴板被占用）";
+            var msg = ok ? "已复制当前编辑图到剪贴板" : "复制失败（剪贴板被占用）";
+            Status.Text = msg;
+            FeedbackToast?.Invoke(msg);
         }
         catch (Exception ex)
         {
@@ -3624,18 +3619,6 @@ public partial class EditorOverlay : Window
     /// <summary>当前是否有选中项（单选或多选任一成立）。</summary>
     private bool HasSelection => _selectedIndices.Count > 0 || _selectedIndex >= 0;
 
-    /// <summary>
-    /// 把选中项整体平移 (dx, dy)（v0.6.2，方向键微调用）。
-    ///
-    /// 与鼠标拖动走**同一条** <see cref="Annotation.Translate"/> 路径：
-    /// 鼠标拖动是"拖到哪算到哪"，方向键是"精确挪一格"，
-    /// 两者共用平移实现才能保证结果一致（不会出现键推和拖动落点不同）。
-    ///
-    /// 一次按键 = 一次 <see cref="UndoStack{T}.Replace"/>，即**一次撤销**。
-    /// 连按十次会有十步撤销记录——这符合设计工具惯例（每次微调都可独立回退）。
-    ///
-    /// 返回 false 表示没有可移动的目标（调用方应当放过该按键）。
-    /// </summary>
     private bool NudgeSelection(double dx, double dy)
     {
         var targets = _selectedIndices.Count > 0
@@ -3652,9 +3635,6 @@ public partial class EditorOverlay : Window
             if (i < 0 || i >= snapshot.Count) continue;
 
             var next = snapshot[i].Translate(dx, dy);
-
-            // Translate 的默认实现返回自身（不支持移动的标注，如水印）。
-            // 参照相等说明这项没动，不必替换（避免凭空多一步撤销）。
             if (ReferenceEquals(next, snapshot[i])) continue;
 
             if (_annotations.Replace(i, next)) moved = true;
@@ -3667,13 +3647,6 @@ public partial class EditorOverlay : Window
         return true;
     }
 
-    /// <summary>
-    /// 删除选中项（Delete / Backspace）。
-    ///
-    /// 多选时**从后往前删**：每删一项后面的下标就少 1，倒序删才不会跳项。
-    /// 走 <see cref="UndoStack{T}.RemoveAt"/>——它不进重做栈，删除后原本的"重做"
-    /// 分支也一并作废（与 Push/Replace 的语义一致）。
-    /// </summary>
     private void DeleteSelection()
     {
         var targets = _selectedIndices.Count > 0
@@ -3691,26 +3664,5 @@ public partial class EditorOverlay : Window
         ClearSelection();
         if (deleted) UpdateUndoButtons();
         RedrawInk(null, null);
-    }
-
-    /// <summary>编辑确认后输出图缩到 70%（用户要求「缩小 30%」）。</summary>
-    private const double OutputScale = 0.70;
-
-    /// <summary>
-    /// 把位图等比缩到 <paramref name="scale"/>（0.70 = 缩到 70%）。
-    /// scale 非法（&lt;=0 或 &gt;=1）时原样返回。
-    /// </summary>
-    private static BitmapSource ScaleDown(BitmapSource src, double scale)
-    {
-        if (!(scale > 0) || scale >= 1.0) return src;
-
-        // 极小图缩完可能不足 1 像素，TransformedBitmap 会得到 0 宽而抛，先兜住。
-        var targetW = (int)Math.Round(src.PixelWidth * scale);
-        var targetH = (int)Math.Round(src.PixelHeight * scale);
-        if (targetW < 1 || targetH < 1) return src;
-
-        var transformed = new TransformedBitmap(src, new ScaleTransform(scale, scale));
-        // Keep the small output independent of the full-resolution render target.
-        return BitmapRegion.Copy(transformed,new Int32Rect(0,0,transformed.PixelWidth,transformed.PixelHeight));
     }
 }

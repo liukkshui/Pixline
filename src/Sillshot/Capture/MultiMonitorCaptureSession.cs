@@ -1,8 +1,11 @@
 using System.Windows;
+using System.Windows.Input;
+using System.Windows.Interop;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using Sillshot.Core;
 using Sillshot.Diagnostics;
+using Sillshot.Interop;
 using Sillshot.Screens;
 using Forms = System.Windows.Forms;
 
@@ -15,6 +18,16 @@ namespace Sillshot.Capture;
 /// </summary>
 internal static class MultiMonitorCaptureSession
 {
+    private static Action? _interrupt;
+    private static string? _topology;
+    internal static void Interrupt() => _interrupt?.Invoke();
+    internal static void InterruptIfChanged()
+    {
+        if (_interrupt == null) return;
+        try { if (_topology != ScreenManager.DescribeTopology(Forms.Screen.AllScreens)) Interrupt(); }
+        catch (Exception ex) { Log.Error("框选时显示器不可用", ex); Interrupt(); }
+    }
+
     public static BitmapSource? Capture(out PixelRect? capturedScreenBounds)
     {
         capturedScreenBounds = null;
@@ -53,6 +66,8 @@ internal static class MultiMonitorCaptureSession
         Int32Rect? resultRect = null;
         PixelRect? resultBounds = null;
 
+        _topology = ScreenManager.DescribeTopology(screens);
+        _interrupt = () => { done = true; frame.Continue = false; };
         try
         {
             foreach (var (bounds, scale, frozen) in snapshots)
@@ -103,15 +118,21 @@ internal static class MultiMonitorCaptureSession
                 cursor.Y >= o.Bounds.Top && cursor.Y < o.Bounds.Bottom).Overlay
                 ?? overlays[0].Overlay;
 
+            var activeHwnd = new WindowInteropHelper(active).Handle;
+            if (activeHwnd != IntPtr.Zero)
+                NativeMethods.SetForegroundWindow(activeHwnd);
             active.Activate();
             active.Focus();
+            Keyboard.Focus(active);
 
             Log.Info($"多屏{(selectionOnly ? "长截图选区" : "截图")}已打开：{overlays.Count} 块屏");
-            Dispatcher.PushFrame(frame);
+            if (!done) Dispatcher.PushFrame(frame);
             return (resultShot, resultRect, resultBounds);
         }
         finally
         {
+            _interrupt = null;
+            _topology = null;
             done = true;
             foreach (var (overlay, _) in overlays)
             {

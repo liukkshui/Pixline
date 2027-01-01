@@ -19,7 +19,7 @@ using Sillshot.Core;
 /// - <see cref="Draw"/> 里 <paramref name="imageBounds"/> 就是原图矩形，直接用。
 ///
 /// 所以整个可见范围都受影响，<see cref="Bounds"/> 只记洞的位置，
-/// 供 <see cref="EditorOverlay"/> 判断「太小的误点」用。
+/// 供 <see cref="EditorSurface"/> 判断「太小的误点」用。
 /// </summary>
 public sealed class SpotlightAnnotation : Annotation
 {

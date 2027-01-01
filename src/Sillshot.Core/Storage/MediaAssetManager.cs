@@ -47,6 +47,14 @@ public sealed partial class ImageAssetHandle : IMediaAsset
         string category = "thumb") =>
         _manager.GetThumbnail(Id, maxPixelWidth, maxPixelHeight, cropHint, category);
 
+    /// <summary>纯内存 O(1) 同步尝试命中已缓存缩略图（绝不触发磁盘 I/O 或同步解码，供 UI 避免首帧空白闪烁）。</summary>
+    public BitmapSource? TryGetCachedThumbnail(
+        int maxPixelWidth,
+        int maxPixelHeight,
+        PegCrop cropHint = PegCrop.None,
+        string category = "thumb") =>
+        _manager.TryGetCachedThumbnail(Id, maxPixelWidth, maxPixelHeight, cropHint, category);
+
     public BitmapSource? GetPanPreview(PegCrop crop) => _manager.GetPanPreview(Id, crop);
 
     public string? GetOrCreateDragFile(bool allowTempFile) =>
@@ -397,6 +405,38 @@ public sealed partial class MediaAssetManager : IDisposable
         return decoded;
     }
 
+    /// <summary>
+    /// 纯内存 O(1) 同步查缩略图缓存（零磁盘 I/O、零解码）。
+    /// 优先命中指定 category；若未命中，自动复用同尺寸同裁剪桶的 "home"/"line"/"thumb" 共享冻结缩略图，
+    /// 避免同一张图片在晾衣绳、主页和拖拽虚影之间重复解码。
+    /// </summary>
+    public BitmapSource? TryGetCachedThumbnail(
+        Guid id,
+        int maxPixelWidth,
+        int maxPixelHeight,
+        PegCrop cropHint = PegCrop.None,
+        string category = "thumb")
+    {
+        var bucketW = PickBucketWidth(Math.Max(64, maxPixelWidth));
+        var h = Math.Max(64, maxPixelHeight);
+        var variant = cropHint switch
+        {
+            PegCrop.Tall or PegCrop.Vertical => "cover-v",
+            PegCrop.Wide or PegCrop.Horizontal => "cover-h",
+            _ => "fit",
+        };
+
+        var key = new ThumbKey(id, variant, bucketW, h, cropHint, ThumbnailFamily(category));
+        return _thumbCache.TryGet(key, out var cached) ? cached : null;
+    }
+
+    // 共享像素键，但保留创建者的淘汰类别，避免改变主页隐藏时的回收策略。
+    private static string ThumbnailFamily(string category) =>
+        category is "thumb" or "home" or "line" or "peg" ? "thumb" : category;
+
+    internal static object ThumbnailRequestKey(Guid id, int width, int height, PegCrop crop, string category) =>
+        (id, "thumb", PickBucketWidth(Math.Max(64, width)), Math.Max(64, height), crop, ThumbnailFamily(category));
+
     public BitmapSource? GetThumbnail(
         Guid id,
         int maxPixelWidth,
@@ -412,7 +452,7 @@ public sealed partial class MediaAssetManager : IDisposable
             PegCrop.Wide or PegCrop.Horizontal => "cover-h",
             _ => "fit",
         };
-        var key = new ThumbKey(id, variant, bucketW, Math.Max(64, maxPixelHeight), cropHint, category);
+        var key = new ThumbKey(id, variant, bucketW, Math.Max(64, maxPixelHeight), cropHint, ThumbnailFamily(category));
 
         if (_thumbCache.TryGet(key, out var cached) && cached is not null)
             return cached;

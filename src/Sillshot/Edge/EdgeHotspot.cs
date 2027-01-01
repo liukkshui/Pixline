@@ -25,7 +25,10 @@ public sealed class EdgeHotspot : IDisposable
     /// <summary>停留多久才算"想召唤条子"（毫秒）。太短会被鼠标擦过顶部误触发。</summary>
     private const int DwellMs = 120;
 
-    private const int PollMs = 30;
+    private const int ActivePollMs = 30;
+    private const int IdlePollMs = 90;
+    private const int WarmBandPixels = 64;
+    private int _currentPollMs = IdlePollMs;
 
     /// <summary>触发后的冷却（毫秒）：光标一直停在顶边时不重复召唤条子。</summary>
     private const int CooldownMs = 800;
@@ -57,7 +60,7 @@ public sealed class EdgeHotspot : IDisposable
 
         _timer = new DispatcherTimer(DispatcherPriority.Input)
         {
-            Interval = TimeSpan.FromMilliseconds(PollMs)
+            Interval = TimeSpan.FromMilliseconds(IdlePollMs)
         };
         _timer.Tick += OnPoll;
     }
@@ -85,11 +88,40 @@ public sealed class EdgeHotspot : IDisposable
         return true;
     }
 
+    private void AdjustPollRate(bool nearTopEdge)
+    {
+        var target = nearTopEdge ? ActivePollMs : IdlePollMs;
+        if (_currentPollMs != target)
+        {
+            _currentPollMs = target;
+            _timer.Interval = TimeSpan.FromMilliseconds(target);
+        }
+    }
+
     private void OnPoll(object? sender, EventArgs e)
     {
         if (_closed) return;
 
-        var atTop = IsCursorAtTop();
+        var cursor = NativeMethods.CursorPhysical();
+        var nearTop = false;
+        var atTop = false;
+        if (cursor is { } pt)
+        {
+            var x = pt.X;
+            var y = pt.Y;
+            var b = _geometry.PhysicalBounds;
+            if (x >= b.Left && x < b.Right && y >= b.Top && y < b.Top + WarmBandPixels)
+            {
+                nearTop = true;
+                if (y < b.Top + HitBandPixels &&
+                    !(_allMonitors is { Count: > 1 } &&
+                      ScreenTopology.IsTopEdgeSharedWithAnotherMonitor(b, _allMonitors, (int)Math.Round(x))))
+                {
+                    atTop = true;
+                }
+            }
+        }
+        AdjustPollRate(nearTop);
 
         if (atTop)
         {

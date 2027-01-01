@@ -48,10 +48,15 @@ public sealed class HistoryEntry
     public BitmapSource? GetFullImage() => Asset is not null ? Asset.GetFullImage() : _image;
 
     /// <summary>文字内容；图片条目为 null。</summary>
-    public string? Text { get; init; }
+    public string? Text { get; internal set; }
 
     /// <summary>便笺配色键（文字记录可选）。</summary>
     public string? NoteColorKey { get; set; }
+
+    /// <summary>显式关联的晾衣绳条目 ID（用于在统一预览中原地保存便笺时精确同步）。</summary>
+    public Guid? LinkedShotId { get; set; }
+
+    internal void SwapTextInternal(string newText) => Text = newText;
 
     public DateTime CreatedAt { get; init; } = DateTime.Now;
 
@@ -161,8 +166,8 @@ public sealed class HistoryStore
     /// <summary>加一段文字。空白文字不入库（复制了个换行不该占一行历史）。</summary>
     public HistoryEntry? AddText(string? text)
     {
-        var body = (text ?? string.Empty).Trim();
-        if (body.Length == 0) return null;
+        var body = text ?? string.Empty;
+        if (string.IsNullOrWhiteSpace(body)) return null;
 
         var entry = new HistoryEntry
         {
@@ -190,6 +195,20 @@ public sealed class HistoryStore
         Changed?.Invoke(this, EventArgs.Empty);
     }
 
+    /// <summary>
+    /// 原地更新文字条目正文（保留原始 Id、创建时间、排列顺序与便笺颜色）。
+    /// 禁止 Trim()：完整保留用户输入的换行、缩进、首尾空格、空白行与 Emoji。
+    /// </summary>
+    public bool UpdateText(Guid id, string newText)
+    {
+        var entry = _entries.FirstOrDefault(e => e.Id == id && e.Kind == HistoryKind.Text);
+        if (entry is null) return false;
+
+        entry.SwapTextInternal(newText ?? string.Empty);
+        Changed?.Invoke(this, EventArgs.Empty);
+        return true;
+    }
+
     /// <summary>按 id 移除一条。</summary>
     public bool Remove(Guid id)
     {
@@ -201,6 +220,52 @@ public sealed class HistoryStore
         removed.Asset?.Release();
         Changed?.Invoke(this, EventArgs.Empty);
         return true;
+    }
+
+    /// <summary>
+    /// 批量移除并保留条目与图片资产引用供撤销栈接管（撤销栈淘汰或到期时负责 Release）。
+    /// </summary>
+    public IReadOnlyList<(HistoryEntry Entry, int OriginalIndex)> RemoveBatchForUndo(IReadOnlyCollection<Guid> ids)
+    {
+        if (ids.Count == 0) return Array.Empty<(HistoryEntry, int)>();
+        var idSet = new HashSet<Guid>(ids);
+        var removed = new List<(HistoryEntry Entry, int OriginalIndex)>();
+        for (var i = _entries.Count - 1; i >= 0; i--)
+        {
+            if (idSet.Contains(_entries[i].Id))
+            {
+                removed.Add((_entries[i], i));
+                _entries.RemoveAt(i);
+            }
+        }
+        if (removed.Count == 0) return removed;
+        removed.Reverse(); // 恢复升序原下标
+        Changed?.Invoke(this, EventArgs.Empty);
+        return removed;
+    }
+
+    /// <summary>按原始下标、原始 ID、原始时间原地恢复一批被移除的历史记录（不复制位图）。</summary>
+    public int RestoreBatch(IReadOnlyList<(HistoryEntry Entry, int OriginalIndex)> items)
+    {
+        if (items.Count == 0) return 0;
+        var existingIds = new HashSet<Guid>(_entries.Select(e => e.Id));
+        var restored = 0;
+        foreach (var (entry, origIdx) in items.OrderBy(x => x.OriginalIndex))
+        {
+            if (existingIds.Contains(entry.Id)) continue;
+            var insertAt = Math.Clamp(origIdx, 0, _entries.Count);
+            _entries.Insert(insertAt, entry);
+            existingIds.Add(entry.Id);
+            restored++;
+        }
+        while (_entries.Count > _capacity)
+        {
+            var dropped = _entries[0];
+            _entries.RemoveAt(0);
+            dropped.Asset?.Release();
+        }
+        if (restored > 0) Changed?.Invoke(this, EventArgs.Empty);
+        return restored;
     }
 
     /// <summary>清空全部（关机/重启时调用）。</summary>

@@ -53,6 +53,21 @@ public partial class LineWindow : Window
 
     /// <summary>多选集合（本屏范围的用户操作）。有序列表保留点选顺序 = 叠放后的组序。</summary>
     private readonly List<Guid> _selection = new();
+    private readonly List<Guid> _selectedGroups = new();
+    private MergeUndoSnapshot? _lastMergeUndo;
+
+    /// <summary>是否正处于「按住 Alt 多选、松开 Alt 立刻合并」会话中。</summary>
+    private bool _altMergeSession;
+    private IntPtr _altForeground;
+
+    /// <summary>仅在 Alt 快速合并会话期间运行的轻量按键监听（25ms），松开 Alt 即停。</summary>
+    private readonly DispatcherTimer _altWatchTimer;
+
+    /// <summary>按需空格快速预览监听：仅在绳子展开且光标悬停有效卡片时挂载，离开立即卸载。</summary>
+    private readonly LineSpaceHook _spaceHook = new();
+    private PegView? _hoveredPeg;
+    private StackPeg? _hoveredStack;
+    private readonly HashSet<Guid> _liveShotIds = new();
     private readonly RopeVisual _rope = new() { IsHitTestVisible = false };
     private readonly Dictionary<FrameworkElement, double> _mountBaseTops = new();
     private readonly Spring _ropeBounce = new(0) { Target = 0, Damping = 14, Stiffness = 260 };
@@ -178,9 +193,46 @@ public partial class LineWindow : Window
 
     /// <summary>拖出相框时是否同时写临时 PNG 文件（受设置窗 WriteTempFiles 控制）。</summary>
     public bool AllowTempFiles { get; init; } = true;
+    internal Func<bool>? BatchFilePolicy { get; init; }
+    private bool CanStageBatch => BatchFilePolicy?.Invoke() ?? AllowTempFiles;
 
     /// <summary>绳子/夹子配色模式：auto / light / dark / grey（见 AppSettings.LineColorMode）。</summary>
     public string LineColorMode { get; init; } = LineColorModeValue.Auto;
+
+    /// <summary>全进程共享的多显示器自动颜色调度器（由 ScreenManager 注入）。</summary>
+    internal RopeColorScheduler? ColorScheduler { get; init; }
+
+    /// <summary>当前绳索在窗口内的基准 Y（DIP），供采样器精确对齐绳索物理带。</summary>
+    internal double EffectiveRopeBaseY => EffectiveRopeY;
+
+    /// <summary>当前窗口是否需要参与自动背景颜色采样（隐藏、收起或手动模式时均跳过）。</summary>
+    internal bool IsAutoColorEligible =>
+        !_closed && IsVisible && IsOpen &&
+        LineColorModeValue.Normalize(LineColorMode) == LineColorModeValue.Auto;
+
+    /// <summary>拖拽、排序、叠放或图集展开期间暂时冻结自动颜色，交互结束后恢复。</summary>
+    internal bool IsColorSamplingFrozen =>
+        _dragSession is not null || _expandedStack is { IsExpanded: true };
+
+    // X coordinates relative to this monitor's full-width physical sample strip.
+    internal int GetClipExclusions(Span<(int StartX, int EndX)> ranges)
+    {
+        var count = 0;
+        var scale = Geometry.Scale > 0 ? Geometry.Scale : 1.0;
+        foreach (var mount in _orderedMounts)
+        {
+            if (count == ranges.Length) break;
+            var center = Canvas.GetLeft(mount) + mount.Width * 0.5;
+            if (!double.IsFinite(center) || mount.Visibility != Visibility.Visible) continue;
+            var members = mount is StackPeg stack ? stack.MemberIds.Count : 1;
+            var radius = MetalClipControl.WidthForCount(members) * 0.55 + 3;
+            ranges[count++] = ((int)Math.Floor((center - radius) * scale),
+                               (int)Math.Ceiling((center + radius) * scale));
+        }
+        return count;
+    }
+
+    private RopeColorStyle _currentRopeStyle = RopeColorStyle.LightOnDarkPreset;
 
     /// <summary>
     /// 相框/便笺的渲染选项（高度上限、便笺字体字号等），由 ScreenManager 从设置构造后传入。
@@ -201,6 +253,7 @@ public partial class LineWindow : Window
         _options = options ?? PegOptions.Default;
         Geometry = geometry;
         _effectiveOptions = _options.ForScreen(geometry);
+        _rope.ThicknessScale = _options.RopeThicknessScale;
         _rope.BaseY = EffectiveRopeY;
         _viewport = new Sillshot.Core.ViewportPage(VisibleCount);
         _shelf = new ShelfScroll(this);
@@ -250,6 +303,17 @@ public partial class LineWindow : Window
         };
         _cursorWatch.Tick += OnCursorWatch;
 
+        _altWatchTimer = new DispatcherTimer(DispatcherPriority.Input)
+        {
+            Interval = TimeSpan.FromMilliseconds(25)
+        };
+        _altWatchTimer.Tick += OnAltWatchTick;
+
+        _spaceHook.CanInterceptSpace = CanInterceptLineSpace;
+        _spaceHook.SpaceTriggered = OnLineSpaceTriggered;
+        _spaceHook.CopyTriggered = OnLineCtrlCTriggered;
+        Sillshot.UI.QuickPreview.QuickPreviewService.Shared.StateChanged += OnQuickPreviewStateChanged;
+
         SourceInitialized += (_, _) =>
         {
             WindowChrome.MakeToolWindow(this);
@@ -276,6 +340,16 @@ public partial class LineWindow : Window
             _retractTimer.Tick -= OnRetractTick;
             _cursorWatch.Stop();
             _cursorWatch.Tick -= OnCursorWatch;
+            _altWatchTimer.Stop();
+            _altWatchTimer.Tick -= OnAltWatchTick;
+            _altMergeSession = false;
+            CancelActiveDrag();
+            _rope.StopColorTransition();
+            ColorScheduler?.NotifyActivityChanged();
+            _hoveredPeg = null;
+            _hoveredStack = null;
+            _spaceHook.Dispose();
+            Sillshot.UI.QuickPreview.QuickPreviewService.Shared.StateChanged -= OnQuickPreviewStateChanged;
             UnsubscribeStore();
             _source?.RemoveHook(NoActivateHook);
             _source = null;
@@ -284,14 +358,63 @@ public partial class LineWindow : Window
         Stage.Children.Add(_rope);
         // 绳子位于所有相框之下；单层金属夹随相框刚性整体摆动。
         Panel.SetZIndex(_rope, int.MinValue);
+        PreviewKeyDown += (_, ke) =>
+        {
+            if (ke.Key == Key.Escape)
+            {
+                if (_dragSession is not null)
+                {
+                    CancelActiveDrag();
+                    ke.Handled = true;
+                    return;
+                }
+                if (_altMergeSession || _selection.Count > 0 || _selectedGroups.Count > 0)
+                {
+                    ClearSelection();
+                    ke.Handled = true;
+                    return;
+                }
+                if (_expandedStack is { IsExpanded: true } exp)
+                {
+                    if (exp.HasMemberSelection) exp.ClearMemberSelection();
+                    else exp.Collapse();
+                    ke.Handled = true;
+                    return;
+                }
+            }
+            else if (ke.Key == Key.A && Keyboard.Modifiers == ModifierKeys.Control &&
+                     _expandedStack is { IsExpanded: true } expStack &&
+                     !IsUnifiedDragging && !LineMenu.IsAnyOpen &&
+                     !Sillshot.UI.QuickPreview.QuickPreviewService.Shared.IsOpen &&
+                     (ReferenceEquals(_hoveredStack, expStack) || HitTestExpandAtCursor(expStack)))
+            {
+                expStack.SelectAllMembers();
+                ke.Handled = true;
+            }
+        };
+        IsVisibleChanged += (_, _) =>
+        {
+            if (!IsVisible && _dragSession is not null)
+                CancelActiveDrag();
+        };
         _store.Changed += OnStoreChanged;
+        PreviewDragOver += OnNativeCardReturn;
+        PreviewDrop += OnNativeCardReturn;
+        PreviewDragLeave += (_, _) =>
+        {
+            if (ShotDragService.CurrentShotId.HasValue) ClearStackHighlight();
+        };
         ShotDragService.DragStarted += OnDragStarted;
         ShotDragService.DragEnded += OnDragEnded;
 
         // 首帧不是“新图落下”：先把基线种好，避免刚建好的窗口重播落下动画并空转 ticker。
         _lastCount = _store.Shots.Count;
         _lastNewestId = NewestShotId();
-        foreach (var s in _store.Shots) _knownShotIds.Add(s.Id);
+        foreach (var s in _store.Shots)
+        {
+            _knownShotIds.Add(s.Id);
+            _liveShotIds.Add(s.Id);
+        }
         RebuildPegs();
     }
 
@@ -315,6 +438,16 @@ public partial class LineWindow : Window
         _retractTimer.Tick -= OnRetractTick;
         _cursorWatch.Stop();
         _cursorWatch.Tick -= OnCursorWatch;
+        _altWatchTimer.Stop();
+        _altWatchTimer.Tick -= OnAltWatchTick;
+        _altMergeSession = false;
+        CancelActiveDrag();
+        _rope.StopColorTransition();
+        ColorScheduler?.NotifyActivityChanged();
+        _hoveredPeg = null;
+        _hoveredStack = null;
+        _spaceHook.Dispose();
+        Sillshot.UI.QuickPreview.QuickPreviewService.Shared.StateChanged -= OnQuickPreviewStateChanged;
         UnsubscribeStore();
         _source?.RemoveHook(NoActivateHook);
         _source = null;
@@ -385,11 +518,31 @@ public partial class LineWindow : Window
 
     private void OnStoreChanged(object? sender, EventArgs e)
     {
+        // 同步快速预览服务：若当前有条目被删除，立即安全切邻或关闭预览。
+        var currentIds = new HashSet<Guid>(_store.Shots.Select(s => s.Id));
+        _lastMergeUndo = null; // 防止后续结构修改后仍把旧合并快照覆盖回去
+        _selection.RemoveAll(id => !currentIds.Contains(id));
+        _selectedGroups.RemoveAll(id => !_store.IsGroupAlive(id));
+        if (Sillshot.UI.QuickPreview.QuickPreviewService.Shared.IsOpen)
+        {
+            foreach (var oldId in _liveShotIds)
+            {
+                if (!currentIds.Contains(oldId))
+                    Sillshot.UI.QuickPreview.QuickPreviewService.Shared.NotifyItemRemoved(oldId);
+            }
+        }
+        _liveShotIds.Clear();
+        foreach (var id in currentIds) _liveShotIds.Add(id);
+
+        // Never commit indices computed against a stale layout after an external change.
+        if (_dragSession is { HasStartedExternalDrag: false, HasCommitted: false })
+            CancelActiveDrag();
         // 一次 store 变更只重建一次：连续 Changed（改钉 + 裁剪）合并到下一轮 UI 消息。
         if (_closed || _rebuildQueued) return;
         _rebuildQueued = true;
         Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(() =>
         {
+            if (_closed || !_rebuildQueued) return;
             _rebuildQueued = false;
             RebuildPegs();
         }));
@@ -405,45 +558,20 @@ public partial class LineWindow : Window
     {
         if (_closed) return;
 
-        // v1.2.5：绳上条目分两类渲染——
-        //   独立条目 → 普通 PegView（现状不变）；
-        //   叠放组成员 → 每个 GroupId 一个 StackPeg 占一个挂载位（扑克牌叠/纵向展开）。
-        // 叠放组：按组内最早 CreatedAt 参与横向排序（组作为一个占位单位）。
-        var groups = _store.Shots
-            .Where(s => s.GroupId is not null)
-            .GroupBy(s => s.GroupId!.Value)
-            .Where(g => g.Count() >= 2)                  // 成员 <2 的组视为已散，退化独立渲染
-            .Select(g => (GroupId: g.Key, Members: g.OrderBy(s => s.GroupOrder).ToList(),
-                          Anchor: g.Min(s => s.CreatedAt), AnyPinned: g.Any(s => s.Pinned)))
-            .OrderByDescending(g => g.AnyPinned)
-            .ThenBy(g => g.Anchor)
-            .ToList();
-
-        // <2 成员的"散组"先解组回独立渲染（自动降级，规划 4.2），再收集独立条目 ordered，
-        // 避免幸存单张被 ordered 和 groups 双重排除而从绳子上消失。
-        var aliveGroupIds = new HashSet<Guid>(groups.Select(g => g.GroupId));
-        foreach (var shot in _store.Shots.Where(s => s.GroupId is not null &&
-                                                     !aliveGroupIds.Contains(s.GroupId.Value)))
+        // 消费 ShotStore 统一手动排序真源（钉住区在前，同分区内按用户手动 SortOrder 升序）。
+        // 若当前拖拽会话引用的对象已被外部删除，先安全取消拖拽避免脏状态。
+        if (_dragSession is { HasStartedExternalDrag: false } ds)
         {
-            shot.GroupId = null;
-            shot.GroupOrder = 0;
+            bool stillExists = ds.ShotId is { } sid
+                ? _store.FindById(sid) is not null
+                : ds.GroupId is { } gid && _store.IsGroupAlive(gid);
+            if (!stillExists) CancelActiveDrag();
         }
 
-        // 排序沿用"钉住优先、时间升序"；组成员按所属组的最早成员时间参与排序。
-        var ordered = _store.Shots
-            .Select((shot, index) => (Shot: shot, Index: index))
-            .Where(x => x.Shot.GroupId is null)          // 组成员不在横向排里单独占位
-            .OrderByDescending(x => x.Shot.Pinned)
-            .ThenBy(x => x.Shot.CreatedAt)
-            .ThenBy(x => x.Index)
-            .Select(x => x.Shot)
+        var orderedSlots = _store.GetOrderedSlots();
+        var slots = orderedSlots
+            .Select(s => (s.ShotId, s.GroupId, Members: s.Members, s.Pinned))
             .ToList();
-
-        // 横向序列 = 独立条目 + 组占位，按排序键归并。
-        var slots = new List<(Guid? ShotId, Guid? GroupId, DateTime Key, bool Pinned)>();
-        foreach (var s in ordered) slots.Add((s.Id, null, s.CreatedAt, s.Pinned));
-        foreach (var g in groups) slots.Add((null, g.GroupId, g.Anchor, g.AnyPinned));
-        slots = slots.OrderByDescending(x => x.Pinned).ThenBy(x => x.Key).ToList();
 
         var newestId = NewestShotId();
 
@@ -478,6 +606,7 @@ public partial class LineWindow : Window
         foreach (var id in _pegById.Keys.Where(k => !keepPeg.Contains(k)).ToList())
         {
             var peg = _pegById[id];
+            if (ReferenceEquals(peg, _draggedElement) && _dragSession is { HasCommitted: false }) continue;
             _pegById.Remove(id);
             if (scrollStepDelta != 0 && IsVisible)
             {
@@ -494,6 +623,7 @@ public partial class LineWindow : Window
         foreach (var id in _stackById.Keys.Where(k => !keepStack.Contains(k)).ToList())
         {
             var stack = _stackById[id];
+            if (ReferenceEquals(stack, _draggedElement) && _dragSession is { HasCommitted: false }) continue;
             _stackById.Remove(id);
             if (scrollStepDelta != 0 && IsVisible)
             {
@@ -523,10 +653,16 @@ public partial class LineWindow : Window
                     peg = new PegView(shot, _store, AllowTempFiles, _effectiveOptions) { Tone = _tone };
                     peg.AnimationNeeded += StartTicking;
                     peg.SelectionToggleRequested += OnSelectionToggleRequested;
+                    peg.AltSelectionToggleRequested += OnAltSelectionToggleRequested;
+                    peg.QuickPreviewRequested += id => OpenLineQuickPreview(id, explicitStack: null, toggle: false);
+                    peg.UnifiedEditRequested += (id, mode) => OpenLineQuickPreview(id, explicitStack: null, initialMode: mode);
+                    peg.HoverStateChanged += OnPegHoverChanged;
                     peg.StackMenuRequested = GetStackMenuAction;
-                    peg.StackSelectionCount = () => _selection.Count;
+                    peg.StackSelectionCount = () => ResolveSelectedUniqueShots().Count;
                     peg.GroupMenuRequested = GetGroupMenuAction;
+                    peg.MultiSelectContextMenuHandler = (owner, id) => TryShowMultiSelectionMenu(owner, id, null);
                     peg.GroupDropHandler = OnGroupDropRequested;
+                    WirePegUnifiedDrag(peg);
                     peg.AttachSelectionBadge();
                     _pegById.Add(sid, peg);
                     Stage.Children.Add(peg);
@@ -542,7 +678,7 @@ public partial class LineWindow : Window
             }
             else if (slot.GroupId is { } gid)
             {
-                var members = groups.First(g => g.GroupId == gid).Members;
+                var members = slot.Members;
                 if (!_stackById.TryGetValue(gid, out var stack))
                 {
                     stack = new StackPeg(_store, members.Select(m => m.Id).ToList(), _effectiveOptions)
@@ -552,12 +688,42 @@ public partial class LineWindow : Window
                         GroupMenuRequested = GetGroupMenuAction,
                     };
                     stack.StackDragRequested += OnStackDragRequested;
+                    stack.GroupSelectionToggleRequested += OnGroupSelectionToggleRequested;
+                    stack.AltGroupSelectionToggleRequested += OnAltGroupSelectionToggleRequested;
+                    stack.MultiSelectContextMenuHandler = (owner, id) => TryShowMultiSelectionMenu(owner, null, id);
+                    stack.TransientHintRequested = ShowTransientHint;
+                    stack.CanStageBatch = () => CanStageBatch;
+                    stack.MemberSelectionChanged = RefreshSelectionBadges;
+                    stack.AltMemberToggle = id =>
+                    {
+                        if (!_altMergeSession) ClearSelection();
+                        stack.ToggleMemberSelection(id);
+                        ContinueOrFinishAltMergeSession();
+                    };
+                    stack.MemberBatchMenu = (owner, id) =>
+                        (_selection.Count != 0 || _selectedGroups.Count != 0) &&
+                        TryShowMultiSelectionMenu(owner, id, null);
+                    stack.MoveClip = (group, dx) =>
+                    {
+                        var index = _store.GetOrderedSlots().ToList().FindIndex(x => x.GroupId == group);
+                        var step = (int)Math.Round(dx / Math.Max(60, _lastSlotSpacing));
+                        if (index >= 0 && step != 0) _store.ReorderSlot(null, group, index + step);
+                    };
                     stack.MemberDetached += OnStackMemberDetached;
+                    stack.HoverStateChanged += OnStackHoverChanged;
+                    stack.MemberHoverStateChanged += OnPegHoverChanged;
+                    stack.StackPreviewRequested += (st, sid) => OpenLineQuickPreview(sid, explicitStack: st, toggle: false);
+                    stack.StackEditRequested += (st, sid, mode) => OpenLineQuickPreview(sid, explicitStack: st, initialMode: mode);
+                    WireStackUnifiedDrag(stack);
                     RegisterStackPeg(stack);
                     _stackById.Add(gid, stack);
                     Stage.Children.Add(stack);
-                    // v1.2.6：组和单张一样有落下摆动（一摞纸挂上绳子的手感）。
-                    if (IsVisible) stack.PlayDrop();
+                    // 拖拽叠放原地合拢时播放克制的 ≤2° 落位微摆（绝不猛甩 -15° 造成视觉闪烁）。
+                    if (IsVisible)
+                    {
+                        if (_suppressNextStackDrop) stack.PlaySettleFeedback(1.8);
+                        else stack.PlayDrop();
+                    }
                     // v1.2.5 加固：立即按显式尺寸强制测量+排列。
                     // Canvas 的布局 pass 由窗口驱动,新子元素首帧前 ActualWidth=0;
                     // 这里主动跑一遍,保证当帧即可见、可命中,不依赖下一帧布局。
@@ -568,6 +734,7 @@ public partial class LineWindow : Window
                 {
                     stack.RefreshMembers(members.Select(m => m.Id).ToList());
                 }
+                stack.SetGroupSelected(_selectedGroups.Contains(gid));
                 Panel.SetZIndex(stack, slots.Count - slotIdx);
                 _stackSlots.Add(stack);
                 _orderedMounts.Add(stack);
@@ -718,6 +885,7 @@ public partial class LineWindow : Window
         }
 
         _rope.Layout(width, centers, sags);
+        if (!IsColorSamplingFrozen) SyncClipsAdaptiveBackground(_currentRopeStyle, _tone);
         UpdateChrome();
         LogPegLayout(width);
     }
@@ -762,27 +930,134 @@ public partial class LineWindow : Window
 
     // ---------------- v1.2.5 批量多选与叠放 ----------------
 
-    /// <summary>Ctrl+单击 / 菜单「加入/取消多选」：切换选择集并刷新徽章。</summary>
+    private List<LineSelectionItem> BuildSelectionItems()
+    {
+        var items = new List<LineSelectionItem>(_selection.Count + _selectedGroups.Count);
+        foreach (var gid in _selectedGroups)
+        {
+            if (_store.IsGroupAlive(gid)) items.Add(LineSelectionItem.ForGroup(gid));
+        }
+        foreach (var sid in _selection)
+        {
+            if (_store.FindById(sid) is not null) items.Add(LineSelectionItem.ForShot(sid));
+        }
+        if (_expandedStack is { HasMemberSelection: true } expanded)
+            foreach (var id in expanded.MemberIds)
+                if (expanded.IsMemberSelected(id)) items.Add(LineSelectionItem.ForShot(id));
+        return items;
+    }
+
+    internal IReadOnlyList<Shot> ResolveSelectedUniqueShots() =>
+        ShotBatchOperations.ResolveUniqueShots(_store, BuildSelectionItems());
+
+    internal bool IsShotInMultiSelection(Guid shotId) =>
+        (_selection.Contains(shotId) || _expandedStack?.IsMemberSelected(shotId) == true) && ResolveSelectedUniqueShots().Count >= 2;
+
+    internal bool IsGroupInMultiSelection(Guid groupId) =>
+        _selectedGroups.Contains(groupId) && ResolveSelectedUniqueShots().Count >= 2;
+
+    /// <summary>Ctrl+单击 / 菜单「加入/取消多选」：切换独立卡片选择集并刷新徽章。</summary>
     private void OnSelectionToggleRequested(Guid shotId)
     {
-        if (_selection.Contains(shotId))
+        if (!_selection.Remove(shotId))
+            _selection.Add(shotId);
+        RefreshSelectionBadges();
+        Log.Debug($"多选变更 unique={ResolveSelectedUniqueShots().Count}");
+    }
+
+    /// <summary>收起态图集 Ctrl+单击 / 菜单「加入多选」：切换整组临时多选态。</summary>
+    private void OnGroupSelectionToggleRequested(Guid groupId)
+    {
+        if (!_selectedGroups.Remove(groupId))
+            _selectedGroups.Add(groupId);
+        RefreshSelectionBadges();
+        Log.Debug($"图集多选变更 unique={ResolveSelectedUniqueShots().Count}");
+    }
+
+    /// <summary>按住 Alt+单击独立卡片：加入/移出 Alt 快速合并会话；松开 Alt 后自动合并。</summary>
+    private void OnAltSelectionToggleRequested(Guid shotId)
+    {
+        if (!_altMergeSession) ClearSelection();
+        if (!_selection.Remove(shotId))
+            _selection.Add(shotId);
+        ContinueOrFinishAltMergeSession();
+    }
+
+    /// <summary>按住 Alt+单击图集：加入/移出 Alt 快速合并会话（支持多图集与独立图混合合并）。</summary>
+    private void OnAltGroupSelectionToggleRequested(Guid groupId)
+    {
+        if (!_altMergeSession) ClearSelection();
+        if (!_selectedGroups.Remove(groupId))
+            _selectedGroups.Add(groupId);
+        ContinueOrFinishAltMergeSession();
+    }
+
+    private void ContinueOrFinishAltMergeSession()
+    {
+        if (NativeMethods.IsAltPressed())
         {
-            _selection.Remove(shotId);
+            if (!_altMergeSession) _altForeground = NativeMethods.GetForegroundWindow();
+            _altMergeSession = true;
+            _retractTimer.Stop();
+            if (!_altWatchTimer.IsEnabled) _altWatchTimer.Start();
             RefreshSelectionBadges();
-            Log.Debug($"多选移除 n={_selection.Count}");
+            Log.Debug($"Alt 快速组合 unique={ResolveSelectedUniqueShots().Count}");
+        }
+        else
+        {
+            RefreshSelectionBadges();
+            CompleteAltMergeSession();
+        }
+    }
+
+    /// <summary>轮询物理 Alt 键态（仅在 Alt 快速合并会话期间运行），松开后立即触发合并。</summary>
+    private void OnAltWatchTick(object? sender, EventArgs e)
+    {
+        if (_closed || !IsOpen || !_altMergeSession)
+        {
+            _altWatchTimer.Stop();
+            _altMergeSession = false;
             return;
         }
 
-        _selection.Add(shotId);
-        RefreshSelectionBadges();
-        Log.Debug($"多选加入 n={_selection.Count}");
+        // 绳窗不激活：Esc 和切走窗口未必会产生本窗键盘事件。
+        if (NativeMethods.GetAsyncKeyState(0x1B) < 0 ||
+            NativeMethods.GetForegroundWindow() != _altForeground)
+        {
+            ClearSelection();
+            return;
+        }
+        if (!NativeMethods.IsAltPressed())
+            CompleteAltMergeSession();
     }
 
-    /// <summary>按选择集顺序刷新各相框的选中态与序号徽章。</summary>
+    /// <summary>松开 Alt 结束快速组合：去重 ≥2 项（且不全在同一图集内）立即合并，仅 1 项不做结构修改。</summary>
+    private void CompleteAltMergeSession()
+    {
+        _altWatchTimer.Stop();
+        _altMergeSession = false;
+
+        var items = BuildSelectionItems();
+        var uniqueCount = ShotBatchOperations.CountUniqueShots(_store, items);
+        if (uniqueCount >= 2 && items.Count >= 2)
+        {
+            StackSelection(clearOnMixed: true);
+        }
+        else
+        {
+            ClearSelection();
+        }
+    }
+
+    /// <summary>按选择集刷新各独立卡片与图集的蓝色勾选态与顶部数量提示。</summary>
     private void RefreshSelectionBadges()
     {
-        SelectedCountBadge.Visibility = _selection.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
-        SelectedCountText.Text = $"已选 {_selection.Count} 项";
+        var uniqueCount = ResolveSelectedUniqueShots().Count;
+        SelectedCountBadge.Visibility = uniqueCount > 0 ? Visibility.Visible : Visibility.Collapsed;
+        SelectedCountText.Text = _altMergeSession
+            ? $"松开 Alt 合并 · {uniqueCount} 张"
+            : $"已选 {uniqueCount} 张";
+
         for (var i = 0; i < _selection.Count; i++)
         {
             if (_pegById.TryGetValue(_selection[i], out var peg))
@@ -795,51 +1070,123 @@ public partial class LineWindow : Window
         {
             if (!_selection.Contains(kv.Key)) kv.Value.SetSelected(false);
         }
+        foreach (var kv in _stackById)
+        {
+            kv.Value.SetGroupSelected(_selectedGroups.Contains(kv.Key));
+        }
     }
 
-    /// <summary>清空多选并撤徽章。</summary>
+    /// <summary>清空全部多选（独立卡片与图集）并撤徽章。</summary>
     private void ClearSelection()
     {
+        _altWatchTimer.Stop();
+        _altMergeSession = false;
         _selection.Clear();
+        _selectedGroups.Clear();
+        _expandedStack?.ClearMemberSelection();
         RefreshSelectionBadges();
     }
 
-    /// <summary>
-    /// 叠放菜单动作：把当前选择集叠成一个组。
-    /// 校验（规划 4.1）：仅同类型可叠；混杂时提示但不打断选择——用户自己分桶再叠。
-    /// </summary>
-    private void StackSelection()
+    /// <summary>统一合并当前多选集合（支持多图、多图集及混合合并，保留原顺序与钉住态，支持撤销）。</summary>
+    private void StackSelection() => StackSelection(clearOnMixed: false);
+
+    private void StackSelection(bool clearOnMixed)
     {
-        if (_selection.Count < 2)
+        var items = BuildSelectionItems();
+        var unique = ShotBatchOperations.ResolveUniqueShots(_store, items);
+        if (unique.Count < 2)
         {
-            ShowTransientHint("先选中至少两张再叠放");
+            ShowTransientHint("先选中至少两张再合并");
+            if (clearOnMixed) ClearSelection();
             return;
         }
 
-        var members = _selection
-            .Select(id => _store.Shots.FirstOrDefault(s => s.Id == id))
-            .Where(s => s is not null)
-            .Cast<Shot>()
-            .ToList();
-
-        if (members.Select(m => m.Kind).Distinct().Count() > 1)
-        {
-            var images = members.Count(m => m.Kind == ShotKind.Image);
-            var notes = members.Count - images;
-            ShowTransientHint($"图片与便笺不能混叠：当前 {images} 张图 / {notes} 张便笺，请分开叠");
-            return;
-        }
-
-        var groupId = _store.Stack(_selection);
+        var groupId = _store.MergeSelectionIntoGroup(items, out var undoSnapshot);
         if (groupId is null)
         {
-            ShowTransientHint("部分图片已被清理，无法叠放");
-            ClearSelection();
+            if (clearOnMixed) ClearSelection();
             return;
         }
 
+        _lastMergeUndo = undoSnapshot;
         ClearSelection();
-        Log.Info($"叠放完成 groupId={groupId} n={members.Count}");
+        UpdateChrome();
+        ShowTransientHint($"已合并为图集 · {unique.Count} 张（可撤销）");
+        Log.Info($"混合合并图集成功 group={groupId} n={unique.Count}");
+    }
+
+    /// <summary>多选状态下右键任意已选项目，展示针对整个选择集合的统一右键菜单。</summary>
+    private bool TryShowMultiSelectionMenu(FrameworkElement owner, Guid? shotId, Guid? groupId)
+    {
+        bool isMemberOfSelection = (shotId is { } sid && _selection.Contains(sid)) ||
+                                   (groupId is { } gid && _selectedGroups.Contains(gid));
+        if (shotId is { } mid && _expandedStack?.IsMemberSelected(mid) == true) isMemberOfSelection = true;
+        if (!isMemberOfSelection) { ClearSelection(); return false; }
+
+        var items = BuildSelectionItems();
+        var uniqueShots = ShotBatchOperations.ResolveUniqueShots(_store, items);
+        if (uniqueShots.Count < 2) return false;
+
+        var menu = new ContextMenu { Placement = System.Windows.Controls.Primitives.PlacementMode.MousePoint };
+
+        var header = new MenuItem
+        {
+            Header = $"已选择 {uniqueShots.Count} 张图片",
+            IsEnabled = false,
+            FontWeight = FontWeights.SemiBold,
+        };
+        menu.Items.Add(header);
+        menu.Items.Add(new Separator());
+
+        var copySel = new MenuItem { Header = "复制所选    Ctrl+C" };
+        copySel.Click += async (_, _) =>
+        {
+            var res = await Sillshot.Services.BatchExportService.CopyShotsToClipboardAsync(uniqueShots, CanStageBatch);
+            if (res.Success)
+            {
+                var msg = res.SkippedCount > 0
+                    ? $"已复制 {res.CopiedCount} 张图片（跳过 {res.SkippedCount} 项不可用）"
+                    : $"已复制 {res.CopiedCount} 张图片";
+                ShowTransientHint(msg);
+            }
+            else ShowTransientHint(res.Error ?? "复制失败");
+        };
+        menu.Items.Add(copySel);
+
+        var exportSel = new MenuItem { Header = "导出所选…" };
+        exportSel.Click += async (_, _) =>
+        {
+            var (exported, skipped, _) = await Sillshot.Services.BatchExportService.ExportShotsToFolderAsync(uniqueShots);
+            if (exported > 0)
+            {
+                ShowTransientHint(skipped > 0
+                    ? $"已导出 {exported} 项（跳过 {skipped} 项不可用）"
+                    : $"已导出 {exported} 项");
+            }
+        };
+        menu.Items.Add(exportSel);
+
+        var mergeSel = new MenuItem { Header = "合并为图集", IsEnabled = items.Count > 1 && (uniqueShots.Any(x => x.GroupId == null) || uniqueShots.Select(x => x.GroupId).Distinct().Count() > 1) };
+        mergeSel.Click += (_, _) => StackSelection(clearOnMixed: true);
+        menu.Items.Add(mergeSel);
+
+        menu.Items.Add(new Separator());
+
+        var cancelSel = new MenuItem { Header = "取消选中    Esc" };
+        cancelSel.Click += (_, _) => ClearSelection();
+        menu.Items.Add(cancelSel);
+
+        var removeSel = new MenuItem { Header = "移除所选" };
+        removeSel.Click += (_, _) =>
+        {
+            var n = _store.RemoveSelectionBatch(items);
+            ClearSelection();
+            if (n > 0) ShowTransientHint($"已移除 {n} 项（可撤销）");
+        };
+        menu.Items.Add(removeSel);
+
+        LineMenu.Show(owner, menu);
+        return true;
     }
 
     /// <summary>
@@ -854,13 +1201,7 @@ public partial class LineWindow : Window
         {
             if (targetShotId == sourceShotId) return;
 
-            foreach (var id in new[] { targetShotId, sourceShotId })
-            {
-                if (_store.Shots.FirstOrDefault(s => s.Id == id)?.GroupId is { } oldGroup)
-                    _store.DetachMember(oldGroup, id);
-            }
-
-            var groupId = _store.Stack(new[] { targetShotId, sourceShotId });
+            var groupId = _store.StackByDrag(sourceShotId, targetShotId, null);
             if (groupId is null)
             {
                 ShowTransientHint("这两张无法叠放（可能已被清理）");
@@ -893,7 +1234,7 @@ public partial class LineWindow : Window
         if (!_selection.Contains(forShotId)) return null;
 
         var kinds = _selection
-            .Select(id => _store.Shots.FirstOrDefault(s => s.Id == id)?.Kind)
+            .Select(id => _store.FindById(id)?.Kind)
             .Where(k => k is not null)
             .Select(k => k!.Value)
             .Distinct()
@@ -911,7 +1252,7 @@ public partial class LineWindow : Window
     /// </summary>
     public (string Header, Action Run)? GetGroupMenuAction(Guid forShotId)
     {
-        var shot = _store.Shots.FirstOrDefault(s => s.Id == forShotId);
+        var shot = _store.FindById(forShotId);
         if (shot?.GroupId is not { } gid) return null;
         var members = _store.GetGroup(gid);
         if (members.Count < 2) return null;
@@ -971,8 +1312,10 @@ public partial class LineWindow : Window
     {
         if (_closed) return;
 
-        TrashZone.Visibility = _dragActive ? Visibility.Visible : Visibility.Collapsed;
-        UndoButton.Visibility = !_dragActive && _store.CanUndo ? Visibility.Visible : Visibility.Collapsed;
+        TrashZone.Visibility = _dragActive && !ShotDragService.IsBatchDragging ? Visibility.Visible : Visibility.Collapsed;
+        UndoButton.Visibility = !_dragActive && (_store.CanUndo || _lastMergeUndo is not null)
+            ? Visibility.Visible
+            : Visibility.Collapsed;
     }
 
     // 拖出 = 全局 OLE 拖拽：拖动期间鼠标会离开本窗口，只有 DragStarted/DragEnded 这对事件
@@ -995,6 +1338,18 @@ public partial class LineWindow : Window
     {
         try
         {
+            if (_lastMergeUndo is { } mergeSnap)
+            {
+                _lastMergeUndo = null;
+                if (_store.UndoMerge(mergeSnap))
+                {
+                    UpdateChrome();
+                    ShowTransientHint("已撤销图集合并");
+                    Log.Info("撤销上一次图集合并成功");
+                    return;
+                }
+            }
+
             // v1.2.5：撤销栈顶若是一组的成员，按组恢复（撤销粒度 = 组）。
             var groupRestored = _store.UndoGroup();
             if (groupRestored > 0)
@@ -1199,6 +1554,26 @@ public partial class LineWindow : Window
         }
     }
 
+    internal void ResetInteraction()
+    {
+        if (_closed) return;
+        CancelActiveDrag();
+        ClearSelection();
+        LineMenu.CloseFor(this);
+        if (Mouse.Captured is DependencyObject d && Window.GetWindow(d) == this) Mouse.Capture(null);
+    }
+
+    internal void SuspendInteraction()
+    {
+        ResetInteraction();
+        if (_closed || !IsOpen) return;
+        SlideOut();
+        _spring.JumpTo(-LineHeight);
+        Slide.Y = -LineHeight;
+        _ticker.Stop();
+        Hide();
+    }
+
     public void SlideIn()
     {
         if (_closed) return;
@@ -1212,13 +1587,14 @@ public partial class LineWindow : Window
         IsOpen = true;
         _openedAtTick = Environment.TickCount64;   // 重新给宽限期
 
-        // 采样必须在条子还不可见时做：否则抓到的是自己的绳子/相框，亮度就错了。
-        if (!IsVisible) RefreshForegroundForDesktop();
+        // 无闪烁采样器通过 BitBlt(SRCCOPY) 自动跳过自身分层窗口，因此从收起态重新展开或首次显示时均可安全刷新。
+        if (wasRetracted || !IsVisible) RefreshForegroundForDesktop();
 
         if (!IsVisible) Show();
         _spring.Target = 0;
         StartTicking();
         StartCursorWatch();
+        ColorScheduler?.NotifyActivityChanged();
 
         // 「再次呼出时重新加载物理动画」：只有从收起状态重新展开才给相框起摆。
         // 若上一轮本来就没收起（鼠标贴在顶边反复触发 Hotspot），重复给所有相框
@@ -1245,35 +1621,86 @@ public partial class LineWindow : Window
 
     /// <summary>
     /// 按设置的配色模式决定绳子/夹子用哪一档：
-    /// auto 才去采样桌面亮度，其余三档直接用固定值，不花抓屏成本。
+    /// auto 走智能稀疏背景感知（独立每屏状态 + 局部渐变 + 夹子明暗协同），
+    /// 手动模式直接使用固定预设，完全不执行任何背景采样。
     /// </summary>
     private void RefreshForegroundForDesktop()
     {
-        var tone = ResolveTone();
-        _tone = tone;
-        _useLightForeground = tone == LineTone.Light;
+        var normalized = LineColorModeValue.Normalize(LineColorMode);
+        if (normalized == LineColorModeValue.Auto)
+        {
+            var style = ColorScheduler is not null
+                ? ColorScheduler.SampleImmediateForLine(this)
+                : RopeVisual.PresetForTone(LightnessProbe.ProbeTone(Geometry, _lastAutoTone));
+            ApplyAdaptiveRopeStyle(style, animate: false);
+            return;
+        }
 
-        // 无条件重新推到视觉层：不能因为"值没变"就跳过——
-        // 相框是重建/增删时新建的，它们不会继承旧状态，必须每次展开都刷一遍。
-        _rope.Tone = tone;
-        foreach (var peg in _ordered) peg.Tone = tone;
-        foreach (var stack in _stackById.Values) stack.Tone = tone;
+        var manualTone = normalized switch
+        {
+            LineColorModeValue.Light => LineTone.Light,
+            LineColorModeValue.Dark => LineTone.Dark,
+            LineColorModeValue.Grey => LineTone.Grey,
+            _ => LineTone.Dark,
+        };
+        var manualStyle = RopeVisual.PresetForTone(manualTone);
+        _currentRopeStyle = manualStyle;
+        _tone = manualTone;
+        _useLightForeground = manualTone == LineTone.Light;
 
-        Log.Debug($"前景配色 applied device={DeviceName} mode={LineColorMode} -> {tone} pegs={_ordered.Count}");
+        _rope.ApplyStyle(manualStyle, animate: false);
+        foreach (var peg in _ordered)
+        {
+            peg.Tone = manualTone;
+            peg.SetAdaptiveClipBackground(0.5, isComplex: false, isAutoMode: false);
+        }
+        foreach (var stack in _stackById.Values)
+        {
+            stack.Tone = manualTone;
+            stack.SetAdaptiveClipBackground(0.5, isComplex: false, isAutoMode: false);
+        }
+
+        Log.Debug($"前景配色(手动) applied device={DeviceName} mode={LineColorMode} -> {manualTone} pegs={_ordered.Count}");
     }
 
-    private LineTone ResolveTone()
+    /// <summary>即时调整绳子粗细缩放系数（无需重建窗口）。</summary>
+    public void SetRopeThicknessScale(double scale) => _rope.ThicknessScale = scale;
+
+    /// <summary>由共享调度器回调：将新的自适应配色平滑过渡到本屏绳索与对应位置的单夹片。</summary>
+    internal void ApplyAdaptiveRopeStyle(RopeColorStyle style, bool animate)
     {
-        switch (LineColorModeValue.Normalize(LineColorMode))
+        if (_closed) return;
+        _currentRopeStyle = style;
+        var tone = RopeVisual.ToneForStyle(style);
+        _tone = tone;
+        _lastAutoTone = tone;
+        _useLightForeground = tone == LineTone.Light;
+
+        _rope.ApplyStyle(style, animate);
+        SyncClipsAdaptiveBackground(style, tone);
+    }
+
+    private void SyncClipsAdaptiveBackground(RopeColorStyle style, LineTone tone)
+    {
+        var w = ActualWidth > 1 ? ActualWidth : Geometry.DipWidth;
+        if (w <= 1) w = 1920.0;
+        var isAuto = LineColorModeValue.Normalize(LineColorMode) == LineColorModeValue.Auto;
+
+        foreach (var peg in _ordered)
         {
-            case LineColorModeValue.Light: return LineTone.Light;
-            case LineColorModeValue.Dark: return LineTone.Dark;
-            case LineColorModeValue.Grey: return LineTone.Grey;
-            default:
-                // auto：16 区域感知亮度 + 复杂度保护 + 滞回防抖，每块屏独立维护 _lastAutoTone。
-                var tone = LightnessProbe.ProbeTone(Geometry, _lastAutoTone);
-                _lastAutoTone = tone;
-                return tone;
+            peg.Tone = tone;
+            var left = Canvas.GetLeft(peg);
+            var cx = !double.IsNaN(left) ? left + peg.Width * 0.5 : w * 0.5;
+            var localLuma = style.SampleBackgroundLuminanceAt(Math.Clamp(cx / w, 0.0, 1.0));
+            peg.SetAdaptiveClipBackground(localLuma, style.IsComplexBackground, isAuto);
+        }
+        foreach (var stack in _stackById.Values)
+        {
+            stack.Tone = tone;
+            var left = Canvas.GetLeft(stack);
+            var cx = double.IsFinite(left) ? left + stack.Width * 0.5 : w * 0.5;
+            var localLuma = style.SampleBackgroundLuminanceAt(Math.Clamp(cx / w, 0.0, 1.0));
+            stack.SetAdaptiveClipBackground(localLuma, style.IsComplexBackground, isAuto);
         }
     }
 
@@ -1289,7 +1716,9 @@ public partial class LineWindow : Window
         _spring.JumpTo(0);
         Slide.Y = 0;
         if (!IsVisible) Show();
+        RefreshForegroundForDesktop();
         StartCursorWatch();
+        ColorScheduler?.NotifyActivityChanged();
     }
 
     /// <summary>晾衣绳收起时触发（供 App 回收可重建滑动预览缓存）。</summary>
@@ -1308,6 +1737,10 @@ public partial class LineWindow : Window
         // 收起是明确的用户指令，同时撤销任何挂起的自动收起，避免动画期间再被 tick 误拽。
         _retractTimer.Stop();
         _cursorWatch.Stop();
+        _hoveredPeg = null;
+        _hoveredStack = null;
+        _spaceHook.SetActive(false);
+        if (_altMergeSession) ClearSelection();
 
         // 「自动收起时立刻暂停」：条子正在滑出屏幕，没人在看相框晃，
         // 继续积分只是白烧 CPU（频繁收起+呼出时这就是顿挫的来源）。
@@ -1317,6 +1750,7 @@ public partial class LineWindow : Window
         // 由 StackPeg 管理，绳收起时不能让摆动残角把组身带歪。
         foreach (var stack in _stackById.Values) stack.Freeze();
         ClearExitingMounts();
+        ColorScheduler?.NotifyActivityChanged();
         AnyRetracted?.Invoke();
     }
 
@@ -1411,11 +1845,13 @@ public partial class LineWindow : Window
     {
         _retractTimer.Stop();
         if (LineMenu.IsOpenFor(this)) return;
+        if (Sillshot.UI.QuickPreview.QuickPreviewService.Shared.IsOpen) return;
         // 双重确认：计时走满 + 光标确实已不在条子上，才收起。
         if (_closed || !IsOpen) return;
         if (IsCursorInsideLine()) return;
-        // v1.2.5：OLE 拖拽是模态循环，光标会离开绳区——拖拽期间冻结自动收起。
-        if (ShotDragService.IsDragging) return;
+        // v1.2.5：OLE 拖拽、统一排序拖拽、图集多选操作期间冻结自动收起。
+        if (ShotDragService.IsDragging || IsUnifiedDragging ||
+            _expandedStack is { IsExpanded: true, HasMemberSelection: true }) return;
         SlideOut();
     }
 
@@ -1429,7 +1865,8 @@ public partial class LineWindow : Window
     /// </summary>
     private void OnCursorWatch(object? sender, EventArgs e)
     {
-        if (_closed || !IsOpen || !IsVisible || LineMenu.IsOpenFor(this))
+        if (_closed || !IsOpen || !IsVisible || LineMenu.IsOpenFor(this) ||
+            Sillshot.UI.QuickPreview.QuickPreviewService.Shared.IsOpen)
         {
             _retractTimer.Stop();
             return;
@@ -1440,9 +1877,9 @@ public partial class LineWindow : Window
         // 改动设置后由 ScreenManager 重建窗口带入新值，故这里直接读即可。
         if (Environment.TickCount64 - _openedAtTick < _options.DwellMs) return;
 
-        // v1.2.5：OLE 拖拽（单张/整组）期间冻结自动收起——拖拽中光标必然离开绳区，
-        // 不冻结的话拖到一半绳子就滑走了。
-        if (ShotDragService.IsDragging)
+        // v1.2.5：OLE 拖拽（单张/整组）、图集多选期间冻结自动收起；Alt 快速多选合并期间同样保持展开。
+        if (ShotDragService.IsDragging || IsUnifiedDragging || _altMergeSession ||
+            _expandedStack is { IsExpanded: true, HasMemberSelection: true })
         {
             _retractTimer.Stop();
             return;
@@ -1471,6 +1908,7 @@ public partial class LineWindow : Window
     public new void Hide()
     {
         base.Hide();
+        ColorScheduler?.NotifyActivityChanged();
     }
 
     /// <summary>是否有相框正在摆动/下拽（决定 region 用大留白还是紧留白）。</summary>
@@ -1843,12 +2281,21 @@ public partial class LineWindow : Window
         return stack.HitTestExpand(dipX, dipY);
     }
 
-    /// <summary>收起态下拽叠组 → 整组 OLE 拖出（规划 2.6）。</summary>
-    private void OnStackDragRequested(Guid groupId)
+    /// <summary>收起态或展开态公共夹子向外拖拽 → 统一批量导出整组全部图片（带最多 3 层叠放缩略图虚影）。</summary>
+    private async void OnStackDragRequested(Guid groupId)
     {
         try
         {
-            Sillshot.Services.ShotDragService.DragStack(this, groupId, _store, AllowTempFiles);
+            var shots = IsGroupInMultiSelection(groupId)
+                ? ResolveSelectedUniqueShots()
+                : _store.GetGroup(groupId);
+            if (shots.Count == 0) return;
+
+            NativeMethods.GetCursorPos(out var cur);
+            var visual = Sillshot.Services.BatchExportService.BuildStackedGhostVisual(shots, out var gw, out var gh);
+            var ghost = new DragGhostWindow(visual, gw, gh, gw * 0.5, gh * 0.5, cur.X, cur.Y);
+            ghost.ShowGhost(cur.X, cur.Y);
+            await Sillshot.Services.ShotDragService.DragShotsBatchAsync(this, shots, CanStageBatch, ShowTransientHint, ghost, cur.X, cur.Y);
         }
         catch (Exception ex)
         {
@@ -1924,9 +2371,284 @@ public partial class LineWindow : Window
             stack.LayoutInvalidated -= h.Layout;
         }
         stack.StackDragRequested -= OnStackDragRequested;
+        stack.GroupSelectionToggleRequested -= OnGroupSelectionToggleRequested;
+        stack.AltGroupSelectionToggleRequested -= OnAltGroupSelectionToggleRequested;
+        stack.MultiSelectContextMenuHandler = null;
+        stack.TransientHintRequested = null;
+        stack.MemberSelectionChanged = null;
+        stack.MemberBatchMenu = null;
+        stack.MoveClip = null;
+        stack.AltMemberToggle = null;
+        stack.CanStageBatch = null;
         stack.MemberDetached -= OnStackMemberDetached;
+        stack.HoverStateChanged -= OnStackHoverChanged;
+        stack.MemberHoverStateChanged -= OnPegHoverChanged;
+        if (ReferenceEquals(_hoveredStack, stack)) _hoveredStack = null;
         if (removeFromStage) Stage.Children.Remove(stack);
         if (ReferenceEquals(_expandedStack, stack)) _expandedStack = null;
+        UpdateSpaceHookState();
+    }
+
+    // ---------------- 统一空格快速预览与悬停 Ctrl+C ----------------
+
+    private void OnPegHoverChanged(PegView peg, bool hovered)
+    {
+        if (hovered) _hoveredPeg = peg;
+        else if (ReferenceEquals(_hoveredPeg, peg)) _hoveredPeg = null;
+        UpdateSpaceHookState();
+    }
+
+    private void OnStackHoverChanged(StackPeg stack, bool hovered)
+    {
+        if (hovered) _hoveredStack = stack;
+        else if (ReferenceEquals(_hoveredStack, stack)) _hoveredStack = null;
+        UpdateSpaceHookState();
+    }
+
+    private void OnQuickPreviewStateChanged(bool open)
+    {
+        if (_closed) return;
+        UpdateSpaceHookState();
+    }
+
+    private bool CanInterceptLineSpace()
+    {
+        if (_closed || !IsOpen || !IsVisible) return false;
+        if (_altMergeSession || _ropeDragging || ShotDragService.IsDragging || IsUnifiedDragging || LineMenu.IsAnyOpen) return false;
+        if (Sillshot.UI.QuickPreview.QuickPreviewService.Shared.IsOpen ||
+            Sillshot.UI.QuickPreview.QuickPreviewService.Shared.IsModalBusy) return false;
+        if (_hoveredPeg is { IsDraggingOrPressed: true } || _hoveredStack is { IsDraggingOrPressed: true }) return false;
+        return _hoveredPeg is not null || _hoveredStack is not null;
+    }
+
+    private void UpdateSpaceHookState()
+    {
+        _spaceHook.SetActive(CanInterceptLineSpace());
+    }
+
+    private void OnLineSpaceTriggered()
+    {
+        if (!CanInterceptLineSpace()) return;
+        if (_hoveredStack is { } stack && !stack.IsExpanded)
+        {
+            if (stack.MemberIds.Count > 0)
+                OpenLineQuickPreview(stack.MemberIds[0], explicitStack: stack);
+            return;
+        }
+        if (_hoveredPeg is { } peg)
+        {
+            // 若悬停卡片是展开图集中的成员，优先在当前图集内导航
+            StackPeg? owningStack = peg.Shot.GroupId is { } gid && _stackById.TryGetValue(gid, out var st) ? st : null;
+            OpenLineQuickPreview(peg.Shot.Id, explicitStack: owningStack);
+            return;
+        }
+        if (_hoveredStack is { } expanded && expanded.MemberIds.Count > 0)
+        {
+            var memberId = expanded.HoveredMember?.Shot.Id ?? expanded.MemberIds[0];
+            OpenLineQuickPreview(memberId, explicitStack: expanded);
+        }
+    }
+
+    private async void OnLineCtrlCTriggered()
+    {
+        if (!CanInterceptLineSpace()) return;
+        var multiShots = ResolveSelectedUniqueShots();
+        if (multiShots.Count > 0)
+        {
+            var res = await Sillshot.Services.BatchExportService.CopyShotsToClipboardAsync(multiShots, CanStageBatch);
+            if (res.Success)
+            {
+                ShowTransientHint(res.SkippedCount > 0
+                    ? $"已复制 {res.CopiedCount} 张图片（跳过 {res.SkippedCount} 项不可用）"
+                    : $"已复制 {res.CopiedCount} 张图片");
+            }
+            else ShowTransientHint(res.Error ?? "复制失败");
+            return;
+        }
+        if (_hoveredPeg is { } peg)
+        {
+            peg.CopyCurrentToClipboard();
+            return;
+        }
+        if (_hoveredStack is { } stack)
+        {
+            if (stack.IsExpanded && stack.HoveredMember is { } member)
+                member.CopyCurrentToClipboard();
+            else
+                stack.CopyTopPublic();
+        }
+    }
+
+    private void OpenLineQuickPreview(
+        Guid? explicitShotId,
+        StackPeg? explicitStack,
+        Sillshot.Core.QuickPreview.PreviewInitialMode initialMode = Sillshot.Core.QuickPreview.PreviewInitialMode.Preview, bool toggle = true)
+    {
+        if (_closed || Sillshot.UI.QuickPreview.QuickPreviewService.Shared.IsModalBusy) return;
+
+        var visualShots = BuildVisualOrderShots();
+        if (visualShots.Count == 0) return;
+
+        Sillshot.Core.QuickPreview.PreviewNavigationContext? context = null;
+        var hoveredId = explicitShotId ?? _hoveredPeg?.Shot.Id ?? (_hoveredStack?.MemberIds.FirstOrDefault());
+
+        // 1. 若属于图集（折叠图集封面或展开图集成员）且不在跨卡片多选子集内：优先图集内部导航，不强行展开原图集
+        if (explicitStack is not null && explicitStack.MemberIds.Count > 0 &&
+            (_selection.Count < 2 || hoveredId is null || !_selection.Contains(hoveredId.Value)))
+        {
+            var groupItems = explicitStack.MemberIds
+                .Select(id => _store.FindById(id))
+                .Where(s => s is not null)
+                .Cast<Shot>()
+                .Select(s => BuildLinePreviewItem(s))
+                .ToList();
+            if (groupItems.Count > 0)
+            {
+                var startId = explicitShotId is { } eid && groupItems.Any(x => x.Id == eid) ? eid : groupItems[0].Id;
+                var stackGid = explicitStack.GroupId;
+                context = new Sillshot.Core.QuickPreview.PreviewNavigationContext(
+                    groupItems,
+                    startId,
+                    Sillshot.Core.QuickPreview.PreviewSourceKind.LineStack,
+                    stackGroupId: stackGid,
+                    isMultiSelectionScope: false,
+                    preservedSelection: _selection)
+                {
+                    CopyStackAsync = stackGid is { } copyGid
+                        ? async () =>
+                        {
+                            var members = _store.GetGroup(copyGid);
+                            var res = await Sillshot.Services.BatchExportService.CopyShotsToClipboardAsync(members, CanStageBatch);
+                            return (res.CopiedCount, res.SkippedCount, res.Error);
+                        }
+                        : null,
+                };
+            }
+        }
+
+        // 2. 多选或普通晾衣绳视觉顺序导航
+        if (context is null)
+        {
+            var (targetId, restrictToSelection) = Sillshot.Core.QuickPreview.QuickPreviewTriggerPolicy.ResolveTarget(
+                hoveredId,
+                focusedId: null,
+                selectedIds: _selection);
+            if (targetId is null) return;
+
+            IEnumerable<Shot> sourceShots = restrictToSelection
+                ? visualShots.Where(s => _selection.Contains(s.Id))
+                : visualShots;
+
+            var items = sourceShots.Select(BuildLinePreviewItem).ToList();
+            if (items.Count == 0) return;
+
+            context = new Sillshot.Core.QuickPreview.PreviewNavigationContext(
+                items,
+                targetId.Value,
+                Sillshot.Core.QuickPreview.PreviewSourceKind.Line,
+                stackGroupId: null,
+                isMultiSelectionScope: restrictToSelection,
+                preservedSelection: _selection);
+        }
+
+        // 暂停对应卡片的摇晃与滑动预览，关闭后平滑恢复并保持原多选/展开状态与滚动位置
+        var pausedPeg = _hoveredPeg;
+        var pausedStack = explicitStack ?? _hoveredStack;
+        var savedExpandedGroupId = _expandedStack is { IsExpanded: true } expNow ? expNow.GroupId : null;
+        var savedExpandedOffset = _expandedStack is { IsExpanded: true } expOff ? expOff.ExpandOffset : 0;
+        pausedPeg?.SetPreviewPaused(true);
+        pausedStack?.SetPreviewPaused(true);
+
+        var bounds = Geometry.PhysicalBounds;
+        var (workAreaPx, scale) = Sillshot.UI.ScreenWorkArea.GetPhysicalWorkAreaAtPoint(
+            bounds.Left + bounds.Width / 2,
+            bounds.Top + bounds.Height / 2);
+
+        _spaceHook.SetActive(false);
+        void RestoreLine()
+        {
+            if (_closed) return;
+            if (savedExpandedGroupId is { } egid && _stackById.TryGetValue(egid, out var st))
+            {
+                if (!st.IsExpanded) st.Expand();
+                st.RestoreExpandOffset(savedExpandedOffset);
+                _expandedStack = st;
+            }
+            RefreshSelectionBadges();
+            UpdateSpaceHookState();
+        }
+        bool opened = toggle && initialMode == Sillshot.Core.QuickPreview.PreviewInitialMode.Preview
+            ? Sillshot.UI.QuickPreview.QuickPreviewService.Shared.ToggleOrOpen(context, workAreaPx, scale, onClosedRestore: RestoreLine)
+            : Sillshot.UI.QuickPreview.QuickPreviewService.Shared.Open(context, workAreaPx, scale, initialMode, onClosedRestore: RestoreLine);
+        if (!opened) RestoreLine();
+    }
+
+    private List<Shot> BuildVisualOrderShots()
+    {
+        var list = new List<Shot>(_store.Shots.Count);
+        foreach (var slot in _store.GetOrderedSlots())
+            list.AddRange(slot.Members);
+        return list;
+    }
+
+    private Sillshot.Core.QuickPreview.PreviewItem BuildLinePreviewItem(Shot shot)
+    {
+        var shotId = shot.Id;
+        if (shot.Kind == ShotKind.Text)
+        {
+            return Sillshot.Core.QuickPreview.PreviewItem.FromShot(
+                shot,
+                editAction: null,
+                saveNoteAsync: newText =>
+                {
+                    var current = _store.Shots.FirstOrDefault(s => s.Id == shotId && s.Kind == ShotKind.Text);
+                    if (current is null)
+                        return Task.FromResult(Sillshot.Core.QuickPreview.PreviewSaveResult.Fail("当前便笺已不在晾衣绳上"));
+
+                    if (!_store.ReplaceText(shotId, newText))
+                        return Task.FromResult(Sillshot.Core.QuickPreview.PreviewSaveResult.Fail("保存便笺失败"));
+
+                    // 仅按显式关联 ID 同步更新主页对应历史记录，绝不靠文本内容模糊匹配
+                    if (current.LinkedHistoryId is { } hid)
+                        PegView.LinkedHistoryTextUpdater?.Invoke(hid, newText);
+
+                    Log.Info($"便笺已在统一预览中原地保存 shot={shotId} len={newText.Length}");
+                    return Task.FromResult(Sillshot.Core.QuickPreview.PreviewSaveResult.Ok(BuildLinePreviewItem(current)));
+                });
+        }
+
+        return Sillshot.Core.QuickPreview.PreviewItem.FromShot(
+            shot,
+            editAction: null,
+            saveImageAsync: baked =>
+            {
+                var current = _store.Shots.FirstOrDefault(s => s.Id == shotId && s.Kind == ShotKind.Image);
+                var sourceAssetId = current?.Asset?.Id ?? shot.Asset?.Id;
+
+                // 记录到主页「已编辑照片」（保留历史原图不覆盖共享资产）
+                PegView.NotifyEditedAsset(baked, null, sourceAssetId);
+
+                if (current is null)
+                {
+                    Log.Info($"编辑保存完成但原图已不在架上，已写入已编辑照片 shot={shotId}");
+                    return Task.FromResult(Sillshot.Core.QuickPreview.PreviewSaveResult.Ok(
+                        Sillshot.Core.QuickPreview.PreviewItem.FromShot(shot)
+                            .WithUpdatedImage(null, baked, baked.PixelWidth, baked.PixelHeight, isEdited: true)));
+                }
+
+                if (PegView.OverwriteOnEdit)
+                {
+                    if (!_store.ReplaceImage(current.Id, baked))
+                        return Task.FromResult(Sillshot.Core.QuickPreview.PreviewSaveResult.Fail("保存图片修改失败"));
+                    Log.Info($"图片已在统一预览中原地保存（覆盖原图并保留位置/图集/钉住）shot={shotId} {baked.PixelWidth}x{baked.PixelHeight}");
+                    return Task.FromResult(Sillshot.Core.QuickPreview.PreviewSaveResult.Ok(BuildLinePreviewItem(current)));
+                }
+
+                var added = _store.Add(baked);
+                Log.Info($"图片已在统一预览中保存（另起一格）shot={shotId} -> {added.Id} {baked.PixelWidth}x{baked.PixelHeight}");
+                return Task.FromResult(Sillshot.Core.QuickPreview.PreviewSaveResult.Ok(
+                    BuildLinePreviewItem(current).WithUpdatedImage(added.Asset, baked, baked.PixelWidth, baked.PixelHeight, isEdited: true)));
+            });
     }
 
     /// <summary>收起当前展开的叠放组（绳收起/截图 Hide 用）。</summary>
@@ -1935,6 +2657,12 @@ public partial class LineWindow : Window
 
     private void OnShelfMouseWheel(object sender, MouseWheelEventArgs e)
     {
+        if (_expandedStack is { IsExpanded: true } stack && HitTestExpandAtCursor(stack))
+        {
+            if (stack.TurnExpandWheel(e.Delta)) StartTicking();
+            e.Handled = true;
+            return;
+        }
         _shelf.OnMouseWheel(e);
         Log.Debug($"滚轮滚动 viewOffset={_viewport.Offset}/{_store.Shots.Count}");
     }
@@ -1947,6 +2675,15 @@ public partial class LineWindow : Window
         // v1.2.5：叠放组自己吃左键（展开/整组拖出）。不拦的话，牌面正好压在绳带上，
         // 拖绳会先把点击抢走，组永远收不到 MouseUp（"点了没反应"的第二个来源）。
         if (IsInsideStack(e.OriginalSource)) return;
+        if (_expandedStack is { IsExpanded: true } exp &&
+            !exp.HasMemberSelection && !IsUnifiedDragging && !LineMenu.IsAnyOpen)
+        {
+            exp.Collapse();
+        }
+        if ((_selection.Count > 0 || _selectedGroups.Count > 0 || _expandedStack?.HasMemberSelection == true) && !_altMergeSession)
+        {
+            ClearSelection();
+        }
         var p = e.GetPosition(Root);
         if (!IsInRopeBand(p)) return;
         _shelf.OnDragStart(p);

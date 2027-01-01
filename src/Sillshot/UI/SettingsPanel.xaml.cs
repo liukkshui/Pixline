@@ -1,5 +1,7 @@
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Media.Animation;
+using System.Windows.Media;
 using System.Windows.Threading;
 using Sillshot.Core;
 using Sillshot.Core.Storage;
@@ -29,6 +31,13 @@ public partial class SettingsPanel : UserControl
         LineColorModeValue.Grey,
         LineColorModeValue.Light,
         LineColorModeValue.Dark,
+    };
+
+    private static readonly string[] RopeThicknessKeys =
+    {
+        RopeThicknessValue.Thin,
+        RopeThicknessValue.Normal,
+        RopeThicknessValue.Thick,
     };
 
     private static readonly string[] Hints =
@@ -72,6 +81,7 @@ public partial class SettingsPanel : UserControl
     private readonly Sillshot.Core.Storage.MediaAssetManager? _assets;
     private readonly Action? _onClearHistory;
     private bool _storageModeExplicit;
+    private bool _suppressAutoSave;
     private string _customCacheDir = string.Empty;
 
     /// <summary>页内提示条的自动收起计时器；重复提示时重置，避免旧计时器提前收掉新提示。</summary>
@@ -96,7 +106,6 @@ public partial class SettingsPanel : UserControl
     private readonly GlassToggle _pauseInFullscreenGame = new();
     private readonly GlassToggle _noteBold = new();
     private readonly GlassToggle _noteItalic = new();
-    private readonly GlassToggle _dynamicEffects = new();
     private bool _previewDarkBg;
     private string _fixedNoteColor = NotePalette.Butter;
     private readonly Dictionary<string, Border> _swatchBorders = new();
@@ -114,18 +123,32 @@ public partial class SettingsPanel : UserControl
     /// </summary>
     public event Action<AppSettings>? SaveRequested;
 
-    /// <summary>
-    /// 任何设置项发生改动（v1.2.3 自动保存）：宿主据此启动防抖保存。
-    /// **构造期初始化不会触发**——只挂用户交互路径（开关 IsOn 变化、
-    /// 下拉 SelectionChanged、滑块 ValueChanged 的用户分支、文本框 TextChanged）。
-    /// </summary>
+    /// <summary>文本类设置项发生改动：宿主启动防抖保存。</summary>
     public event Action? SettingChanged;
 
-    /// <summary>子类内部发"有改动"信号（构造期初始化不调用）。</summary>
+    /// <summary>开关、下拉框、色块等离散选项发生改动：宿主应立即生效并保存，无需等待防抖。</summary>
+    public event Action? SettingChangedImmediate;
+
+    /// <summary>出现警告或保存失败提示时通知宿主在底部浮层同步展示，防止顶部提示条滚出视野。</summary>
+    public event Action<string>? WarningOccurred;
+
+    /// <summary>文本类改动信号（防抖保存）。</summary>
     private void NotifyChanged()
     {
+        if (_suppressAutoSave) return;
         UpdateAppearancePreview();
         SettingChanged?.Invoke();
+    }
+
+    /// <summary>离散选项改动信号（立即保存生效）。</summary>
+    private void NotifyChangedImmediate()
+    {
+        if (_suppressAutoSave) return;
+        UpdateAppearancePreview();
+        if (SettingChangedImmediate is not null)
+            SettingChangedImmediate.Invoke();
+        else
+            SettingChanged?.Invoke();
     }
 
     private void JumpToSection(object sender, RoutedEventArgs e)
@@ -136,15 +159,20 @@ public partial class SettingsPanel : UserControl
 
     private const string NotePreviewText = "今日待办\n整理截图\n测试折角便笺";
 
-    private void OnPreviewBgLight(object sender, RoutedEventArgs e)
-    {
-        _previewDarkBg = false;
-        UpdateAppearancePreview();
-    }
+    private void OnPreviewBgLight(object sender, RoutedEventArgs e) => SelectPreviewBackground(false);
+    private void OnPreviewBgDark(object sender, RoutedEventArgs e) => SelectPreviewBackground(true);
 
-    private void OnPreviewBgDark(object sender, RoutedEventArgs e)
+    private void SelectPreviewBackground(bool dark)
     {
-        _previewDarkBg = true;
+        if (_previewDarkBg == dark) return;
+        _previewDarkBg = dark;
+        double from = PreviewOffset.X;
+        PreviewOffset.BeginAnimation(TranslateTransform.XProperty, null);
+        PreviewOffset.X = dark ? BtnPreviewLight.ActualWidth : 0;
+        if (SystemParameters.ClientAreaAnimation)
+            PreviewOffset.BeginAnimation(TranslateTransform.XProperty,
+                new DoubleAnimation(from, PreviewOffset.X, TimeSpan.FromMilliseconds(210))
+                { EasingFunction = Motion.SettleEase, FillBehavior = FillBehavior.Stop });
         UpdateAppearancePreview();
     }
 
@@ -170,7 +198,7 @@ public partial class SettingsPanel : UserControl
             {
                 _fixedNoteColor = key;
                 RefreshNoteSwatchSelection();
-                NotifyChanged();
+                NotifyChangedImmediate();
                 e.Handled = true;
             };
             _swatchBorders[key] = swatch;
@@ -347,7 +375,15 @@ public partial class SettingsPanel : UserControl
             _ => _previewDarkBg ? Sillshot.Line.LineTone.Light : Sillshot.Line.LineTone.Dark,
         };
         _previewRope!.Tone = effectiveTone;
-        foreach (var c in _previewClips) c.RopeTone = effectiveTone;
+        var selectedThickness = RopeThicknessKeys[Math.Clamp(RopeThicknessSelect.SelectedIndex, 0, RopeThicknessKeys.Length - 1)];
+        _previewRope.ThicknessScale = RopeThicknessValue.ScaleFor(selectedThickness);
+        var previewAuto = selectedMode == LineColorModeValue.Auto;
+        var previewLuma = _previewDarkBg ? 0.14 : 0.86;
+        foreach (var c in _previewClips)
+        {
+            c.RopeTone = effectiveTone;
+            c.SetAdaptiveBackground(previewLuma, isComplex: effectiveTone == Sillshot.Line.LineTone.Grey, isAutoMode: previewAuto);
+        }
 
         _previewNoteCard!.SetColor(_fixedNoteColor);
         var previewSize = NoteFontSizeOptions[Math.Max(0, NoteFontSizeSelect.SelectedIndex)] * 96.0 / 72;
@@ -426,7 +462,10 @@ public partial class SettingsPanel : UserControl
         CaptureKey.Text = settings.HotkeyCapture;
         ToggleKey.Text = settings.HotkeyToggleLine;
         ScrollKey.Text = settings.HotkeyScrollCapture;
-        ScrollDisplayChoice.ItemsSource = new[] { "自动识别", "标准模式", "虚拟屏兼容" };
+        ColorKeyChoice.ItemsSource = "ABCDEFGHIJKLMNOPQRSTUVWXYZ".Select(c => c.ToString()).ToArray();
+        ColorKeyChoice.SelectedItem = settings.ColorCopyKey?.ToUpperInvariant();
+        if (ColorKeyChoice.SelectedIndex < 0) ColorKeyChoice.SelectedItem = "V";
+        ScrollDisplayChoice.ItemsSource = new[] { "自动（推荐）", "标准模式", "远控/录屏兼容" };
         ScrollDisplayChoice.SelectedIndex = settings.ScrollDisplayMode switch { "standard" => 1, "stream" => 2, _ => 0 };
 
         // ---- 启动与关闭 ----
@@ -478,11 +517,14 @@ public partial class SettingsPanel : UserControl
         NoteColorModeSelect.SelectedIndex = NoteColorModeValue.Normalize(settings.NoteColorMode) == NoteColorModeValue.Fixed ? 1 : 0;
         _fixedNoteColor = NotePalette.NormalizeKey(settings.FixedNoteColor);
         BuildNoteColorSwatches();
-        _dynamicEffects.SetInitial(settings.EnableDynamicEffects);
 
         LineColor.SelectedIndex = IndexOf(settings.LineColorMode);
         UpdateLineColorHint();
         LineColor.SelectionChanged += (_, _) => UpdateLineColorHint();
+
+        RopeThicknessSelect.ItemsSource = new[] { "细", "标准（默认）", "粗" };
+        RopeThicknessSelect.SelectedIndex = Math.Max(0, Array.IndexOf(RopeThicknessKeys, RopeThicknessValue.Normalize(settings.RopeThickness)));
+        RopeThicknessSelect.SelectionChanged += (_, _) => UpdateAppearancePreview();
 
         HeightLimitSelect.ItemsSource = HeightLimitOptions.Select(p =>
             p == 40 ? $"{p}%（默认）" : $"{p}%（≈{PegLayout.MaxFrameHeight(p):0} DIP）").ToArray();
@@ -537,38 +579,39 @@ public partial class SettingsPanel : UserControl
     /// </summary>
     private void WireAutoSave()
     {
-        // 9 个苹果开关：用户点击才走 CheckedChanged（SetInitial 不发事件）。
-        _launchAtLogin.CheckedChanged += (_, _) => NotifyChanged();
-        _autoShowShot.CheckedChanged += (_, _) => NotifyChanged();
-        _autoShowCopy.CheckedChanged += (_, _) => NotifyChanged();
-        _textToLine.CheckedChanged += (_, _) => NotifyChanged();
-        _imageToLine.CheckedChanged += (_, _) => NotifyChanged();
-        _copyAfterCapture.CheckedChanged += (_, _) => NotifyChanged();
-        _overwriteOnEdit.CheckedChanged += (_, _) => NotifyChanged();
-        _pauseInFullscreenGame.CheckedChanged += (_, _) => NotifyChanged();
-        _noteBold.CheckedChanged += (_, _) => NotifyChanged();
-        _noteItalic.CheckedChanged += (_, _) => NotifyChanged();
-        _dynamicEffects.CheckedChanged += (_, _) => NotifyChanged();
+        // 离散开关：用户点击立即生效并落盘（SetInitial 不发事件）。
+        _launchAtLogin.CheckedChanged += (_, _) => NotifyChangedImmediate();
+        _autoShowShot.CheckedChanged += (_, _) => NotifyChangedImmediate();
+        _autoShowCopy.CheckedChanged += (_, _) => NotifyChangedImmediate();
+        _textToLine.CheckedChanged += (_, _) => NotifyChangedImmediate();
+        _imageToLine.CheckedChanged += (_, _) => NotifyChangedImmediate();
+        _copyAfterCapture.CheckedChanged += (_, _) => NotifyChangedImmediate();
+        _overwriteOnEdit.CheckedChanged += (_, _) => NotifyChangedImmediate();
+        _pauseInFullscreenGame.CheckedChanged += (_, _) => NotifyChangedImmediate();
+        _noteBold.CheckedChanged += (_, _) => NotifyChangedImmediate();
+        _noteItalic.CheckedChanged += (_, _) => NotifyChangedImmediate();
 
-        // 下拉框（全部选项类控件统一监听 SelectionChanged）
-        CloseAction.SelectionChanged += (_, _) => NotifyChanged();
-        LineColor.SelectionChanged += (_, _) => NotifyChanged();
-        NoteColorModeSelect.SelectionChanged += (_, _) => { RefreshNoteSwatchSelection(); NotifyChanged(); };
-        NoteFont.SelectionChanged += (_, _) => NotifyChanged();
-        DwellSelect.SelectionChanged += (_, _) => NotifyChanged();
-        HeightLimitSelect.SelectionChanged += (_, _) => NotifyChanged();
-        NoteFontSizeSelect.SelectionChanged += (_, _) => NotifyChanged();
-        MaxShotsSelect.SelectionChanged += (_, _) => NotifyChanged();
-        VisibleCountSelect.SelectionChanged += (_, _) => NotifyChanged();
-        StackExpandSelect.SelectionChanged += (_, _) => NotifyChanged();
-        StorageModeSelect.SelectionChanged += (_, _) => { _storageModeExplicit = true; NotifyChanged(); };
-        DiskLimitSelect.SelectionChanged += (_, _) => NotifyChanged();
-        MemoryProfileSelect.SelectionChanged += (_, _) => NotifyChanged();
+        // 下拉框（全部离散选项点击后立即生效并落盘）
+        CloseAction.SelectionChanged += (_, _) => NotifyChangedImmediate();
+        LineColor.SelectionChanged += (_, _) => NotifyChangedImmediate();
+        RopeThicknessSelect.SelectionChanged += (_, _) => NotifyChangedImmediate();
+        NoteColorModeSelect.SelectionChanged += (_, _) => { RefreshNoteSwatchSelection(); NotifyChangedImmediate(); };
+        NoteFont.SelectionChanged += (_, _) => NotifyChangedImmediate();
+        DwellSelect.SelectionChanged += (_, _) => NotifyChangedImmediate();
+        HeightLimitSelect.SelectionChanged += (_, _) => NotifyChangedImmediate();
+        NoteFontSizeSelect.SelectionChanged += (_, _) => NotifyChangedImmediate();
+        MaxShotsSelect.SelectionChanged += (_, _) => NotifyChangedImmediate();
+        VisibleCountSelect.SelectionChanged += (_, _) => NotifyChangedImmediate();
+        StackExpandSelect.SelectionChanged += (_, _) => NotifyChangedImmediate();
+        StorageModeSelect.SelectionChanged += (_, _) => { _storageModeExplicit = true; NotifyChangedImmediate(); };
+        DiskLimitSelect.SelectionChanged += (_, _) => NotifyChangedImmediate();
+        MemoryProfileSelect.SelectionChanged += (_, _) => NotifyChangedImmediate();
+        ScrollDisplayChoice.SelectionChanged += (_, _) => NotifyChangedImmediate();
+        ColorKeyChoice.SelectionChanged += (_, _) => NotifyChangedImmediate();
 
         // 文本框：热键三兄弟 + 数值两兄弟，停顿由宿主防抖处理
         CaptureKey.TextChanged += (_, _) => NotifyChanged();
         ToggleKey.TextChanged += (_, _) => NotifyChanged();
-        ScrollDisplayChoice.SelectionChanged += (_, _) => NotifyChanged();
         ScrollKey.TextChanged += (_, _) => NotifyChanged();
         ClearHours.TextChanged += (_, _) => NotifyChanged();
         Ttl.TextChanged += (_, _) => NotifyChanged();
@@ -592,7 +635,6 @@ public partial class SettingsPanel : UserControl
         Mount(PauseInFullscreenGameHost, _pauseInFullscreenGame);
         Mount(NoteBoldHost, _noteBold);
         Mount(NoteItalicHost, _noteItalic);
-        Mount(DynamicEffectsHost, _dynamicEffects);
 
         static void Mount(ContentControl host, GlassToggle toggle)
         {
@@ -638,9 +680,19 @@ public partial class SettingsPanel : UserControl
     private void ResetKeys(object sender, RoutedEventArgs e)
     {
         var defaults = new AppSettings();
-        CaptureKey.Text = defaults.HotkeyCapture;
-        ScrollKey.Text = defaults.HotkeyScrollCapture;
-        ToggleKey.Text = defaults.HotkeyToggleLine;
+        _suppressAutoSave = true;
+        try
+        {
+            CaptureKey.Text = defaults.HotkeyCapture;
+            ColorKeyChoice.SelectedItem = defaults.ColorCopyKey;
+            ScrollKey.Text = defaults.HotkeyScrollCapture;
+            ToggleKey.Text = defaults.HotkeyToggleLine;
+        }
+        finally
+        {
+            _suppressAutoSave = false;
+        }
+        NotifyChangedImmediate();
     }
 
     private void OnSniffCapture(object sender, RoutedEventArgs e) => SniffInto(CaptureKey);
@@ -660,6 +712,7 @@ public partial class SettingsPanel : UserControl
     /// </summary>
     private void SniffInto(TextBox target)
     {
+        using var modalBusy = Sillshot.UI.QuickPreview.QuickPreviewService.Shared.EnterModalBusyScope();
         var resume = _suspendHotkeys?.Invoke();
         try
         {
@@ -687,6 +740,7 @@ public partial class SettingsPanel : UserControl
         {
             HotkeyCapture = CaptureKey.Text.Trim(),
             HotkeyToggleLine = ToggleKey.Text.Trim(),
+            ColorCopyKey = ColorKeyChoice.SelectedItem as string ?? "V",
             HotkeyScrollCapture = ScrollKey.Text.Trim(),
             ScrollDisplayMode = ScrollDisplayChoice.SelectedIndex switch { 1 => "standard", 2 => "stream", _ => "auto" },
 
@@ -698,6 +752,7 @@ public partial class SettingsPanel : UserControl
             TextToLine = _textToLine.IsOn,
             ImageToLine = _imageToLine.IsOn,
             CopyAfterCapture = _copyAfterCapture.IsOn,
+            CopyImageOnSingleClick = false,
             OverwriteOnEdit = _overwriteOnEdit.IsOn,
             PauseInFullscreenGame = _pauseInFullscreenGame.IsOn,
 
@@ -731,6 +786,7 @@ public partial class SettingsPanel : UserControl
             NoteBold = _noteBold.IsOn,
             NoteItalic = _noteItalic.IsOn,
             LineColorMode = Modes[Math.Clamp(LineColor.SelectedIndex, 0, Modes.Length - 1)],
+            RopeThickness = RopeThicknessKeys[Math.Clamp(RopeThicknessSelect.SelectedIndex, 0, RopeThicknessKeys.Length - 1)],
             LineDwellSeconds = DwellTime.ClampSeconds(
                 DwellOptions[Math.Clamp(DwellSelect.SelectedIndex, 0, DwellOptions.Length - 1)]),
 
@@ -742,7 +798,7 @@ public partial class SettingsPanel : UserControl
 
             NoteColorMode = NoteColorModeKeys[Math.Clamp(NoteColorModeSelect.SelectedIndex, 0, NoteColorModeKeys.Length - 1)],
             FixedNoteColor = NotePalette.NormalizeKey(_fixedNoteColor),
-            EnableDynamicEffects = _dynamicEffects.IsOn,
+            EnableDynamicEffects = true,
         };
     }
 
@@ -766,7 +822,7 @@ public partial class SettingsPanel : UserControl
         }
         _customCacheDir = dialog.FolderName;
         UpdateCacheDirDisplay();
-        NotifyChanged();
+        NotifyChangedImmediate();
     }
 
     private void OnOpenCacheDir(object sender, RoutedEventArgs e)
@@ -908,46 +964,93 @@ public partial class SettingsPanel : UserControl
     /// 四个失败分支共用一套回滚，因为热键和注册表都是**已经改过**的外部副作用，
     /// 任何一个环节失败都得原样退回，否则会出现「设置说 A、系统里是 B」的半截状态。
     /// </summary>
+    internal void SyncAutoStartToggleFromSystem()
+    {
+        try
+        {
+            var actual = AutoStart.IsEnabled();
+            _settings.LaunchAtLogin = actual;
+            if (_launchAtLogin.IsOn != actual)
+                _launchAtLogin.SetInitial(actual);
+        }
+        catch { /* 忽略读取异常 */ }
+    }
+
+    /// <summary>外部（如关闭确认弹窗勾「不再提示」）修改关闭行为后，同步到面板状态与下拉框，避免后续保存覆盖。</summary>
+    internal void SyncCloseAction(string closeAction)
+    {
+        var normalized = CloseActionValue.Normalize(closeAction);
+        _settings.CloseAction = normalized;
+        var idx = Math.Max(0, Array.IndexOf(CloseActions, normalized));
+        if (CloseAction.SelectedIndex == idx) return;
+
+        _suppressAutoSave = true;
+        try
+        {
+            CloseAction.SelectedIndex = idx;
+        }
+        finally
+        {
+            _suppressAutoSave = false;
+        }
+    }
+
     public bool TrySave()
     {
         var next = BuildNext();
 
-        if (!HotkeyGesture.TryParse(next.HotkeyCapture, out _, out _) ||
-            !HotkeyGesture.TryParse(next.HotkeyToggleLine, out _, out _) ||
-            !HotkeyGesture.TryParse(next.HotkeyScrollCapture, out _, out _))
+        bool hotkeysChanged =
+            !string.Equals(next.HotkeyCapture, _settings.HotkeyCapture, StringComparison.OrdinalIgnoreCase) ||
+            !string.Equals(next.HotkeyToggleLine, _settings.HotkeyToggleLine, StringComparison.OrdinalIgnoreCase) ||
+            !string.Equals(next.HotkeyScrollCapture, _settings.HotkeyScrollCapture, StringComparison.OrdinalIgnoreCase);
+
+        if (hotkeysChanged)
         {
-            Warn("热键格式不对，例如 Alt+Z。");
-            Rollback();
-            return false;
+            if (!HotkeyGesture.TryParse(next.HotkeyCapture, out _, out _) ||
+                !HotkeyGesture.TryParse(next.HotkeyToggleLine, out _, out _) ||
+                !HotkeyGesture.TryParse(next.HotkeyScrollCapture, out _, out _))
+            {
+                Warn("热键格式不对，例如 Alt+Z。");
+                return false;
+            }
+
+            var gestures = new[] { next.HotkeyCapture, next.HotkeyToggleLine, next.HotkeyScrollCapture };
+            if (gestures.Select(key => { HotkeyGesture.TryParse(key, out var mod, out var vk); return (mod, vk); }).Distinct().Count() != 3)
+            {
+                Warn("两个功能使用了同一个快捷键，请分别设置。");
+                return false;
+            }
         }
 
-        var gestures = new[] { next.HotkeyCapture, next.HotkeyToggleLine, next.HotkeyScrollCapture };
-        if (gestures.Select(key => { HotkeyGesture.TryParse(key, out var mod, out var vk); return (mod,vk); }).Distinct().Count() != 3)
-        {
-            Warn("两个功能使用了同一个快捷键，请分别设置。");
-            return false;
-        }
         if (_settings.ClearHours == 0 && next.ClearHours > 0 &&
             MessageBox.Show("定时清空也会移除已钉住的内容。确定启用吗？", "定时清空晾衣绳", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) != MessageBoxResult.Yes)
         {
             ClearHours.Text = "0";
             return false;
         }
-        if (!_applyHotkeys(next))
+
+        // 仅当用户主动切换「开机自动启动」开关时才操作注册表/启动文件夹；
+        // 即使某台电脑受安全策略限制无法写入开机自启，也只回滚自启开关，绝不阻断其他设置项的保存！
+        if (next.LaunchAtLogin != _settings.LaunchAtLogin)
         {
-            Warn("设置未应用，请检查热键占用或缓存目录。");
-            Rollback();
-            return false;
+            var autoRes = AutoStart.SetEnabledWithDetails(next.LaunchAtLogin);
+            if (!autoRes.Success)
+            {
+                Log.Error($"开机自启切换未生效（enabled={next.LaunchAtLogin}）：{autoRes.Message}");
+                Warn(autoRes.Message ?? "未能修改开机自启项，请检查系统安全策略或安全软件拦截。");
+                next.LaunchAtLogin = _settings.LaunchAtLogin;
+                _launchAtLogin.SetInitial(_settings.LaunchAtLogin);
+            }
+            else if (!string.IsNullOrEmpty(autoRes.Message))
+            {
+                Warn(autoRes.Message);
+            }
         }
 
-        // 注册表写失败要当成整次保存失败：既不能留下"设置说开机自启、注册表却没有"的
-        // 不一致状态，也要把热键回滚回去。
-        if (!AutoStart.SetEnabled(next.LaunchAtLogin) ||
-            AutoStart.IsEnabled() != next.LaunchAtLogin)
+        if (!_applyHotkeys(next))
         {
-            Log.Error($"开机自启设置未生效（enabled={next.LaunchAtLogin}）");
-            Warn("没能写入开机自启项，设置未保存。");
-            Rollback();
+            Warn("快捷键或存储设置未应用，请检查热键是否被其他软件占用或缓存目录是否可写。");
+            RollbackHotkeysOnly();
             return false;
         }
 
@@ -956,33 +1059,21 @@ public partial class SettingsPanel : UserControl
         return true;
     }
 
-    /// <summary>
-    /// 整次保存失败：把已经产生的副作用（热键、注册表、界面勾选）全部退回旧设置。
-    /// 只做"退回"，不弹提示（提示由调用方按具体原因给）。
-    /// </summary>
-    private void Rollback()
+    /// <summary>热键/存储应用失败时仅回滚热键，不干扰已经生效的开机自启项。</summary>
+    private void RollbackHotkeysOnly()
     {
-        // 热键是进程内状态，重绑旧组合不会失败；真失败也只记日志，不能再往用户脸上弹窗。
         _applyHotkeys(_settings);
-
-        if (AutoStart.IsEnabled() != _settings.LaunchAtLogin &&
-            !AutoStart.SetEnabled(_settings.LaunchAtLogin))
-        {
-            Log.Error($"回滚开机自启失败（enabled={_settings.LaunchAtLogin}）");
-        }
-        // 开关也要拨回去：用户看到的界面状态必须和实际落盘的配置一致，
-        // 否则失败提示之后开关还亮着，用户会以为已经生效了。
-        _launchAtLogin.SetInitial(_settings.LaunchAtLogin);
     }
 
     /// <summary>
-    /// 保存失败的提示走页内横条，不再用 MessageBox。
-    /// 横条不抢焦点、不阻塞，6 秒后自己收起，也可以点 ✕ 立刻关掉。
+    /// 保存失败或提示信息走页内横条，并同步通过 WarningOccurred 展示底部浮层，
+    /// 避免用户滚动到页面下方时看不到顶部的提示条。
     /// </summary>
     private void Warn(string message)
     {
         WarnText.Text = message;
         WarnBar.Visibility = Visibility.Visible;
+        WarningOccurred?.Invoke(message);
 
         _warnTimer?.Stop();
         _warnTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(6) };

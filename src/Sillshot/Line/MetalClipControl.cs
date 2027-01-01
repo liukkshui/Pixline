@@ -36,6 +36,11 @@ public sealed class MetalClipControl : FrameworkElement
     private double _goldBlend;
     private double _clipScale = 1.0;
     private LineTone _ropeTone = LineTone.Light;
+    // 背景明暗适配档位：0 = 中性/手动默认，-1 = 深背景提亮，+1 = 浅背景沉稳压深；
+    // 复杂背景时通过增强轮廓与倒角高光提升辨识度（不破坏独立材质与用户手动色相）。
+    private int _bgContrastTier;
+    private bool _bgComplex;
+    private bool _adaptiveEnabled;
     private readonly AnimatableProxy _animProxy;
 
     public double ClipScale
@@ -113,6 +118,27 @@ public sealed class MetalClipControl : FrameworkElement
             _ropeTone = value;
             InvalidateVisual();
         }
+    }
+
+    /// <summary>
+    /// 在自动颜色模式下根据该夹子所处位置的局部背景亮度微调明暗关系：
+    /// 浅背景偏深中性金属、深背景偏亮中性金属、复杂背景强化细微高光与边缘轮廓；
+    /// 手动模式下关闭背景漂移，完整保留独立材质与用户设定。
+    /// </summary>
+    public void SetAdaptiveBackground(double localLuminance, bool isComplex, bool isAutoMode)
+    {
+        var tier = !isAutoMode
+            ? 0
+            : localLuminance > 0.56 ? 1 : (localLuminance < 0.44 ? -1 : _bgContrastTier);
+        var complex = isAutoMode && isComplex;
+
+        if (_adaptiveEnabled == isAutoMode && _bgContrastTier == tier && _bgComplex == complex)
+            return;
+
+        _adaptiveEnabled = isAutoMode;
+        _bgContrastTier = tier;
+        _bgComplex = complex;
+        InvalidateVisual();
     }
 
     /// <summary>兼容既有调用点：用于驱动单层夹的微弹性按压呼吸强度（0~12）。</summary>
@@ -321,9 +347,25 @@ public sealed class MetalClipControl : FrameworkElement
 
     private ClipPalette ResolvePalette()
     {
-        if (_tone == MetalClipTone.StackedGraphite) return GraphitePalette;
-        if (_goldBlend >= 0.999) return GoldPalette;
-        if (_goldBlend <= 0.001) return SilverPalette;
+        if (_tone == MetalClipTone.StackedGraphite)
+        {
+            return _adaptiveEnabled && _bgComplex ? GraphiteComplexPalette : GraphitePalette;
+        }
+        if (_goldBlend >= 0.999)
+        {
+            return _adaptiveEnabled && _bgComplex ? GoldComplexPalette : GoldPalette;
+        }
+        if (_goldBlend <= 0.001)
+        {
+            if (!_adaptiveEnabled) return SilverPalette;
+            if (_bgComplex) return SilverComplexPalette;
+            return _bgContrastTier switch
+            {
+                > 0 => SilverOnLightPalette,
+                < 0 => SilverOnDarkPalette,
+                _ => SilverPalette,
+            };
+        }
         return InterpolateSilverGold(_goldBlend);
     }
 
@@ -411,6 +453,36 @@ public sealed class MetalClipControl : FrameworkElement
         grooveDark: Color.FromArgb(0x52, 0x4E, 0x57, 0x64),
         grooveLight: Color.FromArgb(0xB8, 0xFF, 0xFF, 0xFF));
 
+    // 自动模式·浅色背景：偏深沉的哑光中性钛灰银，在白底网页上立体清晰不发白。
+    private static readonly ClipPalette SilverOnLightPalette = BuildPalette(
+        frontStops: [Color.FromRgb(0xD8, 0xDE, 0xE6), Color.FromRgb(0xBE, 0xC6, 0xD1), Color.FromRgb(0x9C, 0xA4, 0xB2), Color.FromRgb(0x82, 0x8B, 0x99)],
+        outline: Color.FromArgb(0xC2, 0x44, 0x4B, 0x56),
+        bevelTop: Color.FromArgb(0xC0, 0xF4, 0xF7, 0xFB),
+        bevelBot: Color.FromArgb(0x22, 0xFF, 0xFF, 0xFF),
+        topHl: Color.FromArgb(0xCC, 0xF5, 0xF8, 0xFC),
+        grooveDark: Color.FromArgb(0x68, 0x35, 0x3B, 0x46),
+        grooveLight: Color.FromArgb(0x9C, 0xEE, 0xF2, 0xF7));
+
+    // 自动模式·深色背景：清亮通透的拉丝亮银，搭配柔和暗边轮廓。
+    private static readonly ClipPalette SilverOnDarkPalette = BuildPalette(
+        frontStops: [Color.FromRgb(0xF6, 0xF8, 0xFC), Color.FromRgb(0xE2, 0xE7, 0xEE), Color.FromRgb(0xC5, 0xCD, 0xD8), Color.FromRgb(0xAC, 0xB5, 0xC2)],
+        outline: Color.FromArgb(0xC4, 0x2A, 0x30, 0x3A),
+        bevelTop: Color.FromArgb(0xEB, 0xFF, 0xFF, 0xFF),
+        bevelBot: Color.FromArgb(0x2A, 0xFF, 0xFF, 0xFF),
+        topHl: Color.FromArgb(0xF5, 0xFF, 0xFF, 0xFF),
+        grooveDark: Color.FromArgb(0x5A, 0x46, 0x4F, 0x5C),
+        grooveLight: Color.FromArgb(0xC6, 0xFF, 0xFF, 0xFF));
+
+    // 自动模式·复杂背景：强化细微外轮廓与倒角高光对比，防止融入花哨画面。
+    private static readonly ClipPalette SilverComplexPalette = BuildPalette(
+        frontStops: [Color.FromRgb(0xE8, 0xEC, 0xF2), Color.FromRgb(0xCE, 0xD5, 0xDF), Color.FromRgb(0xAE, 0xB7, 0xC4), Color.FromRgb(0x92, 0x9B, 0xA8)],
+        outline: Color.FromArgb(0xDA, 0x26, 0x2B, 0x34),
+        bevelTop: Color.FromArgb(0xEE, 0xFF, 0xFF, 0xFF),
+        bevelBot: Color.FromArgb(0x32, 0xFF, 0xFF, 0xFF),
+        topHl: Color.FromArgb(0xF5, 0xFF, 0xFF, 0xFF),
+        grooveDark: Color.FromArgb(0x66, 0x32, 0x38, 0x42),
+        grooveLight: Color.FromArgb(0xBE, 0xFF, 0xFF, 0xFF));
+
     private static readonly ClipPalette GoldPalette = BuildPalette(
         frontStops: [Color.FromRgb(0xF7, 0xEC, 0xD2), Color.FromRgb(0xE6, 0xD1, 0xA4), Color.FromRgb(0xCC, 0xAF, 0x78), Color.FromRgb(0xAE, 0x8F, 0x56)],
         outline: Color.FromArgb(0xA4, 0x7A, 0x5E, 0x30),
@@ -420,6 +492,16 @@ public sealed class MetalClipControl : FrameworkElement
         grooveDark: Color.FromArgb(0x5A, 0x6A, 0x4F, 0x24),
         grooveLight: Color.FromArgb(0xA8, 0xFF, 0xF4, 0xD8));
 
+    // 复杂背景下的香槟金：严格保持原香槟金色相，仅轻微加强外轮廓与内倒角高光。
+    private static readonly ClipPalette GoldComplexPalette = BuildPalette(
+        frontStops: [Color.FromRgb(0xF7, 0xEC, 0xD2), Color.FromRgb(0xE6, 0xD1, 0xA4), Color.FromRgb(0xCC, 0xAF, 0x78), Color.FromRgb(0xAE, 0x8F, 0x56)],
+        outline: Color.FromArgb(0xD4, 0x58, 0x41, 0x1D),
+        bevelTop: Color.FromArgb(0xEC, 0xFF, 0xFA, 0xEC),
+        bevelBot: Color.FromArgb(0x30, 0xFF, 0xF4, 0xD6),
+        topHl: Color.FromArgb(0xF4, 0xFF, 0xFC, 0xF0),
+        grooveDark: Color.FromArgb(0x66, 0x58, 0x40, 0x1C),
+        grooveLight: Color.FromArgb(0xB8, 0xFF, 0xF7, 0xE0));
+
     private static readonly ClipPalette GraphitePalette = BuildPalette(
         frontStops: [Color.FromRgb(0x68, 0x6F, 0x7C), Color.FromRgb(0x52, 0x58, 0x64), Color.FromRgb(0x40, 0x45, 0x4F), Color.FromRgb(0x31, 0x35, 0x3E)],
         outline: Color.FromArgb(0xB6, 0x1F, 0x23, 0x2B),
@@ -428,6 +510,15 @@ public sealed class MetalClipControl : FrameworkElement
         topHl: Color.FromArgb(0x88, 0xE0, 0xE6, 0xF0),
         grooveDark: Color.FromArgb(0x66, 0x18, 0x1B, 0x22),
         grooveLight: Color.FromArgb(0x40, 0xC8, 0xD0, 0xDE));
+
+    private static readonly ClipPalette GraphiteComplexPalette = BuildPalette(
+        frontStops: [Color.FromRgb(0x68, 0x6F, 0x7C), Color.FromRgb(0x52, 0x58, 0x64), Color.FromRgb(0x40, 0x45, 0x4F), Color.FromRgb(0x31, 0x35, 0x3E)],
+        outline: Color.FromArgb(0xDC, 0x17, 0x1A, 0x21),
+        bevelTop: Color.FromArgb(0x98, 0xE2, 0xE8, 0xF4),
+        bevelBot: Color.FromArgb(0x28, 0xC4, 0xCE, 0xDE),
+        topHl: Color.FromArgb(0xB0, 0xEA, 0xEF, 0xF8),
+        grooveDark: Color.FromArgb(0x70, 0x14, 0x17, 0x1D),
+        grooveLight: Color.FromArgb(0x54, 0xD4, 0xDC, 0xE8));
 
     private static ClipPalette InterpolateSilverGold(double t)
     {

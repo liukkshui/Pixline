@@ -127,6 +127,22 @@ internal static class NativeMethods
     [DllImport("user32.dll")]
     public static extern bool GetCursorPos(out POINT pt);
 
+    [DllImport("user32.dll")]
+    public static extern short GetAsyncKeyState(int vKey);
+
+    private const int VK_MENU = 0x12;
+    private const int VK_LMENU = 0xA4;
+    private const int VK_RMENU = 0xA5;
+
+    /// <summary>物理 Alt 键（左/右 Alt 任一）当前是否处于按下状态，适用于无焦点窗口。</summary>
+    public static bool IsAltPressed() => (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
+
+    /// <summary>左 Alt 物理键当前是否处于按下状态。</summary>
+    public static bool IsLeftAltPressed() => (GetAsyncKeyState(VK_LMENU) & 0x8000) != 0;
+
+    /// <summary>右 Alt 物理键当前是否处于按下状态。</summary>
+    public static bool IsRightAltPressed() => (GetAsyncKeyState(VK_RMENU) & 0x8000) != 0;
+
     /// <summary>光标当前所在的物理屏幕坐标，单位是物理像素。</summary>
     public static System.Windows.Point? CursorPhysical()
     {

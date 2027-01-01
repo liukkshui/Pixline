@@ -19,6 +19,15 @@ public sealed class ShotStore
     private readonly MediaAssetManager? _assetManager;
     private long _bytes;
     private long _seq;
+    private double _nextSortOrder = 1.0;
+
+    /// <summary>晾衣绳横向有序槽位（独立条目或有效叠放组），供 UI 布局与拖拽排序共用唯一真源。</summary>
+    public readonly record struct OrderedSlot(
+        Guid? ShotId,
+        Guid? GroupId,
+        bool Pinned,
+        double SortOrder,
+        IReadOnlyList<Shot> Members);
 
     public event EventHandler? Changed;
 
@@ -87,7 +96,7 @@ public sealed class ShotStore
         }
 
         var before = _shots.ToArray();
-        var shot = new Shot { Image = image, CreatedAt = _clock.Now, Seq = ++_seq };
+        var shot = new Shot { Image = image, CreatedAt = _clock.Now, Seq = ++_seq, SortOrder = _nextSortOrder++ };
         _shots.Add(shot);
         _bytes += shot.ApproxBytes;
         Trim();
@@ -103,7 +112,7 @@ public sealed class ShotStore
         asset.Retain();
 
         var before = _shots.ToArray();
-        var shot = new Shot { Image = null!, CreatedAt = _clock.Now, Seq = ++_seq };
+        var shot = new Shot { Image = null!, CreatedAt = _clock.Now, Seq = ++_seq, SortOrder = _nextSortOrder++ };
         shot.SwapAssetInternal(asset);
         _shots.Add(shot);
         _bytes += shot.ApproxBytes;
@@ -130,6 +139,7 @@ public sealed class ShotStore
             NoteColorManual = manualColor,
             CreatedAt = _clock.Now,
             Seq = ++_seq,
+            SortOrder = _nextSortOrder++,
             Image = null!,
         };
         _shots.Add(shot);
@@ -170,7 +180,7 @@ public sealed class ShotStore
     {
         if (_shots.Count == 0 && _undo.Count == 0) return;
         foreach (var s in _shots) s.Asset?.Release();
-        foreach (var s in _undo) s.Asset?.Release();
+        foreach (var s in _undo) ReleaseUndo(s);
         _shots.Clear();
         _undo.Clear();
         _bytes = 0;
@@ -189,7 +199,7 @@ public sealed class ShotStore
         while (_undo.Count > UndoDepth)
         {
             var dropped = _undo.PopBottom();
-            dropped?.Asset?.Release();
+            if (dropped is not null) ReleaseUndo(dropped);
         }
 
         if (groupId is { } gid)
@@ -222,9 +232,54 @@ public sealed class ShotStore
     /// </summary>
     public bool CanUndo => _undo.Count > 0;
 
+    // 一次批量删除只占一个撤销槽；标记项和其余成员共同持有原来的资产引用。
+    private readonly Dictionary<Guid, (Shot[] Removed, ShotStructureSnapshot[] Survivors)> _batchUndo = new();
+
+    private void ReleaseUndo(Shot marker)
+    {
+        if (_batchUndo.Remove(marker.Id, out var batch))
+        {
+            foreach (var shot in batch.Removed) shot.Asset?.Release();
+        }
+        else marker.Asset?.Release();
+    }
+
+    private int RestoreBatch(Shot marker)
+    {
+        var batch = _batchUndo[marker.Id];
+        _batchUndo.Remove(marker.Id);
+        _undo.Pop();
+        foreach (var prev in batch.Survivors)
+        {
+            var item = _shots.FirstOrDefault(x => x.Id == prev.ShotId);
+            if (item is null || (item.GroupId != null && item.GroupId != prev.GroupId)) continue;
+            item.GroupId = prev.GroupId;
+            item.GroupOrder = prev.GroupOrder;
+        }
+        foreach (var item in batch.Removed)
+        {
+            _shots.Insert(InsertIndexFor(item), item);
+            _bytes += item.ApproxBytes;
+        }
+        Trim();
+        foreach (var gid in batch.Removed.Select(x => x.GroupId).OfType<Guid>().Distinct())
+        {
+            var members = _shots.Where(x => x.GroupId == gid).OrderBy(x => x.GroupOrder).ToArray();
+            for (int i = 0; i < members.Length; i++)
+            {
+                if (members.Length == 1) members[i].GroupId = null;
+                members[i].GroupOrder = i;
+            }
+        }
+        var count = batch.Removed.Count(_shots.Contains);
+        Raise();
+        return count;
+    }
+
     public bool Undo()
     {
         if (_undo.Count == 0) return false;
+        if (_batchUndo.ContainsKey(_undo.Peek().Id)) return RestoreBatch(_undo.Peek()) > 0;
 
         var before = _shots.ToArray();
         var shot = _undo.Pop();
@@ -243,11 +298,12 @@ public sealed class ShotStore
     public int UndoGroup()
     {
         if (_undo.Count == 0) return 0;
+        if (_batchUndo.ContainsKey(_undo.Peek().Id)) return RestoreBatch(_undo.Peek());
         var gid = _undo.Peek().GroupId;
         if (gid is null) return 0;
 
         var restored = 0;
-        while (_undo.Count > 0 && _undo.Peek().GroupId == gid)
+        while (_undo.Count > 0 && !_batchUndo.ContainsKey(_undo.Peek().Id) && _undo.Peek().GroupId == gid)
         {
             var shot = _undo.Pop();
             _shots.Insert(InsertIndexFor(shot), shot);
@@ -295,6 +351,7 @@ public sealed class ShotStore
         _bytes -= shot.ApproxBytes;
         shot.Asset?.Release();
         shot.SwapImageInternal(image);
+        shot.IsEdited = true;
         _bytes += shot.ApproxBytes;
 
         Trim();
@@ -313,6 +370,7 @@ public sealed class ShotStore
         var oldAsset = shot.Asset;
         _bytes -= shot.ApproxBytes;
         shot.SwapAssetInternal(asset);
+        shot.IsEdited = true;
         _bytes += shot.ApproxBytes;
         oldAsset?.Release();
 
@@ -382,6 +440,20 @@ public sealed class ShotStore
     /// 随每次 Changed 事件失效重建，调用方用 <see cref="GetGroup"/> 即取即用。
     /// </summary>
     private IReadOnlyDictionary<Guid, List<Shot>>? _groupIndex;
+    private Dictionary<Guid, Shot>? _idIndex;
+
+    /// <summary>O(1) 按稳定 ID 查找条目（惰性建索引，随任意变更自动失效，消除高频 O(N²) 扫描）。</summary>
+    public Shot? FindById(Guid id)
+    {
+        if (_idIndex is null)
+        {
+            var map = new Dictionary<Guid, Shot>(_shots.Count);
+            for (var i = 0; i < _shots.Count; i++)
+                map[_shots[i].Id] = _shots[i];
+            _idIndex = map;
+        }
+        return _idIndex.TryGetValue(id, out var shot) ? shot : null;
+    }
 
     /// <summary>组数量（绳上同时存在几个叠放位）。</summary>
     public int GroupCount
@@ -499,7 +571,7 @@ public sealed class ShotStore
             while (_undo.Count > UndoDepth)
             {
                 var dropped = _undo.PopBottom();
-                dropped?.Asset?.Release();
+                if (dropped is not null) ReleaseUndo(dropped);
             }
         }
         InvalidateGroupIndex();
@@ -543,8 +615,508 @@ public sealed class ShotStore
         return true;
     }
 
+    /// <summary>
+    /// 按「钉住区在前、同分区内按手动 SortOrder 升序」返回晾衣绳当前横向槽位序列。
+    /// 自动清理成员不足 2 张的孤立组标记，保证独立卡片与有效图集不重不漏。
+    /// </summary>
+    public IReadOnlyList<OrderedSlot> GetOrderedSlots()
+    {
+        EnsureGroupIndex();
+
+        var aliveGroups = new List<(Guid GroupId, List<Shot> Members, bool AnyPinned, double AnchorOrder)>();
+        var aliveGroupIds = new HashSet<Guid>();
+        foreach (var (gid, members) in _groupIndex!)
+        {
+            if (members.Count < 2) continue;
+            aliveGroupIds.Add(gid);
+            aliveGroups.Add((gid, members, members.Any(m => m.Pinned), members.Min(m => m.SortOrder)));
+        }
+
+        // 清理成员 < 2 的残余组号，防止单张孤立消失
+        foreach (var s in _shots)
+        {
+            if (s.GroupId is { } gid && !aliveGroupIds.Contains(gid))
+            {
+                s.GroupId = null;
+                s.GroupOrder = 0;
+            }
+        }
+
+        var slots = new List<OrderedSlot>(_shots.Count);
+        foreach (var s in _shots)
+        {
+            if (s.GroupId is not null) continue;
+            slots.Add(new OrderedSlot(s.Id, null, s.Pinned, s.SortOrder, [s]));
+        }
+        foreach (var g in aliveGroups)
+        {
+            slots.Add(new OrderedSlot(null, g.GroupId, g.AnyPinned, g.AnchorOrder, g.Members));
+        }
+
+        slots.Sort((a, b) =>
+        {
+            int pinCmp = b.Pinned.CompareTo(a.Pinned);
+            if (pinCmp != 0) return pinCmp;
+            int orderCmp = a.SortOrder.CompareTo(b.SortOrder);
+            if (orderCmp != 0) return orderCmp;
+            return a.Members[0].Seq.CompareTo(b.Members[0].Seq);
+        });
+        return slots;
+    }
+
+    /// <summary>
+    /// 正式提交一次横向手动排序（仅允许在同一钉住分区内移动，严禁擅自修改 Pinned 状态）。
+    /// 重新分配分区内 SortOrder，使后续新增截图、编辑、刷新、收起重开或 DPI 切换均保持用户手动顺序。
+    /// </summary>
+    public bool ReorderSlot(Guid? shotId, Guid? groupId, int targetVisualIndex)
+    {
+        if (shotId is null && groupId is null) return false;
+        var slots = GetOrderedSlots().ToList();
+        int fromIdx = slots.FindIndex(s =>
+            (shotId is not null && s.ShotId == shotId) ||
+            (groupId is not null && s.GroupId == groupId));
+        if (fromIdx < 0) return false;
+
+        var moving = slots[fromIdx];
+
+        // 计算同钉住分区范围 [partStart, partEnd]
+        int partStart = moving.Pinned ? 0 : slots.FindIndex(s => !s.Pinned);
+        if (partStart < 0) partStart = 0;
+        int partEnd = moving.Pinned ? slots.FindLastIndex(s => s.Pinned) : slots.Count - 1;
+        if (partEnd < partStart) return false;
+
+        int clampedTarget = Math.Clamp(targetVisualIndex, partStart, partEnd);
+        if (clampedTarget == fromIdx) return false;
+
+        slots.RemoveAt(fromIdx);
+        slots.Insert(clampedTarget, moving);
+
+        // 在保持新条目仍获得更高 _nextSortOrder 的前提下，为当前全量槽位重编单调递增 SortOrder
+        double cursor = 1.0;
+        foreach (var slot in slots)
+        {
+            foreach (var m in slot.Members)
+                m.SortOrder = cursor;
+            cursor += 1.0;
+        }
+        if (cursor > _nextSortOrder) _nextSortOrder = cursor;
+
+        Raise();
+        return true;
+    }
+
+    /// <summary>
+    /// 拖拽叠放（支持单图+单图、图+长图、图+宽图、图+便笺、便笺+便笺、单卡+已有图集）。
+    /// 不修改各成员原有钉住状态，不产生重复成员或嵌套图集，并保留目标位置的手动排序权重。
+    /// </summary>
+    public Guid? StackByDrag(Guid sourceShotId, Guid? targetShotId, Guid? targetGroupId)
+    {
+        var source = _shots.FirstOrDefault(s => s.Id == sourceShotId);
+        if (source is null) return null;
+
+        // 禁止自己叠自己或把图集成员叠到自身所属图集
+        if (targetShotId == sourceShotId) return null;
+        if (targetGroupId is { } tgid && source.GroupId == tgid) return null;
+
+        Guid? oldGroupId = source.GroupId;
+
+        if (targetGroupId is { } existingGroupId)
+        {
+            var groupMembers = GetGroup(existingGroupId).ToList();
+            if (groupMembers.Count < 2) return null;
+            if (groupMembers.Any(m => m.Id == sourceShotId)) return existingGroupId;
+
+            if (oldGroupId is { } ogid)
+                DetachMemberCore(ogid, sourceShotId);
+
+            double anchorOrder = groupMembers.Min(m => m.SortOrder);
+            source.GroupId = existingGroupId;
+            // Dragging always puts the incoming card above the previous cover.
+            for (int i = 0; i < groupMembers.Count; i++)
+                groupMembers[i].GroupOrder = i + 1;
+            source.GroupOrder = 0;
+            source.SortOrder = anchorOrder;
+
+            Raise();
+            return existingGroupId;
+        }
+
+        if (targetShotId is { } tid)
+        {
+            var target = _shots.FirstOrDefault(s => s.Id == tid);
+            if (target is null) return null;
+
+            // 如果目标已经在某个图集里，直接加入该图集
+            if (target.GroupId is { } targetExistingGroup)
+                return StackByDrag(sourceShotId, null, targetExistingGroup);
+
+            if (oldGroupId is { } ogid)
+                DetachMemberCore(ogid, sourceShotId);
+
+            var newGroupId = Guid.NewGuid();
+            double anchorOrder = target.SortOrder;
+            target.GroupId = newGroupId;
+            target.GroupOrder = 1;
+            source.GroupId = newGroupId;
+            source.GroupOrder = 0;
+            source.SortOrder = anchorOrder;
+
+            Raise();
+            return newGroupId;
+        }
+
+        return null;
+    }
+
+    /// <summary>图集内部成员调序（保留原 GroupId、各成员 Pinned 状态与外部排序位置）。</summary>
+    public bool ReorderGroupMember(Guid groupId, Guid shotId, int targetGroupOrder)
+    {
+        var members = GetGroup(groupId).ToList();
+        if (members.Count < 2) return false;
+        int fromIdx = members.FindIndex(m => m.Id == shotId);
+        if (fromIdx < 0) return false;
+
+        int clamped = Math.Clamp(targetGroupOrder, 0, members.Count - 1);
+        if (clamped == fromIdx) return false;
+
+        var item = members[fromIdx];
+        members.RemoveAt(fromIdx);
+        members.Insert(clamped, item);
+        for (int i = 0; i < members.Count; i++)
+            members[i].GroupOrder = i;
+
+        Raise();
+        return true;
+    }
+
+    /// <summary>
+    /// 设为图集封面：将指定成员移至第一位（GroupOrder = 0），其他成员保持原有相对顺序。
+    /// 若该成员已是封面则返回 false；不复制图片资产、不新增历史记录。
+    /// </summary>
+    public bool SetGroupCover(Guid groupId, Guid shotId)
+    {
+        var members = GetGroup(groupId).ToList();
+        if (members.Count < 2) return false;
+        int idx = members.FindIndex(m => m.Id == shotId);
+        if (idx <= 0) return false; // 找不到或已经是第一位封面
+
+        var cover = members[idx];
+        members.RemoveAt(idx);
+        members.Insert(0, cover);
+        for (int i = 0; i < members.Count; i++)
+            members[i].GroupOrder = i;
+
+        Raise();
+        return true;
+    }
+
+    /// <summary>
+    /// 批量从图集中取出多个成员并保持原有相对顺序。
+    /// 原图集仅剩 1 张时自动恢复为普通卡片，剩 0 张时自动清理空图集。
+    /// </summary>
+    public int DetachMembersFromGroup(Guid groupId, IReadOnlyCollection<Guid> shotIds)
+    {
+        if (shotIds.Count == 0) return 0;
+        var idSet = new HashSet<Guid>(shotIds);
+        var members = GetGroup(groupId);
+        var toDetach = members.Where(m => idSet.Contains(m.Id)).ToList();
+        if (toDetach.Count == 0) return 0;
+
+        var anchorOrder = members[0].SortOrder;
+        var step = 0.01;
+        for (var i = 0; i < toDetach.Count; i++)
+        {
+            toDetach[i].GroupId = null;
+            toDetach[i].GroupOrder = 0;
+            toDetach[i].SortOrder = anchorOrder + (i + 1) * step;
+        }
+
+        var rest = members.Where(m => !idSet.Contains(m.Id)).ToList();
+        if (rest.Count < 2)
+        {
+            foreach (var r in rest)
+            {
+                r.GroupId = null;
+                r.GroupOrder = 0;
+            }
+        }
+        else
+        {
+            for (var i = 0; i < rest.Count; i++)
+                rest[i].GroupOrder = i;
+        }
+
+        InvalidateGroupIndex();
+        Raise();
+        return toDetach.Count;
+    }
+
+    /// <summary>
+    /// 批量移除图集中的指定成员（仅影响所选项目，绝不误删整组；支持撤销）。
+    /// 仅剩 1 张时自动恢复为普通卡片，剩 0 张时自动清理空图集。
+    /// </summary>
+    public int RemoveGroupMembers(Guid groupId, IReadOnlyCollection<Guid> shotIds)
+    {
+        if (shotIds.Count == 0) return 0;
+        var idSet = new HashSet<Guid>(shotIds);
+        var members = GetGroup(groupId);
+        var targets = members.Where(m => idSet.Contains(m.Id)).ToList();
+        if (targets.Count == 0) return 0;
+
+        foreach (var t in targets)
+        {
+            if (_shots.Remove(t))
+            {
+                _bytes -= t.ApproxBytes;
+                _undo.Push(t);
+                while (_undo.Count > UndoDepth)
+                {
+                    var dropped = _undo.PopBottom();
+                    if (dropped is not null) ReleaseUndo(dropped);
+                }
+            }
+        }
+
+        var rest = members.Where(m => !idSet.Contains(m.Id)).ToList();
+        if (rest.Count < 2)
+        {
+            foreach (var r in rest)
+            {
+                r.GroupId = null;
+                r.GroupOrder = 0;
+            }
+        }
+        else
+        {
+            for (var i = 0; i < rest.Count; i++)
+                rest[i].GroupOrder = i;
+        }
+
+        InvalidateGroupIndex();
+        Raise();
+        return targets.Count;
+    }
+
+    /// <summary>
+    /// 统一多图/多图集混合合并（供 Alt 快速合并与 Ctrl 多选右键「合并为图集」共用）：
+    /// - 支持：2+ 独立图、独立图+已有图集、多图集合并、多图集+多独立图混合；
+    /// - 绝不创建嵌套图集，按稳定 Shot.Id 去重，保留原图集内部顺序；
+    /// - 优先以首次选中的已有图集作为目标图集，新加入项排在目标图集上层；
+    /// - 绝不改变图片原始数据、编辑状态或 Pinned 钉住状态；
+    /// - 输出 <see cref="MergeUndoSnapshot"/> 支持一次完整撤销恢复原结构。
+    /// </summary>
+    public Guid? MergeSelectionIntoGroup(
+        IReadOnlyList<LineSelectionItem> selection,
+        out MergeUndoSnapshot? undoSnapshot)
+    {
+        undoSnapshot = null;
+        if (selection is null || selection.Count == 0) return null;
+
+        var resolved = ShotBatchOperations.ResolveUniqueShots(this, selection);
+        if (resolved.Count < 2) return null;
+
+        // 只有显式选中的整组能作为目标；单选成员不能携带未选中的同组图片。
+        Guid? targetGroupId = selection.FirstOrDefault(x => x.GroupId is { } gid && IsGroupAlive(gid)).GroupId;
+        if (resolved[0].GroupId is { } existingTarget && resolved.All(s => s.GroupId == existingTarget))
+            return null;
+
+        // 记录合并前所有受影响条目（包含目标图集全部现有成员及受牵连原图集残余成员）的完整快照
+        var affectedGroupIds = new HashSet<Guid>();
+        if (targetGroupId is { } tgid) affectedGroupIds.Add(tgid);
+        foreach (var s in resolved)
+        {
+            if (s.GroupId is { } g) affectedGroupIds.Add(g);
+        }
+
+        var snapshotMap = new Dictionary<Guid, ShotStructureSnapshot>();
+        void RecordSnapshot(Shot s)
+        {
+            if (!snapshotMap.ContainsKey(s.Id))
+                snapshotMap[s.Id] = new ShotStructureSnapshot(s.Id, s.GroupId, s.GroupOrder, s.SortOrder);
+        }
+        foreach (var s in resolved) RecordSnapshot(s);
+        foreach (var gid in affectedGroupIds)
+        {
+            foreach (var m in GetGroup(gid)) RecordSnapshot(m);
+        }
+
+        Guid finalGroupId;
+        double anchorSortOrder;
+        var finalOrder = new List<Shot>(resolved.Count + 8);
+        var placedIds = new HashSet<Guid>();
+
+        if (targetGroupId is { } keepGid)
+        {
+            finalGroupId = keepGid;
+            var targetMembers = GetGroup(keepGid);
+            anchorSortOrder = targetMembers.Min(m => m.SortOrder);
+
+            // 新加入的图片/其他图集成员排在目标图集上层（保留各自原有顺序）
+            foreach (var s in resolved)
+            {
+                if (s.GroupId == keepGid) continue;
+                if (placedIds.Add(s.Id)) finalOrder.Add(s);
+            }
+            // 目标图集原有成员紧随其后，完整保留其原有内部顺序
+            foreach (var m in targetMembers)
+            {
+                if (placedIds.Add(m.Id)) finalOrder.Add(m);
+            }
+        }
+        else
+        {
+            finalGroupId = Guid.NewGuid();
+            anchorSortOrder = resolved[0].SortOrder;
+            foreach (var s in resolved)
+            {
+                if (placedIds.Add(s.Id)) finalOrder.Add(s);
+            }
+        }
+
+        // 先写入新图集归属与顺序（不碰 Pinned / Asset / Text / ImageRevision）
+        for (var i = 0; i < finalOrder.Count; i++)
+        {
+            finalOrder[i].GroupId = finalGroupId;
+            finalOrder[i].GroupOrder = i;
+            finalOrder[i].SortOrder = anchorSortOrder;
+        }
+
+        // 清理其他原图集被抽走成员后的残余：剩 1 张自动解散，剩 ≥2 张重排 GroupOrder
+        foreach (var oldGid in affectedGroupIds)
+        {
+            if (oldGid == finalGroupId) continue;
+            var rest = _shots.Where(s => s.GroupId == oldGid).OrderBy(s => s.GroupOrder).ToList();
+            if (rest.Count == 1)
+            {
+                rest[0].GroupId = null;
+                rest[0].GroupOrder = 0;
+            }
+            else if (rest.Count >= 2)
+            {
+                for (var i = 0; i < rest.Count; i++) rest[i].GroupOrder = i;
+            }
+        }
+
+        undoSnapshot = new MergeUndoSnapshot(finalGroupId, snapshotMap.Values.ToList());
+        InvalidateGroupIndex();
+        Raise();
+        return finalGroupId;
+    }
+
+    /// <summary>撤销上一次图集合并，完整恢复原图集、独立卡片、成员顺序及原始位置。</summary>
+    public bool UndoMerge(MergeUndoSnapshot? snapshot)
+    {
+        if (snapshot is null || snapshot.PreviousStates.Count == 0) return false;
+        var byId = _shots.ToDictionary(s => s.Id);
+        var restoredAny = false;
+
+        foreach (var st in snapshot.PreviousStates)
+        {
+            if (!byId.TryGetValue(st.ShotId, out var shot)) continue;
+            shot.GroupId = st.GroupId;
+            shot.GroupOrder = st.GroupOrder;
+            shot.SortOrder = st.SortOrder;
+            restoredAny = true;
+        }
+
+        if (!restoredAny) return false;
+        InvalidateGroupIndex();
+        Raise();
+        return true;
+    }
+
+    /// <summary>批量移除任意多选集合（去重后的全部 Shot，支持撤销，不误删未选成员）。</summary>
+    public int RemoveSelectionBatch(IReadOnlyList<LineSelectionItem> selection)
+    {
+        var shots = ShotBatchOperations.ResolveUniqueShots(this, selection);
+        if (shots.Count == 0) return 0;
+
+        var affectedGroups = new HashSet<Guid>();
+        foreach (var shot in shots)
+        {
+            if (shot.GroupId is { } gid) affectedGroups.Add(gid);
+            _bytes -= shot.ApproxBytes;
+            _shots.Remove(shot);
+        }
+        var removed = shots.Count;
+        var survivors = _shots.Where(x => x.GroupId is { } g && affectedGroups.Contains(g))
+            .Select(x => new ShotStructureSnapshot(x.Id, x.GroupId, x.GroupOrder, x.SortOrder)).ToArray();
+        _batchUndo.Add(shots[0].Id, (shots.ToArray(), survivors));
+        _undo.Push(shots[0]);
+        while (_undo.Count > UndoDepth)
+            if (_undo.PopBottom() is { } dropped) ReleaseUndo(dropped);
+
+        foreach (var gid in affectedGroups)
+        {
+            var rest = _shots.Where(s => s.GroupId == gid).OrderBy(s => s.GroupOrder).ToList();
+            if (rest.Count == 1)
+            {
+                rest[0].GroupId = null;
+                rest[0].GroupOrder = 0;
+            }
+            else if (rest.Count >= 2)
+            {
+                for (var i = 0; i < rest.Count; i++) rest[i].GroupOrder = i;
+            }
+        }
+
+        if (removed > 0)
+        {
+            InvalidateGroupIndex();
+            Raise();
+        }
+        return removed;
+    }
+
+    /// <summary>把图集成员取出到绳子指定槽位（原图集仅剩 1 张时自动平滑解除分组）。</summary>
+    public bool DetachMemberToSlot(Guid groupId, Guid shotId, int? targetVisualIndex = null)
+    {
+        var members = GetGroup(groupId);
+        if (members.Count == 0 || members.All(m => m.Id != shotId)) return false;
+
+        DetachMemberCore(groupId, shotId);
+        InvalidateGroupIndex();
+
+        if (targetVisualIndex is { } idx)
+        {
+            if (ReorderSlot(shotId, null, idx))
+                return true;
+        }
+
+        Raise();
+        return true;
+    }
+
+    private bool DetachMemberCore(Guid groupId, Guid shotId)
+    {
+        var members = GetGroup(groupId);
+        var target = members.FirstOrDefault(s => s.Id == shotId);
+        if (target is null) return IsGroupAlive(groupId);
+
+        target.GroupId = null;
+        target.GroupOrder = 0;
+
+        var rest = members.Where(s => s.Id != shotId).ToList();
+        if (rest.Count < 2)
+        {
+            foreach (var shot in rest)
+            {
+                shot.GroupId = null;
+                shot.GroupOrder = 0;
+            }
+            return false;
+        }
+
+        for (var i = 0; i < rest.Count; i++) rest[i].GroupOrder = i;
+        return true;
+    }
+
     /// <summary>撤销后如果栈顶连续弹回的是同组成员，自动重建组关系（撤销粒度=组的另一半）。</summary>
-    private void InvalidateGroupIndex() => _groupIndex = null;
+    private void InvalidateGroupIndex()
+    {
+        _groupIndex = null;
+        _idIndex = null;
+    }
 
     private static void LogStack(string message) => System.Diagnostics.Debug.WriteLine($"[stack] {message}");
 

@@ -1,7 +1,7 @@
 <Window x:Class="Sillshot.Capture.CaptureOverlay"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        WindowStyle="None" AllowsTransparency="True" Background="Transparent"
+        WindowStyle="None" AllowsTransparency="False" Background="Black"
         ShowInTaskbar="False" Topmost="True" ResizeMode="NoResize" Cursor="Cross"
         Title="截图" UseLayoutRounding="False" SnapsToDevicePixels="False"
         FontFamily="Segoe UI Variable Display, Segoe UI, Microsoft YaHei UI">
@@ -11,30 +11,72 @@
         <Image x:Name="Frozen" Stretch="Fill"
                RenderOptions.BitmapScalingMode="NearestNeighbor"/>
         <Canvas>
-            <!-- 嗅探高亮：光标悬停到某个窗口/控件时，用它标出将被采纳的区域。
-                 放在 Dim 之前 → 它被压暗层盖住的是**区域外**，框内保持原样。
-                 v1.2.4：黄框走系统琥珀色（iOS systemYellow E8B33A 保留）+ 2.5px 圆角描边；
-                 白框加 #66FFFFFF 亮边同粗细 —— 两个状态一套几何语言，只换颜色。
-                 刻意不加半透明 Fill：那会让底下内容看不清，用户没法判断要不要截这块。 -->
-            <Rectangle x:Name="SniffBox" Stroke="#FFE8B33A" StrokeThickness="2.5"
-                       RadiusX="3" RadiusY="3"
-                       Fill="Transparent" Visibility="Collapsed" IsHitTestVisible="False"/>
+            <Path x:Name="Dim" Fill="#24000000"/>
+            <!-- 自动候选框用主题色，浅色内线保证蓝色背景上的辨识度。 -->
+            <Grid x:Name="SniffBox" Visibility="Collapsed" IsHitTestVisible="False">
+                <Rectangle Stroke="{DynamicResource AccentBrush}" StrokeThickness="2.5"
+                           RadiusX="3" RadiusY="3"/>
+                <Rectangle Stroke="#BFFFFFFF" StrokeThickness="1" Margin="2.5"
+                           RadiusX="1" RadiusY="1"/>
+            </Grid>
             <Border x:Name="SniffTag" Background="#F21C1C22" CornerRadius="7" Padding="8,3"
                     Visibility="Collapsed" IsHitTestVisible="False"
                     BorderBrush="#33FFFFFF" BorderThickness="1">
-                <TextBlock x:Name="SniffText" Foreground="#FFE8B33A" FontSize="11"/>
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                    </Grid.ColumnDefinitions>
+                    <TextBlock x:Name="SniffText" Foreground="White" FontSize="11"
+                               TextTrimming="CharacterEllipsis"/>
+                    <TextBlock x:Name="SniffSize" Grid.Column="1" Foreground="#99CEFF" FontSize="11"/>
+                </Grid>
             </Border>
-            <!-- 暗幕：只在框选时压暗未选区，浓度刻意很淡（0x24 约 14%），
-                 保证用户仍能清楚看到屏幕内容再决定截哪里。 -->
-            <Path x:Name="Dim" Fill="#24000000"/>
             <Rectangle x:Name="Sel" Stroke="White" StrokeThickness="1.5" Visibility="Collapsed"
                        RadiusX="2" RadiusY="2"/>
             <Border x:Name="SizeTag" Background="#E6000000" CornerRadius="7" Padding="8,3"
-                    Visibility="Collapsed"
+                    Visibility="Collapsed" IsHitTestVisible="False"
                     BorderBrush="#40FFFFFF" BorderThickness="1">
-                <TextBlock x:Name="SizeText" Foreground="White" FontSize="11"
-                           FontFamily="Segoe UI, Microsoft YaHei UI"/>
+                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                    <Path x:Name="MoveIcon" Width="11" Height="11" Margin="0,0,5,0"
+                          Stretch="Uniform" Visibility="Collapsed"
+                          Stroke="#0A84FF" StrokeThickness="1.35"
+                          StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"
+                          Data="M5.5,1 V10 M1,5.5 H10 M3.6,2.9 L5.5,1 L7.4,2.9 M3.6,8.1 L5.5,10 L7.4,8.1 M2.9,3.6 L1,5.5 L2.9,7.4 M8.1,3.6 L10,5.5 L8.1,7.4"/>
+                    <TextBlock x:Name="SizeText" Foreground="White" FontSize="11"
+                               FontFamily="Segoe UI, Microsoft YaHei UI"/>
+                </StackPanel>
             </Border>
+            <Grid x:Name="Loupe" Width="156" Height="136" Visibility="Collapsed"
+                  IsHitTestVisible="False">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="116"/>
+                    <RowDefinition Height="20"/>
+                </Grid.RowDefinitions>
+                <Grid Grid.Row="0" Width="156" Height="116">
+                    <Grid.Effect>
+                        <DropShadowEffect ShadowDepth="3" BlurRadius="12" Opacity=".18" Color="#0D1D34"/>
+                    </Grid.Effect>
+                    <Image x:Name="LensImage" Stretch="Fill" RenderOptions.BitmapScalingMode="NearestNeighbor">
+                        <Image.Clip>
+                            <RectangleGeometry Rect="0,0,156,116" RadiusX="20" RadiusY="20"/>
+                        </Image.Clip>
+                    </Image>
+                    <Rectangle RadiusX="20" RadiusY="20" Stroke="#DAFFFFFF" StrokeThickness="1"/>
+                    <Path Stroke="#CCFFFFFF" StrokeThickness="2.4"
+                          Data="M3,58 H153 M78,3 V113"/>
+                    <Path Stroke="#DB142030" StrokeThickness="1"
+                          Data="M3,58 H153 M78,3 V113"/>
+                </Grid>
+                <TextBlock x:Name="LensCoords" Grid.Row="1" FontFamily="Consolas" FontSize="11"
+                           FontWeight="SemiBold" HorizontalAlignment="Center"
+                           VerticalAlignment="Top" Margin="0,5,0,0">
+                    <TextBlock.Effect>
+                        <DropShadowEffect x:Name="CoordHalo" ShadowDepth="0" BlurRadius="2"
+                                          Color="White" Opacity=".9"/>
+                    </TextBlock.Effect>
+                </TextBlock>
+            </Grid>
         </Canvas>
     </Grid>
 </Window>

@@ -21,7 +21,10 @@ public sealed class EditedEntry
     public Guid Id { get; init; } = Guid.NewGuid();
 
     /// <summary>统一媒体资产句柄（启用 MediaAssetManager 时非空）。</summary>
-    public ImageAssetHandle? Asset { get; init; }
+    public ImageAssetHandle? Asset { get; internal set; }
+
+    /// <summary>编辑版本号：每次原地保存递增，便于界面感知缩略图刷新。</summary>
+    public int ImageRevision { get; private set; }
 
     /// <summary>像素宽度（不触发原图解码）。</summary>
     public int PixelWidth => Asset?.PixelWidth ?? _image?.PixelWidth ?? 0;
@@ -39,8 +42,24 @@ public sealed class EditedEntry
     /// <summary>按需获取完整原图。</summary>
     public BitmapSource? GetFullImage() => Asset is not null ? Asset.GetFullImage() : _image;
 
+    internal void SwapImageInternal(BitmapSource image)
+    {
+        Asset = null;
+        _image = image;
+        EditedAt = DateTime.Now;
+        ImageRevision++;
+    }
+
+    internal void SwapAssetInternal(ImageAssetHandle asset)
+    {
+        Asset = asset;
+        _image = null!;
+        EditedAt = DateTime.Now;
+        ImageRevision++;
+    }
+
     /// <summary>编辑完成的时间。</summary>
-    public DateTime EditedAt { get; init; } = DateTime.Now;
+    public DateTime EditedAt { get; internal set; } = DateTime.Now;
 
     /// <summary>
     /// 原图在历史记录里的 id（可空）。
@@ -148,6 +167,41 @@ public sealed class EditedStore
         Changed?.Invoke(this, EventArgs.Empty);
     }
 
+    /// <summary>原地更新某条已编辑照片的图片（保留原 Id、排序与 SourceHistoryId，绝不覆盖历史原图资产）。</summary>
+    public bool ReplaceImage(Guid id, BitmapSource image)
+    {
+        ArgumentNullException.ThrowIfNull(image);
+        var entry = _entries.FirstOrDefault(e => e.Id == id);
+        if (entry is null) return false;
+
+        if (_assetManager is not null)
+        {
+            var nextAsset = _assetManager.RegisterImage(image, MediaKind.EditedImage);
+            return ReplaceAsset(id, nextAsset);
+        }
+
+        var oldAsset = entry.Asset;
+        entry.SwapImageInternal(image);
+        oldAsset?.Release();
+        Changed?.Invoke(this, EventArgs.Empty);
+        return true;
+    }
+
+    /// <summary>原地更新某条已编辑照片的统一媒体资产句柄。</summary>
+    public bool ReplaceAsset(Guid id, ImageAssetHandle asset)
+    {
+        ArgumentNullException.ThrowIfNull(asset);
+        var entry = _entries.FirstOrDefault(e => e.Id == id);
+        if (entry is null) return false;
+
+        asset.Retain();
+        var oldAsset = entry.Asset;
+        entry.SwapAssetInternal(asset);
+        oldAsset?.Release();
+        Changed?.Invoke(this, EventArgs.Empty);
+        return true;
+    }
+
     /// <summary>按 id 移除一条。</summary>
     public bool Remove(Guid id)
     {
@@ -159,6 +213,50 @@ public sealed class EditedStore
         removed.Asset?.Release();
         Changed?.Invoke(this, EventArgs.Empty);
         return true;
+    }
+
+    /// <summary>批量移除并保留条目与图片资产引用供撤销栈接管（撤销栈淘汰或到期时负责 Release）。</summary>
+    public IReadOnlyList<(EditedEntry Entry, int OriginalIndex)> RemoveBatchForUndo(IReadOnlyCollection<Guid> ids)
+    {
+        if (ids.Count == 0) return Array.Empty<(EditedEntry, int)>();
+        var idSet = new HashSet<Guid>(ids);
+        var removed = new List<(EditedEntry Entry, int OriginalIndex)>();
+        for (var i = _entries.Count - 1; i >= 0; i--)
+        {
+            if (idSet.Contains(_entries[i].Id))
+            {
+                removed.Add((_entries[i], i));
+                _entries.RemoveAt(i);
+            }
+        }
+        if (removed.Count == 0) return removed;
+        removed.Reverse();
+        Changed?.Invoke(this, EventArgs.Empty);
+        return removed;
+    }
+
+    /// <summary>按原始下标、原始 ID、原始时间与来源历史 ID 原地恢复已编辑照片（不复制位图）。</summary>
+    public int RestoreBatch(IReadOnlyList<(EditedEntry Entry, int OriginalIndex)> items)
+    {
+        if (items.Count == 0) return 0;
+        var existingIds = new HashSet<Guid>(_entries.Select(e => e.Id));
+        var restored = 0;
+        foreach (var (entry, origIdx) in items.OrderBy(x => x.OriginalIndex))
+        {
+            if (existingIds.Contains(entry.Id)) continue;
+            var insertAt = Math.Clamp(origIdx, 0, _entries.Count);
+            _entries.Insert(insertAt, entry);
+            existingIds.Add(entry.Id);
+            restored++;
+        }
+        while (_entries.Count > _capacity)
+        {
+            var dropped = _entries[0];
+            _entries.RemoveAt(0);
+            dropped.Asset?.Release();
+        }
+        if (restored > 0) Changed?.Invoke(this, EventArgs.Empty);
+        return restored;
     }
 
     /// <summary>清空全部（关机/重启时调用）。</summary>

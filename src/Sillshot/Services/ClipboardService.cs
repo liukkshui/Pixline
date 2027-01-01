@@ -12,6 +12,7 @@ namespace Sillshot.Services;
 /// </summary>
 public static class ClipboardService
 {
+    internal static readonly string BatchMarker = $"Pixline.Batch.{Guid.NewGuid():N}";
     private const int Attempts = 3;
     private static readonly TimeSpan RetryDelay = TimeSpan.FromMilliseconds(100);
     private static readonly TimeSpan SuppressWindow = TimeSpan.FromSeconds(5);
@@ -107,6 +108,47 @@ public static class ClipboardService
             catch (Exception ex)
             {
                 // 非“被占用”类错误（线程模型/参数等）重试也不会好，直接如实返回。
+                error = $"{ex.GetType().Name} 0x{ex.HResult:X8}: {ex.Message}";
+                return false;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// 使用 Windows 原生文件列表格式（CF_HDROP）一次性写入多个文件路径，
+    /// 支持粘贴到资源管理器、QQ、微信等支持多文件粘贴的应用，绝不循环覆盖剪贴板。
+    /// </summary>
+    public static bool TrySetFileDropList(System.Collections.Specialized.StringCollection paths, out string? error)
+    {
+        ArgumentNullException.ThrowIfNull(paths);
+        error = null;
+        if (paths.Count == 0)
+        {
+            error = "没有可复制的文件";
+            return false;
+        }
+
+        for (var attempt = 1; attempt <= Attempts; attempt++)
+        {
+            try
+            {
+                var data = new DataObject();
+                data.SetFileDropList(paths);
+                data.SetData(BatchMarker, "1", autoConvert: false);
+                Clipboard.SetDataObject(data, copy: true);
+                SuppressImageUntil = DateTime.Now + SuppressWindow;
+                SuppressTextUntil = DateTime.Now + SuppressWindow;
+                return true;
+            }
+            catch (ExternalException ex)
+            {
+                error = $"第 {attempt}/{Attempts} 次失败 0x{ex.HResult:X8}: {ex.Message}";
+                if (attempt < Attempts) Thread.Sleep(RetryDelay);
+            }
+            catch (Exception ex)
+            {
                 error = $"{ex.GetType().Name} 0x{ex.HResult:X8}: {ex.Message}";
                 return false;
             }

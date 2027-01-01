@@ -11,6 +11,7 @@ public sealed class AppSettings
 
     /// <summary>长截图浮窗：auto 自动识别，standard 标准，stream 虚拟屏兼容。</summary>
     public string ScrollDisplayMode { get; set; } = "auto";
+    public string ColorCopyKey { get; set; } = "V";
     public string HotkeyScrollCapture { get; set; } = "Alt+C";
     public int MaxShots { get; set; } = 100;    // 上限（兼容旧名，语义=上限）
     [JsonIgnore]  // 别名；持久化走底层 MaxShots，避免序列化时 setter 反把值 clamp 回 50
@@ -69,6 +70,12 @@ public sealed class AppSettings
     /// </summary>
     public string LineColorMode { get; set; } = LineColorModeValue.Auto;
 
+    /// <summary>
+    /// 绳子粗细档位：<c>thin</c>=细（0.8×）；<c>normal</c>=标准（1.0×，默认）；<c>thick</c>=粗（1.2×）。
+    /// 旧配置文件缺少此字段时自动回退为标准。
+    /// </summary>
+    public string RopeThickness { get; set; } = RopeThicknessValue.Normal;
+
     // --- v0.3.1 ---
 
     /// <summary>
@@ -120,6 +127,12 @@ public sealed class AppSettings
     /// 关掉后需要手动右键「复制」。
     /// </summary>
     public bool CopyAfterCapture { get; set; } = true;
+
+    /// <summary>
+    /// 单击晾衣绳上的图片时是否自动复制原图到剪贴板（v1.3.1，默认关闭）。
+    /// 旧配置文件缺少此字段时默认 false，避免单击误触覆盖剪贴板。
+    /// </summary>
+    public bool CopyImageOnSingleClick { get; set; } = false;
 
     /// <summary>
     /// 点击首页关闭按钮时的行为（v1.0）。
@@ -267,5 +280,35 @@ public static class LineColorModeValue
         Dark => "固定暗色",
         Grey => "中性灰（推荐，深浅背景都清楚）",
         _ => "自动识别桌面深浅",
+    };
+}
+
+/// <summary>绳子粗细三档（细 -20% / 标准默认 / 粗 +20%）。</summary>
+public static class RopeThicknessValue
+{
+    public const string Thin = "thin";
+    public const string Normal = "normal";
+    public const string Thick = "thick";
+
+    public const double ThinScale = 0.80;
+    public const double NormalScale = 1.00;
+    public const double ThickScale = 1.20;
+
+    public static string Normalize(string? value)
+    {
+        var v = (value ?? "").Trim().ToLowerInvariant();
+        return v switch
+        {
+            Thin => Thin,
+            Thick => Thick,
+            _ => Normal,
+        };
+    }
+
+    public static double ScaleFor(string? value) => Normalize(value) switch
+    {
+        Thin => ThinScale,
+        Thick => ThickScale,
+        _ => NormalScale,
     };
 }

@@ -9,6 +9,7 @@ namespace Sillshot.Services;
 /// </summary>
 public sealed class SessionWatcher : IDisposable
 {
+    internal event Action<bool>? ConnectionChanged;
     public event Action? Locked;
     public event Action? Unlocked;
 
@@ -16,7 +17,11 @@ public sealed class SessionWatcher : IDisposable
 
     private void OnSessionSwitch(object? sender, SessionSwitchEventArgs e)
     {
-        if (SessionSwitchClassifier.IsLocked(e.Reason)) Locked?.Invoke();
+        if (e.Reason is SessionSwitchReason.ConsoleDisconnect or SessionSwitchReason.RemoteDisconnect)
+            ConnectionChanged?.Invoke(false);
+        else if (e.Reason is SessionSwitchReason.ConsoleConnect or SessionSwitchReason.RemoteConnect)
+            ConnectionChanged?.Invoke(true);
+        else if (SessionSwitchClassifier.IsLocked(e.Reason)) Locked?.Invoke();
         else if (SessionSwitchClassifier.IsUnlocked(e.Reason)) Unlocked?.Invoke();
     }
 

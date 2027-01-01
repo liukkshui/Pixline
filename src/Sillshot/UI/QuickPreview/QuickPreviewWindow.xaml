@@ -1,0 +1,495 @@
+<Window x:Class="Sillshot.UI.QuickPreview.QuickPreviewWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        WindowStyle="None"
+        AllowsTransparency="True"
+        Background="Transparent"
+        ResizeMode="NoResize"
+        ShowInTaskbar="False"
+        Topmost="True"
+        FontFamily="Microsoft YaHei UI, Segoe UI"
+        UseLayoutRounding="True"
+        SnapsToDevicePixels="True">
+    <Window.Resources>
+        <!-- 紧凑悬浮胶囊图标按钮：默认黑白线性，悬停切换主题蓝 #0A84FF -->
+        <Style x:Key="PreviewCapsuleButton" TargetType="Button">
+            <Setter Property="Background" Value="Transparent"/>
+            <Setter Property="Foreground" Value="#22252A"/>
+            <Setter Property="BorderThickness" Value="0"/>
+            <Setter Property="Height" Value="30"/>
+            <Setter Property="MinWidth" Value="32"/>
+            <Setter Property="Padding" Value="9,0"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Focusable" Value="False"/>
+            <Setter Property="FontSize" Value="12"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="Bg" Background="{TemplateBinding Background}" CornerRadius="15" Padding="{TemplateBinding Padding}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Bg" Property="Background" Value="#140A84FF"/>
+                                <Setter Property="Foreground" Value="#0A84FF"/>
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="Bg" Property="Background" Value="#240A84FF"/>
+                                <Setter Property="Foreground" Value="#0066D6"/>
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter Property="Opacity" Value="0.35"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <!-- 主题蓝主操作胶囊按钮（便笺保存 / 确认弹窗保存） -->
+        <Style x:Key="PreviewPrimaryCapsuleButton" TargetType="Button">
+            <Setter Property="Background" Value="#0A84FF"/>
+            <Setter Property="Foreground" Value="White"/>
+            <Setter Property="BorderThickness" Value="0"/>
+            <Setter Property="Height" Value="30"/>
+            <Setter Property="Padding" Value="14,0"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Focusable" Value="False"/>
+            <Setter Property="FontSize" Value="12"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="Bg" Background="{TemplateBinding Background}" CornerRadius="15" Padding="{TemplateBinding Padding}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Bg" Property="Background" Value="#2291FF"/>
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="Bg" Property="Background" Value="#006CE0"/>
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter TargetName="Bg" Property="Background" Value="#16000000"/>
+                                <Setter Property="Foreground" Value="#8E939E"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <!-- 确认浮层：中性取消按钮 -->
+        <Style x:Key="ConfirmNeutralButton" TargetType="Button">
+            <Setter Property="Background" Value="#10000000"/>
+            <Setter Property="Foreground" Value="#252930"/>
+            <Setter Property="BorderThickness" Value="0"/>
+            <Setter Property="Height" Value="32"/>
+            <Setter Property="Padding" Value="16,0"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="FontSize" Value="12.5"/>
+            <Setter Property="FontWeight" Value="Medium"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="Bg" Background="{TemplateBinding Background}" CornerRadius="10" Padding="{TemplateBinding Padding}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Bg" Property="Background" Value="#1C000000"/>
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="Bg" Property="Background" Value="#28000000"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <!-- 确认浮层：克制警示「不保存」按钮 -->
+        <Style x:Key="ConfirmDestructiveButton" TargetType="Button" BasedOn="{StaticResource ConfirmNeutralButton}">
+            <Setter Property="Background" Value="#16D93829"/>
+            <Setter Property="Foreground" Value="#C42B1C"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="Bg" Background="{TemplateBinding Background}" CornerRadius="10" Padding="{TemplateBinding Padding}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Bg" Property="Background" Value="#26D93829"/>
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="Bg" Property="Background" Value="#36D93829"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <!-- 无边框、无蓝焦点框的 Apple Notes 风格便笺正文编辑框 -->
+        <Style x:Key="PaperNoteEditorBox" TargetType="TextBox">
+            <Setter Property="Background" Value="Transparent"/>
+            <Setter Property="BorderThickness" Value="0"/>
+            <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+            <Setter Property="SelectionBrush" Value="#550A84FF"/>
+            <Setter Property="CaretBrush" Value="#1F2329"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="TextBox">
+                        <ScrollViewer x:Name="PART_ContentHost"
+                                      Background="Transparent"
+                                      BorderThickness="0"
+                                      Focusable="False"
+                                      VerticalScrollBarVisibility="{TemplateBinding VerticalScrollBarVisibility}"
+                                      HorizontalScrollBarVisibility="{TemplateBinding HorizontalScrollBarVisibility}"/>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <!-- 左右导航轻按钮 -->
+        <Style x:Key="PreviewNavButton" TargetType="Button">
+            <Setter Property="Width" Value="34"/>
+            <Setter Property="Height" Value="34"/>
+            <Setter Property="Background" Value="#D8FFFFFF"/>
+            <Setter Property="Foreground" Value="#26292E"/>
+            <Setter Property="BorderBrush" Value="#20000000"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Focusable" Value="False"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="Bg"
+                                Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}"
+                                CornerRadius="17">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Bg" Property="Background" Value="#F5FFFFFF"/>
+                                <Setter TargetName="Bg" Property="BorderBrush" Value="#480A84FF"/>
+                                <Setter Property="Foreground" Value="#0A84FF"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+    </Window.Resources>
+
+    <!-- 外留 20 DIP 透明边距承载柔和投影，避免系统窗口矩形裁切圆角 -->
+    <Grid x:Name="RootHost" Margin="20" RenderTransformOrigin="0.5,0.5" Opacity="0">
+        <Grid.RenderTransform>
+            <ScaleTransform x:Name="RootScale" ScaleX="0.97" ScaleY="0.97"/>
+        </Grid.RenderTransform>
+
+        <Border x:Name="WindowShell"
+                Background="#F7F8FA"
+                BorderBrush="#22000000"
+                BorderThickness="1"
+                CornerRadius="18"
+                Focusable="True"
+                FocusVisualStyle="{x:Null}"
+                PreviewMouseDown="OnShellPreviewMouseDown"
+                Effect="{DynamicResource WindowShadow}">
+            <Grid>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="42"/>
+                    <RowDefinition Height="*"/>
+                    <RowDefinition x:Name="FooterRow" Height="52"/>
+                </Grid.RowDefinitions>
+
+                <!-- 顶部工具区（42 DIP）：内容类型 · 未保存状态点 · 序号 · 关闭按钮 -->
+                <Grid x:Name="TopBar" Grid.Row="0" Background="Transparent" Margin="18,0,12,0"
+                      MouseLeftButtonDown="OnTopBarMouseLeftButtonDown">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="Auto"/>
+                    </Grid.ColumnDefinitions>
+
+                    <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
+                        <Border Background="#10000000" CornerRadius="10"
+                                Padding="10,3" VerticalAlignment="Center">
+                            <TextBlock x:Name="TypeLabelText" Text="图片" FontSize="12" FontWeight="SemiBold"
+                                       Foreground="#2B2E35"/>
+                        </Border>
+                        <Border x:Name="DirtyBadge" Visibility="Collapsed" Margin="8,0,0,0"
+                                Background="#180A84FF" CornerRadius="8" Padding="7,2" VerticalAlignment="Center">
+                            <TextBlock Text="未保存" FontSize="11" FontWeight="Medium" Foreground="#0A84FF"/>
+                        </Border>
+                    </StackPanel>
+
+                    <TextBlock x:Name="PositionText" Grid.Column="2" Text=""
+                               FontSize="12" Foreground="#6E737D"
+                               VerticalAlignment="Center" Margin="0,0,12,0"/>
+
+                    <Button x:Name="CloseButton" Grid.Column="3"
+                            Style="{StaticResource PreviewCapsuleButton}"
+                            Width="30" Height="30" MinWidth="30" Padding="0"
+                            ToolTip="关闭 (Space / Esc)"
+                            Click="OnCloseClicked">
+                        <Path Data="M 1,1 L 11,11 M 11,1 L 1,11"
+                              Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                              StrokeThickness="1.5" StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+                              Width="12" Height="12" Stretch="Uniform"/>
+                    </Button>
+                </Grid>
+
+                <!-- 中间内容区（内边距 18 DIP） -->
+                <Grid x:Name="ContentStage" Grid.Row="1" Margin="18,2,18,4">
+                    <!-- 1. 图片预览容器 -->
+                    <Border x:Name="ImageContainer" Background="#ECEFF4" CornerRadius="12"
+                            BorderBrush="#14000000" BorderThickness="1" ClipToBounds="True">
+                        <Grid>
+                            <ScrollViewer x:Name="ImageScroll"
+                                          HorizontalScrollBarVisibility="Auto"
+                                          VerticalScrollBarVisibility="Auto"
+                                          CanContentScroll="False"
+                                          Focusable="False"
+                                          PreviewMouseWheel="OnImagePreviewMouseWheel"
+                                          PreviewMouseLeftButtonDown="OnImageMouseDown"
+                                          PreviewMouseMove="OnImageMouseMove"
+                                          PreviewMouseLeftButtonUp="OnImageMouseUp"
+                                          LostMouseCapture="OnImageLostCapture">
+                                <Grid x:Name="ImageCanvasHost"
+                                      HorizontalAlignment="Center"
+                                      VerticalAlignment="Center">
+                                    <Image x:Name="PreviewImage"
+                                           Stretch="Fill"
+                                           SnapsToDevicePixels="True"
+                                           RenderOptions.BitmapScalingMode="HighQuality"/>
+                                </Grid>
+                            </ScrollViewer>
+
+                            <!-- 异步加载/错误提示 -->
+                            <StackPanel x:Name="ImageStatusOverlay"
+                                        HorizontalAlignment="Center" VerticalAlignment="Center"
+                                        Visibility="Collapsed">
+                                <TextBlock x:Name="ImageStatusText" Text="正在加载原图…"
+                                           FontSize="13.5" Foreground="#5C626E"
+                                           HorizontalAlignment="Center"/>
+                            </StackPanel>
+                        </Grid>
+                    </Border>
+
+                    <!-- 2. 图片原地编辑宿主（延迟创建，进入编辑时滑入且不改变窗口位置） -->
+                    <Grid x:Name="ImageEditorHost" Visibility="Collapsed" Opacity="0" Margin="0,0,0,6">
+                        <Grid.RenderTransform>
+                            <TranslateTransform x:Name="ImageEditorTranslate" Y="8"/>
+                        </Grid.RenderTransform>
+                    </Grid>
+
+                    <!-- 3. 便笺原地预览与编辑容器（Apple Notes 体验：无灰底、无焦点蓝框，点击正文即编辑） -->
+                    <Border x:Name="NoteContainer"
+                            Visibility="Collapsed"
+                            MaxWidth="780"
+                            HorizontalAlignment="Stretch"
+                            VerticalAlignment="Stretch"
+                            CornerRadius="14"
+                            BorderBrush="#24000000"
+                            BorderThickness="1"
+                            Padding="24,18,16,18">
+                        <TextBox x:Name="NoteReaderBox"
+                                 Style="{StaticResource PaperNoteEditorBox}"
+                                 IsReadOnly="False"
+                                 AcceptsReturn="True"
+                                 AcceptsTab="True"
+                                 TextWrapping="Wrap"
+                                 VerticalScrollBarVisibility="Auto"
+                                 HorizontalScrollBarVisibility="Disabled"
+                                 FontSize="15"
+                                 Foreground="#1F2329"
+                                 Padding="0,0,8,0"
+                                 GotKeyboardFocus="OnNoteBoxGotFocus"
+                                 LostKeyboardFocus="OnNoteBoxLostFocus"
+                                 TextChanged="OnNoteBoxTextChanged"
+                                 PreviewKeyDown="OnNoteBoxPreviewKeyDown"/>
+                    </Border>
+
+                    <!-- 左右切换悬浮按钮（多图/多便笺且非图片编辑态时显示） -->
+                    <Button x:Name="PrevButton" Style="{StaticResource PreviewNavButton}"
+                            HorizontalAlignment="Left" VerticalAlignment="Center" Margin="10,0,0,0"
+                            ToolTip="上一项 (←)" Visibility="Collapsed" Click="OnPrevClicked">
+                        <Path Data="M 8,1 L 2,7 L 8,13"
+                              Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                              StrokeThickness="1.7" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"
+                              Width="10" Height="14" Stretch="Uniform"/>
+                    </Button>
+                    <Button x:Name="NextButton" Style="{StaticResource PreviewNavButton}"
+                            HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,10,0"
+                            ToolTip="下一项 (→)" Visibility="Collapsed" Click="OnNextClicked">
+                        <Path Data="M 2,1 L 8,7 L 2,13"
+                              Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                              StrokeThickness="1.7" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"
+                              Width="10" Height="14" Stretch="Uniform"/>
+                    </Button>
+                </Grid>
+
+                <!-- 底部信息区 + 悬浮胶囊工具栏（图片预览 / 便笺编辑） -->
+                <Grid x:Name="PreviewFooter" Grid.Row="2" Margin="18,4,18,10">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                    </Grid.ColumnDefinitions>
+
+                    <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
+                        <TextBlock x:Name="MetaText" Text="" FontSize="12" Foreground="#646A75"
+                                   VerticalAlignment="Center"/>
+                        <TextBlock x:Name="ToastText" Text="" FontSize="12" FontWeight="Medium"
+                                   Foreground="#0A84FF" Margin="12,0,0,0" VerticalAlignment="Center"
+                                   Visibility="Collapsed"/>
+                    </StackPanel>
+
+                    <!-- 悬浮胶囊工具栏（高度 36 DIP） -->
+                    <Border Grid.Column="1" Height="36" CornerRadius="18"
+                            Background="#FFFFFF" BorderBrush="#1C000000" BorderThickness="1"
+                            Padding="4,0" VerticalAlignment="Center">
+                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                            <!-- 图片专属缩放组：缩小 | 比例 | 放大 -->
+                            <StackPanel x:Name="ImageZoomTools" Orientation="Horizontal" VerticalAlignment="Center">
+                                <Button Style="{StaticResource PreviewCapsuleButton}"
+                                        ToolTip="缩小 (Ctrl + 滚轮)" Click="OnZoomOutClicked">
+                                    <Path Data="M 1,6 L 11,6"
+                                          Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                          StrokeThickness="1.6" StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+                                          Width="12" Height="12" Stretch="Uniform"/>
+                                </Button>
+                                <Button x:Name="ZoomPercentButton"
+                                        Style="{StaticResource PreviewCapsuleButton}"
+                                        MinWidth="52" ToolTip="点击恢复适应比例 (Ctrl+0) · Ctrl+1 原始尺寸"
+                                        Click="OnZoomResetClicked">
+                                    <TextBlock x:Name="ZoomPercentText" Text="100%" FontSize="12" FontWeight="Medium"/>
+                                </Button>
+                                <Button Style="{StaticResource PreviewCapsuleButton}"
+                                        ToolTip="放大 (Ctrl + 滚轮)" Click="OnZoomInClicked">
+                                    <Path Data="M 6,1 L 6,11 M 1,6 L 11,6"
+                                          Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                          StrokeThickness="1.6" StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+                                          Width="12" Height="12" Stretch="Uniform"/>
+                                </Button>
+                                <Rectangle Width="1" Height="16" Fill="#1E000000" Margin="4,0"/>
+                            </StackPanel>
+
+                            <!-- 公共「复制」按钮 -->
+                            <Button Style="{StaticResource PreviewCapsuleButton}"
+                                    ToolTip="复制 (Ctrl+C)" Click="OnCopyClicked">
+                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                    <Path Data="M 4,4 L 11,4 L 11,12 L 4,12 Z M 2,9 L 2,2 L 9,2"
+                                          Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                          StrokeThickness="1.35" StrokeLineJoin="Round" StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+                                          Width="13" Height="13" Stretch="Uniform" Margin="0,0,5,0"/>
+                                    <TextBlock Text="复制"/>
+                                </StackPanel>
+                            </Button>
+
+                            <!-- 图集预览专属「复制此图集」按钮（普通单张图片隐藏） -->
+                            <Button x:Name="CopyStackButton" Style="{StaticResource PreviewCapsuleButton}"
+                                    Visibility="Collapsed" ToolTip="复制此图集" Click="OnCopyStackClicked">
+                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                    <Path Data="M 5,5 L 12,5 L 12,12 L 5,12 Z M 3,10 L 3,3 L 10,3 M 1,8 L 1,1 L 8,1"
+                                          Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                          StrokeThickness="1.3" StrokeLineJoin="Round" StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+                                          Width="13" Height="13" Stretch="Uniform" Margin="0,0,5,0"/>
+                                    <TextBlock Text="复制此图集"/>
+                                </StackPanel>
+                            </Button>
+
+                            <!-- 图片「编辑」按钮（原地切入标注编辑，使用统一矢量标注图标） -->
+                            <Button x:Name="EditImageButton" Style="{StaticResource PreviewCapsuleButton}"
+                                    ToolTip="原地标注编辑" Click="OnEditImageClicked">
+                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                    <Path Data="M 9.8,1.8 L 12.2,4.2 L 4.5,11.9 L 1.5,12.5 L 2.1,9.5 Z M 8.2,3.4 L 10.6,5.8"
+                                          Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                          StrokeThickness="1.35" StrokeLineJoin="Round" StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+                                          Width="13" Height="13" Stretch="Uniform" Margin="0,0,5,0"/>
+                                    <TextBlock Text="编辑"/>
+                                </StackPanel>
+                            </Button>
+
+                            <!-- 图片「另存为」按钮 -->
+                            <Button x:Name="SaveAsImageButton" Style="{StaticResource PreviewCapsuleButton}"
+                                    ToolTip="另存为原图" Click="OnSaveAsImageClicked">
+                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                    <Path Data="M 7,1 L 7,9 M 4,6 L 7,9 L 10,6 M 2,11 L 12,11"
+                                          Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                          StrokeThickness="1.35" StrokeLineJoin="Round" StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+                                          Width="13" Height="13" Stretch="Uniform" Margin="0,0,5,0"/>
+                                    <TextBlock Text="另存为"/>
+                                </StackPanel>
+                            </Button>
+
+                            <!-- 便笺「保存」按钮（未修改禁用，修改后亮主题蓝） -->
+                            <Button x:Name="SaveNoteButton" Style="{StaticResource PreviewPrimaryCapsuleButton}"
+                                    Visibility="Collapsed" IsEnabled="False" Margin="4,0,0,0"
+                                    ToolTip="保存便笺修改 (Ctrl+S)" Click="OnSaveNoteClicked"
+                                    Content="保存"/>
+                        </StackPanel>
+                    </Border>
+                </Grid>
+
+                <!-- 窗口内部居中模态「未保存修改确认」浮层（严格贴合 18 DIP 圆角，禁止操作底层编辑） -->
+                <Border x:Name="ConfirmDiscardOverlay" KeyboardNavigation.TabNavigation="Cycle"
+                        Grid.RowSpan="3"
+                        Panel.ZIndex="200"
+                        Visibility="Collapsed"
+                        Opacity="0"
+                        CornerRadius="18"
+                        Background="#5812161E">
+                    <Border x:Name="ConfirmDiscardCard"
+                            Width="356"
+                            HorizontalAlignment="Center"
+                            VerticalAlignment="Center"
+                            Background="#FCFFFFFF"
+                            BorderBrush="#22000000"
+                            BorderThickness="1"
+                            CornerRadius="16"
+                            Padding="22,20,22,18"
+                            RenderTransformOrigin="0.5,0.5">
+                        <Border.RenderTransform>
+                            <ScaleTransform x:Name="ConfirmCardScale" ScaleX="0.96" ScaleY="0.96"/>
+                        </Border.RenderTransform>
+                        <Border.Effect>
+                            <DropShadowEffect BlurRadius="26" ShadowDepth="6" Direction="270" Opacity="0.22" Color="#000000"/>
+                        </Border.Effect>
+                        <StackPanel>
+                            <TextBlock Text="是否保存所做的更改？"
+                                       FontSize="16" FontWeight="SemiBold" Foreground="#1D1F24"/>
+                            <TextBlock Text="如果不保存，修改内容将丢失。"
+                                       FontSize="13" Foreground="#646A75" Margin="0,8,0,20" TextWrapping="Wrap"/>
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <Button x:Name="ConfirmDiscardBtn" Grid.Column="0" Content="不保存"
+                                        Style="{StaticResource ConfirmDestructiveButton}"
+                                        Click="OnConfirmDiscardClicked"/>
+                                <Button x:Name="ConfirmCancelBtn" Grid.Column="2" Content="取消"
+                                        Style="{StaticResource ConfirmNeutralButton}"
+                                        Margin="0,0,8,0"
+                                        Click="OnConfirmCancelClicked"/>
+                                <Button x:Name="ConfirmSaveBtn" Grid.Column="3" Content="保存"
+                                        Style="{StaticResource PreviewPrimaryCapsuleButton}"
+                                        Height="32" Padding="18,0"
+                                        Click="OnConfirmSaveClicked"/>
+                            </Grid>
+                        </StackPanel>
+                    </Border>
+                </Border>
+            </Grid>
+        </Border>
+    </Grid>
+</Window>

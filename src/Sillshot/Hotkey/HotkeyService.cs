@@ -63,6 +63,14 @@ public sealed class HotkeyService : IDisposable
         _registered.Clear();
     }
 
+    /// <summary>指定 id 当前是否已经注册为完全相同的组合键。</summary>
+    public bool IsRegisteredAs(int id, string gesture)
+    {
+        if (!HotkeyGesture.TryParse(gesture, out var mods, out var vk)) return false;
+        if (!_registered.TryGetValue(id, out var current)) return false;
+        return current.Vk == vk && (current.Mods & ~ModNoRepeat) == (mods & ~ModNoRepeat);
+    }
+
     /// <summary>这套组合现在是否已经由本进程注册着（不区分 id）。ModNoRepeat 只是行为标志，不算组合的一部分。</summary>
     public bool IsRegistered(uint mods, uint vk)
     {

@@ -4,6 +4,7 @@
         WindowStyle="None" AllowsTransparency="True" Background="Transparent"
         ShowInTaskbar="False" Topmost="True" ShowActivated="False"
         ResizeMode="NoResize"
+        PreviewMouseUp="OnPreviewDragRelease"
         AllowDrop="True" DragOver="OnWindowDragOver" Drop="OnWindowDrop">
     <Grid x:Name="Root" RenderTransformOrigin="0,0"
           MouseEnter="OnRootMouseEnter" MouseLeave="OnRootMouseLeave"

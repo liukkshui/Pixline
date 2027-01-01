@@ -16,6 +16,8 @@ internal static class LineMenu
     [DllImport("user32.dll")]
     private static extern short GetAsyncKeyState(int key);
 
+    public static bool IsAnyOpen => _current is { IsOpen: true };
+
     public static bool IsOpenFor(Window window) =>
         _current is { IsOpen: true, PlacementTarget: { } owner } && Window.GetWindow(owner) == window;
 

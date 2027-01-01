@@ -1,54 +1,92 @@
+using System.Numerics;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+
 namespace Sillshot.Core.ScrollCapture;
 
 internal static class ScrollMotion
 {
     // Describe short textured blocks by local contrast, not absolute brightness.
     // Repeated patches (including tiled icons) cannot cast a vote.
-    private static int Patch(byte[] p, int w, int x, int y, int step)
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int Patch(ref byte pRef, int w, int x, int y, int step)
     {
         int hash = 17, edges = 0;
-        for (int row = y; row <= y+4; row += 2)
-        for (int k = -3; k < 3; k++)
+        int strideBytes = w * 4;
+        int stepBytes = step * 4;
+        for (int row = y; row <= y + 4; row += 2)
         {
-            int i = (row*w+x+k*step)*4, j = i+step*4;
-            int d = p[i]+2*p[i+1]+p[i+2]-p[j]-2*p[j+1]-p[j+2];
-            if (Math.Abs(d) > 60) edges++;
-            hash = unchecked(hash*31 + (d > 60 ? 1 : d < -60 ? -1 : 0));
+            int rowBase = row * strideBytes + x * 4;
+            for (int k = -3; k < 3; k++)
+            {
+                int i = rowBase + k * stepBytes;
+                int j = i + stepBytes;
+                int d = Unsafe.Add(ref pRef, i) + 2 * Unsafe.Add(ref pRef, i + 1) + Unsafe.Add(ref pRef, i + 2)
+                      - Unsafe.Add(ref pRef, j) - 2 * Unsafe.Add(ref pRef, j + 1) - Unsafe.Add(ref pRef, j + 2);
+                if (Math.Abs(d) > 60) edges++;
+                hash = unchecked(hash * 31 + (d > 60 ? 1 : d < -60 ? -1 : 0));
+            }
         }
         return edges >= 7 ? hash : 0;
     }
 
-    internal static int? Estimate(byte[] a, byte[] b, int w, int h)
+    internal static int? Estimate(byte[] a, byte[] b, int w, int h, ScrollAlignmentWorkspace? workspace = null)
     {
         if (w < 96 || h < 60) return null;
-        int step = Math.Max(1,w/120);
-        var votes = new Dictionary<int,(int count,int columns,int zones)>();
+        int step = Math.Max(1, w / 120);
+        var votes = workspace?.MotionVotes ?? new Dictionary<int, (int count, int columns, int zones)>(256);
+        var source = workspace?.MotionSource ?? new Dictionary<int, int>(h);
+        votes.Clear();
+
+        ref byte aRef = ref MemoryMarshal.GetArrayDataReference(a);
+        ref byte bRef = ref MemoryMarshal.GetArrayDataReference(b);
+        int yStep = Math.Max(5, h / 64);
+        int maxDy = (int)(h * 0.75);
+
         for (int col = 0; col < 12; col++)
         {
-            int x = (2*col+1)*w/24;
-            var source = new Dictionary<int,int>();
-            for (int y = 0; y < h-4; y++)
+            int x = (2 * col + 1) * w / 24;
+            source.Clear();
+            for (int y = 0; y < h - 4; y++)
             {
-                int key = Patch(a,w,x,y,step);
-                if (key != 0 && !source.TryAdd(key,y)) source[key] = -1;
+                int key = Patch(ref aRef, w, x, y, step);
+                if (key != 0 && !source.TryAdd(key, y)) source[key] = -1;
             }
-            for (int y = 0; y < h-4; y += Math.Max(5,h/64))
+            for (int y = 0; y < h - 4; y += yStep)
             {
-                int key = Patch(b,w,x,y,step);
-                if (!source.TryGetValue(key,out int py) || py < 0) continue;
-                int dy = py-y;
-                if (Math.Abs(dy) > h*.75 || (dy != 0 && Patch(a,w,x,y,step) == key)) continue;
-                var v = votes.GetValueOrDefault(dy);
-                votes[dy] = (v.count+1,v.columns | 1<<col,v.zones | 1<<(y*8/h));
+                int key = Patch(ref bRef, w, x, y, step);
+                if (!source.TryGetValue(key, out int py) || py < 0) continue;
+                int dy = py - y;
+                if (Math.Abs(dy) > maxDy || (dy != 0 && Patch(ref aRef, w, x, y, step) == key)) continue;
+                votes.TryGetValue(dy, out var v);
+                votes[dy] = (v.count + 1, v.columns | (1 << col), v.zones | (1 << (y * 8 / h)));
             }
         }
-        var ranked = votes.OrderByDescending(p => p.Value.count).Take(2).ToArray();
-        if (ranked.Length == 0) return null;
-        var best = ranked[0].Value;
-        if (best.count < 10 || (ranked.Length > 1 && best.count < 2*ranked[1].Value.count) ||
-            System.Numerics.BitOperations.PopCount((uint)best.columns) < 4 ||
-            System.Numerics.BitOperations.PopCount((uint)best.zones) < 3) return null;
-        return ranked[0].Key;
+
+        if (votes.Count == 0) return null;
+
+        int bestDy = 0;
+        (int count, int columns, int zones) best = default;
+        int secondCount = 0;
+        foreach (var pair in votes)
+        {
+            int cnt = pair.Value.count;
+            if (cnt > best.count)
+            {
+                secondCount = best.count;
+                best = pair.Value;
+                bestDy = pair.Key;
+            }
+            else if (cnt > secondCount)
+            {
+                secondCount = cnt;
+            }
+        }
+
+        if (best.count < 10 || (secondCount > 0 && best.count < 2 * secondCount) ||
+            BitOperations.PopCount((uint)best.columns) < 4 ||
+            BitOperations.PopCount((uint)best.zones) < 3) return null;
+        return bestDy;
     }
 
     // Independent layout evidence: at least two bounded gutters must move

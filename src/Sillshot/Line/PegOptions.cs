@@ -45,6 +45,9 @@ public sealed record PegOptions
     /// <summary>是否启用视觉动态效果。</summary>
     public bool EnableDynamicEffects { get; init; } = true;
 
+    /// <summary>绳子粗细缩放系数（0.80 = 细 / 1.00 = 标准 / 1.20 = 粗）。</summary>
+    public double RopeThicknessScale { get; init; } = RopeThicknessValue.NormalScale;
+
     /// <summary>当前显示器的自适应比例因子（由 <see cref="ForScreen"/> 计算）。</summary>
     public double ScreenScale { get; init; } = 1.0;
 
@@ -79,6 +82,7 @@ public sealed record PegOptions
         StackExpandVisibleMax = StackExpandLimit.Clamp(settings.StackExpandVisibleMax),
         NoteColorMode = NoteColorModeValue.Normalize(settings.NoteColorMode),
         FixedNoteColor = NotePalette.NormalizeKey(settings.FixedNoteColor),
-        EnableDynamicEffects = settings.EnableDynamicEffects,
+        EnableDynamicEffects = true,
+        RopeThicknessScale = RopeThicknessValue.ScaleFor(settings.RopeThickness),
     };
 }

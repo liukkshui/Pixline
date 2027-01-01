@@ -99,4 +99,17 @@ public sealed class Shot
 
     /// <summary>组内顺序（0 = 组顶）。与 GroupId 配套，展开时按它纵向排布。</summary>
     public int GroupOrder { get; set; }
+
+    /// <summary>显式关联的历史记录条目 ID（用于原地编辑便笺或图片时精确同步，绝不按内容模糊匹配）。</summary>
+    public Guid? LinkedHistoryId { get; set; }
+
+    /// <summary>当前条目是否经过标注编辑。</summary>
+    public bool IsEdited { get; set; }
+
+    /// <summary>
+    /// 手动排序权重（同钉住分区内按升序排列）。
+    /// 新增条目默认获得递增的 SortOrder，保持“新在后”的原有默认规则，
+    /// 用户拖拽换位后仅重排分区内 SortOrder，新增截图、刷新、编辑或切换 DPI 均不会冲掉手动顺序。
+    /// </summary>
+    public double SortOrder { get; internal set; }
 }

@@ -7,27 +7,7 @@ using System.Windows.Media;
 using System.Windows.Media.Animation;
 using System.Windows.Media.Effects;
 
-/// <summary>
-/// 苹果风格开关（v1.1）—— 对标 iOS UISwitch，替换设置面板里的所有 CheckBox。
-///
-/// ── 尺寸 ──
-/// 51×31 是 iOS 开关的标准比例（1.645:1）。轨道是胶囊（圆角 = 高/2），
-/// 圆钮直径 27，四周留 2px —— 这组数字直接照抄 iOS 17，不自己调。
-/// 设置面板里一排开关如果尺寸不一，视觉上会立刻散架，所以做成常量锁死。
-///
-/// ── 颜色 ──
-/// 开态用系统绿 #34C759，关态用 #E9E9EA —— 这两个是 iOS 的取值。
-/// 不用 CheckBox 的勾选图形是因为它做不出"轨道染色 + 圆钮滑动"这套语义。
-///
-/// ── 动画 ──
-/// v1.2.4：圆钮位移 110ms、轨道变色 100ms —— 与全局动效令牌（Motion.Fast）对齐。
-/// 苹果开关的"滑过去再轻轻刹住"用 EaseOut 表达；原 220ms 是 iOS 系统值，
-/// 桌面鼠标点按节奏更快，100ms 级反馈让开关"跟上手"。
-///
-/// ── 交互 ──
-/// 点轨道任意位置都能切换（不是只有圆钮能点）；回车/空格键盘可操作；
-/// 悬停时关态轨道略微提亮，提示"这里可以点"。
-/// </summary>
+/// <summary>设置页玻璃开关，沿用原有尺寸、输入方式和事件契约。</summary>
 public sealed class GlassToggle : Grid
 {
     private const double TrackWidth = 51;
@@ -35,12 +15,9 @@ public sealed class GlassToggle : Grid
     private const double KnobSize = 27;
     private const double KnobPadding = 2;
 
-    /// <summary>iOS 系统绿，开态轨道。</summary>
-    private static readonly Color OnColor = Color.FromRgb(0x34, 0xC7, 0x59);
-
-    /// <summary>iOS 关态轨道（浅灰）。</summary>
-    private static readonly Color OffColor = Color.FromRgb(0xE9, 0xE9, 0xEA);
-
+    private static readonly Color OnColor = Color.FromRgb(0x08, 0x78, 0xF5);
+    private static readonly Color OffColor = Color.FromRgb(0xB3, 0xBF, 0xCE);
+    private readonly ScaleTransform _lens = new();
     private readonly Border _track = new();
     private readonly Border _knob = new();
     private readonly TranslateTransform _knobShift = new();
@@ -69,8 +46,15 @@ public sealed class GlassToggle : Grid
         _knob.HorizontalAlignment = HorizontalAlignment.Left;
         _knob.VerticalAlignment = VerticalAlignment.Center;
         _knob.Margin = new Thickness(KnobPadding, 0, 0, 0);
-        _knob.Background = Brushes.White;
-        _knob.RenderTransform = _knobShift;
+        _knob.Background = new LinearGradientBrush(new GradientStopCollection
+        {
+            new(Colors.White,0),new(Color.FromArgb(236,247,253,255),.38),
+            new(Color.FromArgb(205,223,240,255),.83),new(Colors.White,1)
+        },90);
+        _knob.BorderBrush = Brushes.White;
+        _knob.BorderThickness = new Thickness(1);
+        _knob.RenderTransformOrigin = new Point(.5,.5);
+        _knob.RenderTransform = new TransformGroup { Children = { _lens, _knobShift } };
 
         // 圆钮必须带阴影：iOS 的钮是"浮"在轨道上的，没有阴影就贴成一片平色块。
         _knob.Effect = new DropShadowEffect
@@ -79,10 +63,19 @@ public sealed class GlassToggle : Grid
             BlurRadius = 5,
             ShadowDepth = 1,
             Direction = 270,
-            Opacity = 0.6,
+            Opacity = 0.23,
         };
 
         Children.Add(_track);
+        Children.Add(new Border
+        {
+            CornerRadius = _track.CornerRadius, IsHitTestVisible = false,
+            Background = new LinearGradientBrush(Color.FromArgb(52,255,255,255),
+                Color.FromArgb(18,0,51,142),90),
+            BorderBrush = new LinearGradientBrush(Color.FromArgb(44,7,48,101),
+                Color.FromArgb(130,255,255,255),90),
+            BorderThickness = new Thickness(1)
+        });
         Children.Add(_knob);
 
         MouseLeftButtonDown += OnMouseDown;
@@ -124,9 +117,16 @@ public sealed class GlassToggle : Grid
     public void SetInitial(bool on)
     {
         _isOn = on;
+        ResetKnob(on);
+        PaintTrack();
+    }
+
+    private void ResetKnob(bool on)
+    {
         _knobShift.BeginAnimation(TranslateTransform.XProperty, null);
         _knobShift.X = OffsetFor(on);
-        PaintTrack();
+        _lens.BeginAnimation(ScaleTransform.ScaleXProperty, null);
+        _knob.BeginAnimation(OpacityProperty, null);
     }
 
     private void OnMouseDown(object sender, MouseButtonEventArgs e)
@@ -149,12 +149,28 @@ public sealed class GlassToggle : Grid
 
     private void AnimateKnob(bool on)
     {
-        // v1.2.4：与全局动效令牌对齐（Fast 100ms，EaseOut 近似临界阻尼 spring）
-        var slide = new DoubleAnimation(OffsetFor(on), Motion.Fast)
+        double from = _knobShift.X;
+        double width = _lens.ScaleX;
+        double opacity = _knob.Opacity;
+        ResetKnob(on);
+        if (!IsLoaded || !SystemParameters.ClientAreaAnimation) return;
+        var duration = TimeSpan.FromMilliseconds(235);
+        _knobShift.BeginAnimation(TranslateTransform.XProperty,
+            new DoubleAnimation(from, OffsetFor(on), duration)
+            {
+                EasingFunction = new CubicEase { EasingMode = EasingMode.EaseInOut },
+                FillBehavior = FillBehavior.Stop
+            });
+        DoubleAnimationUsingKeyFrames Pulse(double start, double middle)
         {
-            EasingFunction = Motion.SettleEase,
-        };
-        _knobShift.BeginAnimation(TranslateTransform.XProperty, slide);
+            var a = new DoubleAnimationUsingKeyFrames { Duration = duration, FillBehavior = FillBehavior.Stop };
+            a.KeyFrames.Add(new LinearDoubleKeyFrame(start, KeyTime.FromPercent(0)));
+            a.KeyFrames.Add(new SplineDoubleKeyFrame(middle, KeyTime.FromPercent(.49), new KeySpline(.35,0,.55,1)));
+            a.KeyFrames.Add(new SplineDoubleKeyFrame(1, KeyTime.FromPercent(1), new KeySpline(.35,0,.45,1)));
+            return a;
+        }
+        _lens.BeginAnimation(ScaleTransform.ScaleXProperty, Pulse(width,1.23));
+        _knob.BeginAnimation(OpacityProperty, Pulse(opacity,.66));
     }
 
     private void PaintTrack(bool animate = false)
@@ -165,12 +181,12 @@ public sealed class GlassToggle : Grid
         if (_hover && !_isOn) target = Lighten(target, 0.10);
 
         var brush = new SolidColorBrush(target);
-        if (animate)
+        if (animate && IsLoaded && SystemParameters.ClientAreaAnimation)
         {
             var from = (_track.Background as SolidColorBrush)?.Color ?? target;
             var fade = new ColorAnimation(from, target, Motion.Fast)
             {
-                EasingFunction = Motion.SettleEase,
+                EasingFunction = Motion.SettleEase, FillBehavior = FillBehavior.Stop,
             };
             brush.BeginAnimation(SolidColorBrush.ColorProperty, fade);
         }

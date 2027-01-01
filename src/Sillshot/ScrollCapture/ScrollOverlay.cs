@@ -23,9 +23,7 @@ public enum ScrollVisualState
 /// <summary>
 /// 长截图覆盖层（v0.5.8 选区外框 + v1.2.6 可点玻璃工具条 + 实时缩略预览条 + 状态边框反馈）。
 ///
-/// 选区窗口与预览窗口均开启 <c>WS_EX_TRANSPARENT | WS_EX_LAYERED</c>（鼠标穿透）
-/// 及 <c>WDA_EXCLUDEFROMCAPTURE</c>（截图排除）；
-/// 工具条窗口开启 <c>WS_EX_NOACTIVATE</c> + <c>WDA_EXCLUDEFROMCAPTURE</c>，
+/// 自动模式优先选区外布局，让远控和录屏能看到浮层。标准模式使用系统捕获排除。
 /// 点按钮即可触发自动滚/暂停/完成/取消，且不抢占目标窗口焦点、不被截进长图。
 /// </summary>
 public sealed class ScrollOverlay : IDisposable
@@ -114,45 +112,39 @@ public sealed class ScrollOverlay : IDisposable
         var centerX = rectPx.X + rectPx.Width / 2;
         var centerY = rectPx.Y + rectPx.Height / 2;
         var screen = System.Windows.Forms.Screen.FromPoint(new System.Drawing.Point(centerX,centerY));
-        _streamed = DisplayMode switch
-        {
-            "stream" => true,
-            "standard" => false,
-            _ => ScrollDisplay.IsStreamed(screen.DeviceName)
-        };
         var (monitorWorkPx, monitorScale) = ScreenWorkArea.GetPhysicalWorkAreaAtPoint(centerX, centerY);
         var region = new PixelRect(rectPx.X,rectPx.Y,rectPx.Width,rectPx.Height);
         var layout = WindowSizing.ComputeScrollOverlayLayout(region,monitorWorkPx,monitorScale);
-        bool outside = _streamed;
-        if (!outside)
-        {
-            BuildSelectionWindow(layout.Selection);
-            if (!Exclude(_selectionWindow!))
-            {
-                Log.Info("长截图：选框排除失败，改用选区外布局");
-                Close();
-                outside = _streamed = true;
-            }
-        }
-        if (outside) BuildSelectionWindow(layout.Selection);
-
         bool Overlaps(PhysicalWindowPlacement p) => p.X < region.Right && p.X+p.WidthPx > region.Left &&
             p.Y < region.Bottom && p.Y+p.HeightPx > region.Top;
+        // 远控软件可能直接镜像物理显示器，不可只靠虚拟显卡名称判断。
         if (Overlaps(layout.Toolbar))
+            layout = WindowSizing.ForStreamedDisplay(layout,region,monitorWorkPx,monitorScale,null,1);
+        bool outside = _streamed = DisplayMode switch
         {
-            var local = WindowSizing.ForStreamedDisplay(layout,region,monitorWorkPx,monitorScale,null,1);
-            if (!Overlaps(local.Toolbar)) layout = local;
-            else if (outside)
+            "standard" => false,
+            "stream" => true,
+            _ => !Overlaps(layout.Toolbar) || System.Windows.Forms.Screen.AllScreens.Length > 1
+                || System.Windows.Forms.SystemInformation.TerminalServerSession
+                || ScrollDisplay.IsStreamed(screen.DeviceName)
+        };
+        BuildSelectionWindow(layout.Selection);
+        if (!outside && !Exclude(_selectionWindow!))
+        {
+            Close();
+            outside = _streamed = true;
+            BuildSelectionWindow(layout.Selection);
+        }
+        if (outside && Overlaps(layout.Toolbar))
+        {
+            var other = System.Windows.Forms.Screen.AllScreens
+                .Where(m => m.DeviceName != screen.DeviceName).OrderByDescending(m => m.Primary).FirstOrDefault();
+            if (other != null)
             {
-                var other = System.Windows.Forms.Screen.AllScreens
-                    .Where(m => m.DeviceName != screen.DeviceName).OrderByDescending(m => m.Primary).FirstOrDefault();
-                if (other != null)
-                {
-                    var bounds = other.Bounds;
-                    var (alternate,dpi) = ScreenWorkArea.GetPhysicalWorkAreaAtPoint(
-                        bounds.Left+bounds.Width/2,bounds.Top+bounds.Height/2);
-                    layout = WindowSizing.ForStreamedDisplay(layout,region,monitorWorkPx,monitorScale,alternate,dpi);
-                }
+                var bounds = other.Bounds;
+                var (alternate,dpi) = ScreenWorkArea.GetPhysicalWorkAreaAtPoint(
+                    bounds.Left+bounds.Width/2,bounds.Top+bounds.Height/2);
+                layout = WindowSizing.ForStreamedDisplay(layout,region,monitorWorkPx,monitorScale,alternate,dpi);
             }
         }
         Log.Info($"长截图浮层 device={screen.DeviceName} scale={monitorScale} streamed={_streamed} " +
@@ -678,12 +670,19 @@ public sealed class ScrollOverlay : IDisposable
         var label = text.Split('·')[0].Trim();
         _hint.Text = label switch
         {
+            "正在滚动" => "滚动中",
             "正在向上滚动" or "向上滚动" => "上滚",
             "正在向下滚动" or "向下滚动" => "下滚",
-            "手动滚动" or "已停止自动滚动" => "手动",
+            "正在拼接" or "已向上拼接" or "已向下拼接" => "拼接中",
+            "正在调整" => "调整中",
+            "已接续" => "已接续",
+            "已到顶部" => "到顶",
+            "已到底部" => "到底",
+            "滚动未响应" => "未响应",
+            "请稍微回滚" => "请回滚",
+            "建议手动滚动" or "手动滚动" or "已停止自动滚动" => "手动",
             "采集已暂停" => "已暂停",
-            "已向上拼接" or "已向下拼接" => "已拼接",
-            "当前帧未接上" => "未接上",
+            "当前帧未接上" => "请回滚",
             _ => label
         };
     }
@@ -771,6 +770,7 @@ public sealed class ScrollOverlay : IDisposable
     {
         _appliedState = null;
         if (_toolbar is not null) { try { _toolbar.Close(); } catch { } _toolbar = null; }
+        if (_previewImage is not null) _previewImage.Source = null;
         if (_previewWindow is not null) { try { _previewWindow.Close(); } catch { } _previewWindow = null; }
         if (_selectionWindow is not null) { try { _selectionWindow.Close(); } catch { } _selectionWindow = null; }
         _sel = null;

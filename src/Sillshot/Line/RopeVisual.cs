@@ -1,24 +1,27 @@
 using System.Windows;
 using System.Windows.Media;
+using Sillshot.Core;
+using Sillshot.UI.Apple;
 
 namespace Sillshot.Line;
 
 /// <summary>绳子配色模式。Grey 为双层明暗边缘保护（高复杂/混合背景专用）。</summary>
 public enum LineTone
 {
-    /// <summary>亮色：银白绳，适合深色桌面。</summary>
+    /// <summary>亮色：银灰绳，适合深色桌面。</summary>
     Light,
     /// <summary>暗色：石墨灰绳，适合浅色桌面。</summary>
     Dark,
-    /// <summary>混合/复杂背景：深色外轮廓 + 银灰内芯 + 细微高光。</summary>
+    /// <summary>混合/复杂背景：深色外轮廓 + 中性灰内芯 + 细微高光。</summary>
     Grey,
 }
 
 /// <summary>
-/// 横贯条子的微立体柔性绳索（纯矢量多层叠加，缓存并 Freeze StreamGeometry 零每帧重建）。
+/// 横贯条子的微立体细腻编织柔性绳索（纯矢量多层叠加，缓存并 Freeze StreamGeometry 零每帧重建）。
 /// - 默认空载且静止时保持完全笔直的水平线；
 /// - 挂载图片/便笺后采用 Fritsch–Carlson 保单调三次埃尔米特样条（原生三次 BezierTo）呈现顺滑自然的微垂弧度；
-/// - 主体视觉粗细约 1.9 DIP，具备上沿高光、主体色、下沿暗部与克制柔影。
+/// - 四层细腻材质：柔和底层阴影 → 自适应对比轮廓 → 编织质感主体（含极克制微暗交织丝）→ 上沿细微高光丝；
+/// - 支持黑白分屏有限节点局部平滑渐变，以及 240ms 可无缝打断的连续颜色过渡动画（零常驻 Rendering 订阅）。
 /// </summary>
 public sealed class RopeVisual : FrameworkElement
 {
@@ -28,32 +31,61 @@ public sealed class RopeVisual : FrameworkElement
     public const double MaxSag = 30;    // 挂满时最大下沉量上限
     public const double HeightPx = 40;
 
-    // --- 浅色背景：石墨灰微立体绳 ---
-    private static readonly Pen DarkShadowPen = CreatePen(Color.FromArgb(0x22, 0x00, 0x00, 0x00), 2.5);
-    private static readonly Pen DarkUnderPen = CreatePen(Color.FromArgb(0x8C, 0x25, 0x29, 0x30), 1.95);
-    private static readonly Pen DarkBodyPen = CreatePen(Color.FromArgb(0xF2, 0x4A, 0x50, 0x5A), 1.85);
-    private static readonly Pen DarkHighlightPen = CreatePen(Color.FromArgb(0x6E, 0xC2, 0xCB, 0xD8), 0.65);
+    private const double ColorTransitionDurationMs = 240.0;
 
-    // --- 深色背景：银白微立体绳 ---
-    private static readonly Pen LightShadowPen = CreatePen(Color.FromArgb(0x48, 0x00, 0x00, 0x00), 2.7);
-    private static readonly Pen LightUnderPen = CreatePen(Color.FromArgb(0x88, 0x78, 0x82, 0x92), 1.95);
-    private static readonly Pen LightBodyPen = CreatePen(Color.FromArgb(0xF5, 0xE2, 0xE7, 0xF0), 1.85);
-    private static readonly Pen LightHighlightPen = CreatePen(Color.FromArgb(0xD0, 0xFF, 0xFF, 0xFF), 0.70);
+    private static readonly DashStyle SubtleWeaveDash = CreateDashStyle();
 
-    // --- 混合/复杂背景：双层明暗边缘保护 ---
-    private static readonly Pen GreyShadowPen = CreatePen(Color.FromArgb(0x34, 0x00, 0x00, 0x00), 2.9);
-    private static readonly Pen GreyOutlinePen = CreatePen(Color.FromArgb(0xDC, 0x27, 0x2C, 0x34), 2.45);
-    private static readonly Pen GreyCorePen = CreatePen(Color.FromArgb(0xF5, 0xD6, 0xDC, 0xE6), 1.35);
-    private static readonly Pen GreyHighlightPen = CreatePen(Color.FromArgb(0x90, 0xFF, 0xFF, 0xFF), 0.58);
+    private static DashStyle CreateDashStyle()
+    {
+        var dash = new DashStyle(new[] { 2.4, 2.2 }, 0.0);
+        dash.Freeze();
+        return dash;
+    }
 
     private Point[] _pegs = Array.Empty<Point>();
     private LineTone _tone = LineTone.Light;
     private double _bounceOffset;
     private double _baseY = AnchorY;
+    private double _thicknessScale = RopeThicknessValue.NormalScale;
     private StreamGeometry? _cachedGeometry;
     private double _cachedWidth = -1;
     private double _cachedBounce = double.NaN;
-    private string _cachedPegKey = string.Empty;
+
+    // 颜色样式与 240ms 连续平滑过渡状态（仅在过渡期内短暂挂载 CompositionTarget.Rendering）。
+    private RopeColorStyle _displayStyle = RopeColorStyle.LightOnDarkPreset;
+    private RopeColorStyle _fromStyle = RopeColorStyle.LightOnDarkPreset;
+    private RopeColorStyle _targetStyle = RopeColorStyle.LightOnDarkPreset;
+    private bool _transitionActive;
+    private long _transitionStartTick;
+
+    // 缓存当前显示样式对应的冻结画笔，静止帧 OnRender 零分配。
+    private RopeColorStyle? _penStyleKey;
+    private Pen? _shadowPen;
+    private Pen? _outlinePen;
+    private Pen? _bodyPen;
+    private Pen? _weavePen;
+    private Pen? _highlightPen;
+
+    private static readonly TranslateTransform ShadowOffset = Offset(1.25);
+    private static readonly TranslateTransform EdgeOffset = Offset(0.42);
+    private static readonly TranslateTransform WeaveOffset = Offset(0.22);
+    private static readonly TranslateTransform LightOffset = Offset(-0.45);
+
+    private static TranslateTransform Offset(double y)
+    {
+        var t = new TranslateTransform(0, y);
+        t.Freeze();
+        return t;
+    }
+
+    private Point[] _orderedPegs = Array.Empty<Point>();
+    private readonly List<Point> _keys = new();
+    private double[] _slopes = Array.Empty<double>(), _tangents = Array.Empty<double>();
+
+    public RopeVisual()
+    {
+        Unloaded += (_, _) => StopColorTransition();
+    }
 
     /// <summary>当前绳索的水平基准高度（DIP），默认 28，小屏随屏幕比例自适应上移。</summary>
     public double BaseY
@@ -68,15 +100,33 @@ public sealed class RopeVisual : FrameworkElement
         }
     }
 
+    /// <summary>绳子粗细缩放系数（0.80 = 细，1.00 = 标准，1.20 = 粗）。</summary>
+    public double ThicknessScale
+    {
+        get => _thicknessScale;
+        set
+        {
+            var next = Math.Clamp(value, 0.75, 1.35);
+            if (Math.Abs(_thicknessScale - next) <= 0.001) return;
+            _thicknessScale = next;
+            _penStyleKey = null;
+            InvalidateVisual();
+        }
+    }
+
     public LineTone Tone
     {
         get => _tone;
         set
         {
+            var preset = PresetForTone(value);
+            if (_tone == value && !_transitionActive && _displayStyle.VisuallyEquals(preset)) return;
             _tone = value;
-            InvalidateVisual();
+            ApplyStyle(preset, animate: false);
         }
     }
+
+    public RopeColorStyle CurrentStyle => _targetStyle;
 
     public bool UseLightForeground
     {
@@ -96,17 +146,104 @@ public sealed class RopeVisual : FrameworkElement
         }
     }
 
+    public static RopeColorStyle PresetForTone(LineTone tone) => tone switch
+    {
+        LineTone.Dark => RopeColorStyle.DarkOnLightPreset,
+        LineTone.Grey => RopeColorStyle.ComplexPreset,
+        _ => RopeColorStyle.LightOnDarkPreset,
+    };
+
+    public static LineTone ToneForStyle(RopeColorStyle style) => style.Mode switch
+    {
+        RopeVisualMode.DarkOnLight => LineTone.Dark,
+        RopeVisualMode.ComplexDualOutline => LineTone.Grey,
+        RopeVisualMode.SplitGradient => style.GlobalBackgroundLuminance < 0.5 ? LineTone.Light : LineTone.Dark,
+        _ => LineTone.Light,
+    };
+
+    /// <summary>
+    /// 应用新的智能配色（支持单色、复杂双层轮廓、黑白分屏平滑渐变）。
+    /// 当新颜色在过渡途中到达时，直接从当前实际显示颜色继续过渡，绝不跳回初始色。
+    /// </summary>
+    public void ApplyStyle(RopeColorStyle style, bool animate)
+    {
+        _tone = ToneForStyle(style);
+        if (_targetStyle.VisuallyEquals(style) && (!_transitionActive || !animate))
+        {
+            if (!animate && !_displayStyle.VisuallyEquals(style))
+            {
+                StopColorTransition();
+                _displayStyle = style;
+                _fromStyle = style;
+                _targetStyle = style;
+                InvalidateVisual();
+            }
+            return;
+        }
+
+        if (!animate || Motion.Reduced || !IsLoaded || !IsVisible)
+        {
+            StopColorTransition();
+            _fromStyle = style;
+            _targetStyle = style;
+            _displayStyle = style;
+            InvalidateVisual();
+            return;
+        }
+
+        // 从当前正在显示的中间帧起跳，保证连续过渡不跳色。
+        _fromStyle = _displayStyle;
+        _targetStyle = style;
+        _transitionStartTick = Environment.TickCount64;
+        if (!_transitionActive)
+        {
+            _transitionActive = true;
+            CompositionTarget.Rendering += OnColorTransitionFrame;
+        }
+    }
+
+    public void StopColorTransition()
+    {
+        if (!_transitionActive) return;
+        _transitionActive = false;
+        CompositionTarget.Rendering -= OnColorTransitionFrame;
+    }
+
+    private void OnColorTransitionFrame(object? sender, EventArgs e)
+    {
+        if (!_transitionActive) return;
+        var elapsed = Environment.TickCount64 - _transitionStartTick;
+        var rawT = Math.Clamp(elapsed / ColorTransitionDurationMs, 0.0, 1.0);
+        // CubicEase Out：起手柔和、落位自然。
+        var inv = 1.0 - rawT;
+        var eased = 1.0 - inv * inv * inv;
+
+        _displayStyle = RopeColorStyle.Lerp(_fromStyle, _targetStyle, eased);
+        InvalidateVisual();
+
+        if (rawT >= 1.0)
+        {
+            _displayStyle = _targetStyle;
+            StopColorTransition();
+        }
+    }
+
     public void Layout(double width, IReadOnlyList<double> centers)
         => Layout(width, centers, null);
 
     public void Layout(double width, IReadOnlyList<double> centers, IReadOnlyList<double>? sags)
     {
-        _pegs = new Point[centers.Count];
+        bool changed = _pegs.Length != centers.Count;
+        if (changed) _pegs = new Point[centers.Count];
         for (var i = 0; i < centers.Count; i++)
         {
             var sagY = sags is { Count: > 0 } ? sags[i] : Sag;
-            _pegs[i] = new Point(centers[i], _baseY + sagY);
+            var point = new Point(centers[i], _baseY + sagY);
+            changed |= point != _pegs[i];
+            _pegs[i] = point;
         }
+        if (!changed && Width == width && Height == _baseY + MaxSag + 10) return;
+        if (changed) _orderedPegs = _pegs.OrderBy(p => p.X).ToArray();
         Width = width;
         Height = _baseY + MaxSag + 10;
         _cachedGeometry = null;
@@ -119,39 +256,111 @@ public sealed class RopeVisual : FrameworkElement
         if (w <= 0) return;
 
         var geo = GetOrBuildGeometry(w);
-        var (shadowPen, underPen, bodyPen, hlPen) = _tone switch
+        EnsurePensForDisplayStyle();
+
+        // 1. 底层：极轻微柔和阴影
+        dc.PushTransform(ShadowOffset);
+        dc.DrawGeometry(null, _shadowPen, geo);
+        dc.Pop();
+
+        // 2. 边缘：根据背景自适应的对比轮廓（复杂背景自动增强双层轮廓保护）
+        if (_displayStyle.Mode == RopeVisualMode.ComplexDualOutline)
         {
-            LineTone.Dark => (DarkShadowPen, DarkUnderPen, DarkBodyPen, DarkHighlightPen),
-            LineTone.Grey => (GreyShadowPen, GreyOutlinePen, GreyCorePen, GreyHighlightPen),
-            _ => (LightShadowPen, LightUnderPen, LightBodyPen, LightHighlightPen),
+            dc.DrawGeometry(null, _outlinePen, geo);
+        }
+        else
+        {
+            dc.PushTransform(EdgeOffset);
+            dc.DrawGeometry(null, _outlinePen, geo);
+            dc.Pop();
+        }
+
+        // 3. 主体：带细腻编织明暗变化的绳索主体
+        dc.DrawGeometry(null, _bodyPen, geo);
+        dc.PushTransform(WeaveOffset);
+        dc.DrawGeometry(null, _weavePen, geo);
+        dc.Pop();
+
+        // 4. 上层：沿绳索方向延伸的细微高光丝
+        dc.PushTransform(LightOffset);
+        dc.DrawGeometry(null, _highlightPen, geo);
+        dc.Pop();
+    }
+
+    private void EnsurePensForDisplayStyle()
+    {
+        if (ReferenceEquals(_penStyleKey, _displayStyle) && _bodyPen is not null)
+            return;
+
+        _penStyleKey = _displayStyle;
+        var s = _displayStyle;
+        var isComplex = s.Mode == RopeVisualMode.ComplexDualOutline;
+
+        var k = _thicknessScale;
+        var shadowThickness = (isComplex ? 2.75 : 2.50) * k;
+        var outlineThickness = (isComplex ? 2.55 : 2.10) * k;
+        var bodyThickness = (isComplex ? 1.48 : 1.90) * k;
+        var weaveThickness = (isComplex ? 0.90 : 1.05) * k;
+        var hlThickness = (isComplex ? 0.56 : 0.62) * k;
+
+        if (s.UseGradient)
+        {
+            _shadowPen = CreateGradientPen(s.Stops, static st => st.Shadow, shadowThickness);
+            _outlinePen = CreateGradientPen(s.Stops, static st => st.Outline, outlineThickness);
+            _bodyPen = CreateGradientPen(s.Stops, static st => st.Body, bodyThickness);
+            _weavePen = CreateGradientPen(s.Stops, static st => st.WeaveAccent, weaveThickness, SubtleWeaveDash);
+            _highlightPen = CreateGradientPen(s.Stops, static st => st.Highlight, hlThickness);
+        }
+        else
+        {
+            _shadowPen = CreatePen(ToWpf(s.Shadow), shadowThickness);
+            _outlinePen = CreatePen(ToWpf(s.Outline), outlineThickness);
+            _bodyPen = CreatePen(ToWpf(s.Body), bodyThickness);
+            _weavePen = CreatePen(ToWpf(s.WeaveAccent), weaveThickness, SubtleWeaveDash);
+            _highlightPen = CreatePen(ToWpf(s.Highlight), hlThickness);
+        }
+    }
+
+    private static Color ToWpf(RgbaColor c) => Color.FromArgb(c.A, c.R, c.G, c.B);
+
+    private static Pen CreateGradientPen(
+        RopeColorStop[] stops,
+        Func<RopeColorStop, RgbaColor> selector,
+        double thickness,
+        DashStyle? dashStyle = null)
+    {
+        var grad = new LinearGradientBrush
+        {
+            StartPoint = new Point(0, 0.5),
+            EndPoint = new Point(1, 0.5),
+            MappingMode = BrushMappingMode.RelativeToBoundingBox,
         };
+        for (var i = 0; i < stops.Length; i++)
+        {
+            grad.GradientStops.Add(new GradientStop(ToWpf(selector(stops[i])), stops[i].Offset));
+        }
+        grad.Freeze();
 
-        // 1. 柔和投影层
-        dc.PushTransform(new TranslateTransform(0, 1.35));
-        dc.DrawGeometry(null, shadowPen, geo);
-        dc.Pop();
-
-        // 2. 下沿暗部/轮廓层
-        dc.PushTransform(new TranslateTransform(0, 0.50));
-        dc.DrawGeometry(null, underPen, geo);
-        dc.Pop();
-
-        // 3. 绳索主体层
-        dc.DrawGeometry(null, bodyPen, geo);
-
-        // 4. 上沿高光丝层
-        dc.PushTransform(new TranslateTransform(0, -0.48));
-        dc.DrawGeometry(null, hlPen, geo);
-        dc.Pop();
+        var pen = new Pen(grad, thickness)
+        {
+            StartLineCap = PenLineCap.Round,
+            EndLineCap = PenLineCap.Round,
+            LineJoin = PenLineJoin.Round,
+        };
+        if (dashStyle is not null)
+        {
+            pen.DashStyle = dashStyle;
+            pen.DashCap = PenLineCap.Round;
+        }
+        pen.Freeze();
+        return pen;
     }
 
     private StreamGeometry GetOrBuildGeometry(double w)
     {
-        var pegKey = BuildPegKey();
         if (_cachedGeometry is not null &&
             Math.Abs(_cachedWidth - w) < 0.05 &&
-            Math.Abs(_cachedBounce - _bounceOffset) < 0.05 &&
-            string.Equals(_cachedPegKey, pegKey, StringComparison.Ordinal))
+            Math.Abs(_cachedBounce - _bounceOffset) < 0.05)
         {
             return _cachedGeometry;
         }
@@ -204,14 +413,15 @@ public sealed class RopeVisual : FrameworkElement
         _cachedGeometry = geo;
         _cachedWidth = w;
         _cachedBounce = _bounceOffset;
-        _cachedPegKey = pegKey;
         return geo;
     }
 
     private List<Point> BuildOrderedKeys(double w)
     {
-        var keys = new List<Point>(_pegs.Length + 2) { new(0, _baseY) };
-        foreach (var p in _pegs.OrderBy(p => p.X))
+        var keys = _keys;
+        keys.Clear();
+        keys.Add(new Point(0, _baseY));
+        foreach (var p in _orderedPegs)
         {
             if (p.X <= 1.0 || p.X >= w - 1.0) continue;
             var candidate = new Point(p.X, p.Y + _bounceOffset);
@@ -233,11 +443,16 @@ public sealed class RopeVisual : FrameworkElement
     /// <summary>
     /// Fritsch–Carlson 保单调三次埃尔米特切线计算，确保非均匀间距下绳弧顺滑自然、无鼓包反翘。
     /// </summary>
-    private static double[] ComputeMonotoneTangents(IReadOnlyList<Point> keys)
+    private double[] ComputeMonotoneTangents(IReadOnlyList<Point> keys)
     {
         var n = keys.Count;
-        var m = new double[n];
-        var d = new double[n - 1];
+        if (_tangents.Length < n)
+        {
+            _tangents = new double[n];
+            _slopes = new double[n - 1];
+        }
+        var m = _tangents;
+        var d = _slopes;
 
         for (var i = 0; i < n - 1; i++)
         {
@@ -283,13 +498,7 @@ public sealed class RopeVisual : FrameworkElement
         return m;
     }
 
-    private string BuildPegKey()
-    {
-        if (_pegs.Length == 0) return string.Empty;
-        return string.Join(";", _pegs.Select(p => $"{p.X:0.#},{p.Y:0.#}"));
-    }
-
-    private static Pen CreatePen(Color color, double thickness)
+    private static Pen CreatePen(Color color, double thickness, DashStyle? dashStyle = null)
     {
         var brush = new SolidColorBrush(color);
         brush.Freeze();
@@ -299,6 +508,11 @@ public sealed class RopeVisual : FrameworkElement
             EndLineCap = PenLineCap.Round,
             LineJoin = PenLineJoin.Round,
         };
+        if (dashStyle is not null)
+        {
+            pen.DashStyle = dashStyle;
+            pen.DashCap = PenLineCap.Round;
+        }
         pen.Freeze();
         return pen;
     }

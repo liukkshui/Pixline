@@ -1,10 +1,10 @@
 ﻿; ============================================================================
-; 轻幕 Pixline v1.3.0 安装程序（Inno Setup 6）
+; 轻幕 Pixline v1.3.1 安装程序（Inno Setup 6）
 ;
 
 #define MyAppName "轻幕 Pixline"
 #define MyAppNameEn "Pixline"
-#define MyAppVersion "1.3.0"
+#define MyAppVersion "1.3.1"
 #define MyAppPublisher "Pixline"
 #define MyAppExeName "Pixline.exe"
 

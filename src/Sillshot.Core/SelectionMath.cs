@@ -31,5 +31,17 @@ public static class SelectionMath
         return new Int32Rect(r.X, r.Y, side, side);
     }
 
+    /// <summary>
+    /// 在保持选区宽高完全不变的前提下平移选区，并约束在 [0, screenWidth]×[0, screenHeight] 内。
+    /// </summary>
+    public static Int32Rect TranslateClamped(Int32Rect r, int deltaX, int deltaY, int screenWidth, int screenHeight)
+    {
+        var maxX = Math.Max(0, screenWidth - r.Width);
+        var maxY = Math.Max(0, screenHeight - r.Height);
+        var newX = Math.Clamp(r.X + deltaX, 0, maxX);
+        var newY = Math.Clamp(r.Y + deltaY, 0, maxY);
+        return new Int32Rect(newX, newY, r.Width, r.Height);
+    }
+
     public static bool IsUsable(Int32Rect r) => r.Width >= 4 && r.Height >= 4;
 }

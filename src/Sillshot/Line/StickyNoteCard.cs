@@ -154,7 +154,11 @@ public sealed class StickyNoteCard : Grid
 
     public void SetContent(string? rawText, string fontFamily, double fontSizeDip, FontWeight weight, FontStyle style)
     {
-        var text = rawText ?? string.Empty;
+        // 小卡片仅排版有界摘要，绝不对十万字便笺全量生成 TextBlock Runs；完整原文保存在 Shot.Text。
+        var text = NoteTextPolicy.BuildCardPreviewText(
+            rawText,
+            NoteTextPolicy.LineNoteCardMaxChars,
+            NoteTextPolicy.LineNoteCardMaxLines);
         var textChanged = _lastRenderedText is not null && !string.Equals(_lastRenderedText, text, StringComparison.Ordinal);
         _lastRenderedText = text;
 

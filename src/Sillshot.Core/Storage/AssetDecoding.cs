@@ -11,7 +11,7 @@ public sealed partial class ImageAssetHandle
 
     public Task<BitmapSource?> GetThumbnailAsync(int width, int height, PegCrop crop, string category,
         CancellationToken token = default) =>
-        _manager.DecodeAsync((Id, "thumb", width, height, crop, category),
+        _manager.DecodeAsync(MediaAssetManager.ThumbnailRequestKey(Id, width, height, crop, category),
             () => GetThumbnail(width, height, crop, category), token);
 
     public Task<BitmapSource?> GetPanPreviewAsync(PegCrop crop, CancellationToken token) =>

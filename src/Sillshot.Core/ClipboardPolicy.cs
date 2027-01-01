@@ -1,13 +1,22 @@
 namespace Sillshot.Core;
 
+/// <summary>剪贴板文本评估详细结果。</summary>
+public readonly record struct ClipboardTextEvaluation(
+    string? Text,
+    bool WasTruncated,
+    int OriginalLength);
+
 /// <summary>
 /// <see cref="ClipboardWatcher"/> 的纯判定逻辑，抽出来便于单元测试（真实剪贴板/序列号
-/// 不适合单测）：自产抑制、同文/同图去重、空白过滤、超长截断与小图标过滤都在这。
+/// 不适合单测）：自产抑制、同文/同图去重、空白过滤、大容量安全保护与小图标过滤都在这。
 /// </summary>
 public sealed class ClipboardPolicy
 {
-    /// <summary>便笺正文上限：超长文本只保留前这么多字，与 brief 的 2000 一致。</summary>
-    public const int MaxTextLength = 2000;
+    /// <summary>
+    /// 便笺正文安全容量上限：取消旧版 2000 字截断，支持 100,000+ 字正常长便笺完整保存，
+    /// 仅在超过 500,000 字极端体量时触发安全容量保护并提示用户。
+    /// </summary>
+    public const int MaxTextLength = NoteTextPolicy.SafetyMaxTextLength;
 
     /// <summary>短于这个边长的图片视为图标或追踪像素，不上绳。</summary>
     public const int MinImageSidePx = 16;
@@ -31,18 +40,25 @@ public sealed class ClipboardPolicy
     /// 判定一段剪贴板文本是否应上绳。<paramref name="suppressTextUntilUtc"/> 为自产抑制
     /// 截止时刻。返回可写入的文本或 null。
     /// </summary>
-    public string? Evaluate(string? rawText, DateTime suppressTextUntilUtc)
+    public string? Evaluate(string? rawText, DateTime suppressTextUntilUtc) =>
+        EvaluateDetailed(rawText, suppressTextUntilUtc).Text;
+
+    /// <summary>
+    /// 判定剪贴板文本是否应入库，并明确告知是否因触发极端容量保护而被安全截断。
+    /// </summary>
+    public ClipboardTextEvaluation EvaluateDetailed(string? rawText, DateTime suppressTextUntilUtc)
     {
-        if (string.IsNullOrWhiteSpace(rawText)) return null;
+        if (string.IsNullOrWhiteSpace(rawText)) return default;
 
         var now = _clock.Now;
-        if (now < suppressTextUntilUtc) return null;   // 本程序刚自产，忽略本轮
-        if (rawText == _lastRawText && now - _lastRawAt < DedupeWindow) return null;
+        if (now < suppressTextUntilUtc) return default;   // 本程序刚自产，忽略本轮
+        if (rawText == _lastRawText && now - _lastRawAt < DedupeWindow) return default;
 
         _lastRawText = rawText;
         _lastRawAt = now;
 
-        return rawText.Length > MaxTextLength ? rawText[..MaxTextLength] : rawText;
+        var fit = NoteTextPolicy.TruncateSafely(rawText, MaxTextLength, out var truncated);
+        return new ClipboardTextEvaluation(fit, truncated, rawText.Length);
     }
 
     /// <summary>

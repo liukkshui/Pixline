@@ -59,7 +59,10 @@ public static class ShotDragService
     public static Guid? CurrentGroupId { get; private set; }
 
     /// <summary>是否有 OLE 拖拽在进行（绳层收起闸门据此冻结自动收起）。</summary>
-    public static bool IsDragging => CurrentShotId is not null || CurrentGroupId is not null;
+    public static bool IsBatchDragging { get; private set; }
+    private static bool _interruptRequested;
+    internal static void Interrupt() => _interruptRequested = IsDragging;
+    public static bool IsDragging => IsBatchDragging || CurrentShotId is not null || CurrentGroupId is not null;
 
     public static string CacheDir =>
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Pixline", "cache");
@@ -105,8 +108,16 @@ public static class ShotDragService
     /// <summary>
     /// 按 id 从 store 重新取截图再拖——拖拽期间 store 可能已经把它淘汰/撤回了。
     /// 临时文件写不出来时只丢位图，拖拽本身仍然成立。
+    /// 支持可选透明虚影窗口（通过 GiveFeedback 零滞后更新物理坐标与倾斜角，Esc 取消回弹）。
     /// </summary>
-    public static DragDropEffects Drag(DependencyObject source, Guid shotId, ShotStore store, bool allowTempFile)
+    public static DragDropEffects Drag(
+        DependencyObject source,
+        Guid shotId,
+        ShotStore store,
+        bool allowTempFile,
+        Sillshot.Line.DragGhostWindow? ghost = null,
+        int? originScreenPxX = null,
+        int? originScreenPxY = null)
     {
         ArgumentNullException.ThrowIfNull(source);
         ArgumentNullException.ThrowIfNull(store);
@@ -114,13 +125,42 @@ public static class ShotDragService
         var shot = store.Shots.FirstOrDefault(s => s.Id == shotId);
         if (shot is null)
         {
+            ghost?.ForceCloseImmediate();
             Log.Info($"拖拽忽略：shot={shotId} 已不在架上");
             return DragDropEffects.None;
         }
 
+        _interruptRequested = false;
         CurrentShotId = shotId;
         Stream? png = null;
+        bool cancelledByEsc = false;
+        DragDropEffects finalEffects = DragDropEffects.None;
         using var lease = shot.Asset?.AcquireUsageLock();
+
+        GiveFeedbackEventHandler? feedbackHandler = null;
+        QueryContinueDragEventHandler? queryHandler = null;
+        if (ghost is not null && source is UIElement uiSource)
+        {
+            feedbackHandler = (_, args) =>
+            {
+                if (Interop.NativeMethods.GetCursorPos(out var pt))
+                    ghost.UpdateAtCursor(pt.X, pt.Y);
+                args.UseDefaultCursors = true;
+                args.Handled = true;
+            };
+            queryHandler = (_, args) =>
+            {
+                if (args.EscapePressed || _interruptRequested)
+                {
+                    cancelledByEsc = true;
+                    args.Action = DragAction.Cancel;
+                    args.Handled = true;
+                }
+            };
+            uiSource.GiveFeedback += feedbackHandler;
+            uiSource.QueryContinueDrag += queryHandler;
+        }
+
         try
         {
             DragStarted?.Invoke(shotId);
@@ -131,16 +171,29 @@ public static class ShotDragService
             // 别的程序不认识这个格式会直接忽略，不影响原有拖放行为。
             data.SetData(ShotIdFormat, shot.Id.ToString());
 
-            // 文本便笺：只拖纯文本（CF_UNICODETEXT）。
-            // 不生成临时 .txt —— 拖进任何输入框/聊天框都会变成真正的文字粘贴；
-            // 代价是拖到桌面/资源管理器不会落成文件（它们只接受 CF_HDROP）。
+            // 文本便笺：提供完整 Unicode 文本（拖进聊天框/编辑器直接粘贴）+ 可选 .txt 文件（拖到桌面/文件夹直接落盘）。
             if (shot.Kind == ShotKind.Text)
             {
-                data.SetText(shot.Text ?? string.Empty);
+                var fullText = shot.Text ?? string.Empty;
+                data.SetText(fullText);
 
-                var textEffects = DragDrop.DoDragDrop(source, data, DragDropEffects.Copy);
-                Log.Info($"拖出结束(文本) shot={shot.Id} effects={textEffects}");
-                return textEffects;
+                if (allowTempFile)
+                {
+                    try
+                    {
+                        if (shot.TempPath is null || !File.Exists(shot.TempPath))
+                            shot.TempPath = WriteTextTemp(fullText);
+                        data.SetFileDropList(new StringCollection { shot.TempPath });
+                    }
+                    catch (Exception ex)
+                    {
+                        Log.Debug($"写单张便笺临时文件失败（降级纯文本）shot={shot.Id}: {ex.Message}");
+                    }
+                }
+
+                finalEffects = DragDrop.DoDragDrop(source, data, DragDropEffects.Copy);
+                Log.Info($"拖出结束(文本) shot={shot.Id} effects={finalEffects} esc={cancelledByEsc}");
+                return finalEffects;
             }
 
             var fullImage = shot.GetFullImage();
@@ -193,9 +246,9 @@ public static class ShotDragService
                 }
             }
 
-            var effects = DragDrop.DoDragDrop(source, data, DragDropEffects.Copy);
-            Log.Info($"拖出结束 shot={shot.Id} effects={effects}");
-            return effects;
+            finalEffects = DragDrop.DoDragDrop(source, data, DragDropEffects.Copy);
+            Log.Info($"拖出结束 shot={shot.Id} effects={finalEffects} esc={cancelledByEsc}");
+            return finalEffects;
         }
         catch (Exception ex)
         {
@@ -204,6 +257,16 @@ public static class ShotDragService
         }
         finally
         {
+            if (source is UIElement uiSrc)
+            {
+                if (feedbackHandler is not null) uiSrc.GiveFeedback -= feedbackHandler;
+                if (queryHandler is not null) uiSrc.QueryContinueDrag -= queryHandler;
+            }
+            if (ghost is not null)
+            {
+                bool accepted = !cancelledByEsc && finalEffects != DragDropEffects.None;
+                ghost.FinishAndClose(accepted, originScreenPxX, originScreenPxY);
+            }
             png?.Dispose();
             CurrentShotId = null;
             DragEnded?.Invoke();
@@ -212,13 +275,16 @@ public static class ShotDragService
 
     /// <summary>
     /// 整组拖出（v1.2.5）：收起态叠组按住下拽 → 组内全部条目进一个 DataObject。
-    ///
-    /// 图片组：FileDropList = 组内每张临时 PNG（逐张校验/重建）+ 顶图 Bitmap/PNG 降级口；
-    /// 文字组：CF_UNICODETEXT = 组内文本按组序 \r\n 连接（聊天框整段投放）
-    ///         + 逐张 .txt FileDropList（桌面逐文件落盘），与图片组对称。
+    /// 支持可选透明虚影窗口跟随，原图集始终留在晾衣绳上不被移除。
     /// </summary>
     public static DragDropEffects DragStack(
-        DependencyObject source, Guid groupId, ShotStore store, bool allowTempFile)
+        DependencyObject source,
+        Guid groupId,
+        ShotStore store,
+        bool allowTempFile,
+        Sillshot.Line.DragGhostWindow? ghost = null,
+        int? originScreenPxX = null,
+        int? originScreenPxY = null)
     {
         ArgumentNullException.ThrowIfNull(source);
         ArgumentNullException.ThrowIfNull(store);
@@ -226,12 +292,41 @@ public static class ShotDragService
         var members = store.GetGroup(groupId);
         if (members.Count == 0)
         {
+            ghost?.ForceCloseImmediate();
             Log.Info($"拖拽忽略：group={groupId} 已不在架上");
             return DragDropEffects.None;
         }
 
+        _interruptRequested = false;
         CurrentGroupId = groupId;
         var pngs = new List<Stream>();
+        bool cancelledByEsc = false;
+        DragDropEffects finalEffects = DragDropEffects.None;
+
+        GiveFeedbackEventHandler? feedbackHandler = null;
+        QueryContinueDragEventHandler? queryHandler = null;
+        if (ghost is not null && source is UIElement uiSource)
+        {
+            feedbackHandler = (_, args) =>
+            {
+                if (Interop.NativeMethods.GetCursorPos(out var pt))
+                    ghost.UpdateAtCursor(pt.X, pt.Y);
+                args.UseDefaultCursors = true;
+                args.Handled = true;
+            };
+            queryHandler = (_, args) =>
+            {
+                if (args.EscapePressed || _interruptRequested)
+                {
+                    cancelledByEsc = true;
+                    args.Action = DragAction.Cancel;
+                    args.Handled = true;
+                }
+            };
+            uiSource.GiveFeedback += feedbackHandler;
+            uiSource.QueryContinueDrag += queryHandler;
+        }
+
         try
         {
             DragStarted?.Invoke(members[0].Id);
@@ -240,7 +335,6 @@ public static class ShotDragService
 
             if (members[0].Kind == ShotKind.Text)
             {
-                // 文字组：整段文本（组序连接）+ 逐张 .txt 文件
                 data.SetText(string.Join("\r\n", members.Select(m => m.Text ?? string.Empty)));
 
                 var files = new StringCollection();
@@ -266,12 +360,11 @@ public static class ShotDragService
                 if (skipped > 0)
                     Log.Info($"整组拖出：文件列表按上限截断 group={groupId} 上限={MaxGroupDragFiles} 跳过={skipped}");
 
-                var textEffects = DragDrop.DoDragDrop(source, data, DragDropEffects.Copy);
-                Log.Info($"整组拖出结束(文本) group={groupId} n={members.Count} effects={textEffects}");
-                return textEffects;
+                finalEffects = DragDrop.DoDragDrop(source, data, DragDropEffects.Copy);
+                Log.Info($"整组拖出结束(文本) group={groupId} n={members.Count} effects={finalEffects} esc={cancelledByEsc}");
+                return finalEffects;
             }
 
-            // 图片组：每张优先复用无损磁盘原图，顶图按需获取
             var imageFiles = new StringCollection();
             BitmapSource? top = null;
             var imageSkipped = 0;
@@ -327,9 +420,9 @@ public static class ShotDragService
                     }
                 }
 
-                var effects = DragDrop.DoDragDrop(source, data, DragDropEffects.Copy);
-                Log.Info($"整组拖出结束 group={groupId} n={members.Count} effects={effects}");
-                return effects;
+                finalEffects = DragDrop.DoDragDrop(source, data, DragDropEffects.Copy);
+                Log.Info($"整组拖出结束 group={groupId} n={members.Count} effects={finalEffects} esc={cancelledByEsc}");
+                return finalEffects;
             }
             finally
             {
@@ -343,6 +436,16 @@ public static class ShotDragService
         }
         finally
         {
+            if (source is UIElement uiSrc)
+            {
+                if (feedbackHandler is not null) uiSrc.GiveFeedback -= feedbackHandler;
+                if (queryHandler is not null) uiSrc.QueryContinueDrag -= queryHandler;
+            }
+            if (ghost is not null)
+            {
+                bool accepted = !cancelledByEsc && finalEffects != DragDropEffects.None;
+                ghost.FinishAndClose(accepted, originScreenPxX, originScreenPxY);
+            }
             foreach (var s in pngs) s.Dispose();
             CurrentGroupId = null;
             DragEnded?.Invoke();
@@ -354,6 +457,7 @@ public static class ShotDragService
     {
         try
         {
+            BatchExportService.CleanOldExports(CleanupAgeHours);
             if (!Directory.Exists(CacheDir)) return 0;
 
             var cutoff = DateTime.Now.AddHours(-CleanupAgeHours);
@@ -379,12 +483,137 @@ public static class ShotDragService
             }
 
             Log.Info($"清理截图/便笺缓存：删除 {deleted} 个 {CleanupAgeHours}h 前的临时文件");
+
             return deleted;
         }
         catch (Exception ex)
         {
             Log.Error("清理截图缓存失败", ex);
             return 0;
+        }
+    }
+
+    /// <summary>
+    /// 统一批量拖出（供 Ctrl 多选批量导出、收起图集整组拖出、展开图集公共夹子整组拖出共用）：
+    /// - 所有导出文件均写入独立安全导出副本目录，绝不将唯一原始缓存暴露给可能移动源文件的外部目标；
+    /// - 仅允许 DragDropEffects.Copy，原图集与原卡片始终留在晾衣绳上；
+    /// - 支持最多 3 层叠放缩略图 + 右上角数量胶囊虚影，拖拽结束或 Esc 取消立即销毁虚影。
+    /// </summary>
+    public static async Task<DragDropEffects> DragShotsBatchAsync(
+        DependencyObject source,
+        IReadOnlyList<Shot> shots,
+        bool allowTempFile, Action<string> hint,
+        Sillshot.Line.DragGhostWindow? ghost = null,
+        int? originScreenPxX = null,
+        int? originScreenPxY = null)
+    {
+        ArgumentNullException.ThrowIfNull(source);
+        if (shots is null || shots.Count == 0)
+        {
+            ghost?.ForceCloseImmediate();
+            return DragDropEffects.None;
+        }
+
+        if (!allowTempFile || IsDragging)
+        {
+            ghost?.ForceCloseImmediate();
+            if (!allowTempFile) hint("当前禁止临时文件，请使用右键导出");
+            return DragDropEffects.None;
+        }
+        _interruptRequested = false;
+        IsBatchDragging = true;
+        bool cancelledByEsc = false;
+        DragDropEffects finalEffects = DragDropEffects.None;
+        var leases = new List<IDisposable>();
+
+        GiveFeedbackEventHandler? feedbackHandler = null;
+        QueryContinueDragEventHandler? queryHandler = null;
+        if (ghost is not null && source is UIElement uiSource)
+        {
+            feedbackHandler = (_, args) =>
+            {
+                if (Interop.NativeMethods.GetCursorPos(out var pt))
+                    ghost.UpdateAtCursor(pt.X, pt.Y);
+                args.UseDefaultCursors = true;
+                args.Handled = true;
+            };
+            queryHandler = (_, args) =>
+            {
+                if (args.EscapePressed || _interruptRequested)
+                {
+                    cancelledByEsc = true;
+                    args.Action = DragAction.Cancel;
+                    args.Handled = true;
+                }
+            };
+            uiSource.GiveFeedback += feedbackHandler;
+            uiSource.QueryContinueDrag += queryHandler;
+        }
+
+        try
+        {
+            DragStarted?.Invoke(shots[0].Id);
+            foreach (var s in shots)
+            {
+                if (s.Asset is not null) leases.Add(s.Asset.AcquireUsageLock());
+            }
+
+            using var cancel = new System.Threading.CancellationTokenSource();
+            bool Released() => _interruptRequested || Interop.NativeMethods.GetAsyncKeyState(1) >= 0 ||
+                Interop.NativeMethods.GetAsyncKeyState(0x1B) < 0 ||
+                source is UIElement element && !element.IsVisible;
+            var follow = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromMilliseconds(16) };
+            follow.Tick += (_, _) =>
+            {
+                if (Released()) { cancel.Cancel(); return; }
+                if (Interop.NativeMethods.GetCursorPos(out var mouse)) ghost?.UpdateAtCursor(mouse.X, mouse.Y);
+            };
+            var data = new DataObject();
+            follow.Start();
+            try
+            {
+                var (files, skipped) = await BatchExportService.PrepareExportFilesAsync(shots, cancel.Token);
+                if (cancel.IsCancellationRequested || Released())
+                {
+                    BatchExportService.DiscardUnpublished(files);
+                    return DragDropEffects.None;
+                }
+                if (skipped != 0 || files.Count != shots.Count)
+                {
+                    BatchExportService.DiscardUnpublished(files);
+                    hint($"有 {skipped} 项不可用，已取消批量拖出");
+                    return DragDropEffects.None;
+                }
+                data.SetFileDropList(files);
+            }
+            finally { follow.Stop(); }
+
+            finalEffects = DragDrop.DoDragDrop(source, data, DragDropEffects.Copy);
+            Log.Info($"批量拖出结束 n={shots.Count} effects={finalEffects} esc={cancelledByEsc}");
+            return finalEffects;
+        }
+        catch (OperationCanceledException) { return DragDropEffects.None; }
+        catch (Exception ex)
+        {
+            hint("批量拖出失败，请检查文件权限和磁盘空间");
+            Log.Error("批量拖出失败", ex);
+            return DragDropEffects.None;
+        }
+        finally
+        {
+            if (source is UIElement uiSrc)
+            {
+                if (feedbackHandler is not null) uiSrc.GiveFeedback -= feedbackHandler;
+                if (queryHandler is not null) uiSrc.QueryContinueDrag -= queryHandler;
+            }
+            if (ghost is not null)
+            {
+                bool accepted = !cancelledByEsc && finalEffects != DragDropEffects.None;
+                ghost.FinishAndClose(accepted, originScreenPxX, originScreenPxY);
+            }
+            foreach (var l in leases) l.Dispose();
+            IsBatchDragging = false;
+            DragEnded?.Invoke();
         }
     }
 }
