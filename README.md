@@ -14,6 +14,7 @@
 <p align="center">
   Windows x64 &nbsp; / &nbsp; v1.3.0 &nbsp; / &nbsp;
   <a href="https://github.com/liukkshui/Sillshot/releases/latest">最新版本</a> &nbsp; / &nbsp;
+  <a href="docs/版本更新总结.md">版本总结</a> &nbsp; / &nbsp;
   <a href="docs/guide.md">使用指南</a> &nbsp; / &nbsp;
   <a href="https://github.com/liukkshui/Sillshot/issues">反馈问题</a>
 </p>
