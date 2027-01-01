@@ -1,4 +1,4 @@
-# 窗拍 v1.2.6 · 方案三则：胶囊几何 / Apple 滑块动效 / 剪贴板照片嗅探
+# 窗拍 v1.2.6 · 方案三则：胶囊几何 / 滑块动效 / 剪贴板照片嗅探
 
 > 交付形态：**方案（未动代码）**。含参数、改动点、风险与验收方式，确认后按此实施。
 > 依据：`apple-design` 技能（Designing Fluid Interfaces 的 Web 转译）+ 现有 `AppleSpring` / `SpringLoop` 基础设施 + `ClipboardWatcher` 实测日志。
@@ -36,7 +36,7 @@
 
 ---
 
-## 二、Apple 同款滑块动效（spring 驱动，可打断）
+## 二、滑块动效（spring 驱动，可打断）
 
 ### 现状问题
 
